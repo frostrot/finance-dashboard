@@ -1,0 +1,414 @@
+"""Persist parsed records: bank/card txns directly; investment facts as `evidence` (reconciled separately)."""
+from .config import load_config
+import datetime as dt
+import json
+import re
+
+from . import parsers
+from .db import ROOT
+
+
+def cfg():
+    return load_config()
+
+
+# ---------------------------------------------------------------- FX for foreign-currency card spends
+def fx_rate(con, cur, date):
+    if cur == "INR":
+        return 1.0
+    pair = f"{cur}INR"
+    r = con.execute("SELECT rate FROM fx WHERE pair=? AND date<=? ORDER BY date DESC LIMIT 1", (pair, date)).fetchone()
+    have = con.execute("SELECT COUNT(*) n FROM fx WHERE pair=?", (pair,)).fetchone()["n"]
+    if not have:
+        try:
+            from ..sources.prices import yahoo_chart
+            _, hist = yahoo_chart(f"{cur}INR=X", rng="10y", raw=False)
+            con.executemany("INSERT OR REPLACE INTO fx VALUES(?,?,?)", [(pair, d, v) for d, v in hist.items()])
+            r = con.execute("SELECT rate FROM fx WHERE pair=? AND date<=? ORDER BY date DESC LIMIT 1", (pair, date)).fetchone()
+        except Exception:
+            r = None
+    return r["rate"] if r else None
+
+
+# ---------------------------------------------------------------- mutual fund name resolution
+def _tokens(s):
+    stop = {"fund", "direct", "plan", "growth", "option", "mutual", "regular", "the", "of", "india", "dir", "gr", "g"}
+    s = re.sub(r"\b(mid|small|large|multi|flexi|micro)\s*-?\s*cap\b", r"\1cap", s.lower())
+    s = s.replace("large & midcap", "largeandmidcap").replace("large and midcap", "largeandmidcap")
+    return {w for w in re.findall(r"[a-z0-9]+", s) if w not in stop}
+
+
+def resolve_mf(con, hint, amfi=None, plan=None):
+    """Fund name / AMFI code -> canonical asset. New funds are registered with their AMFI code (plan-aware)."""
+    c = cfg()
+    if amfi:
+        r = con.execute("SELECT asset FROM assets WHERE provider='mfapi' AND symbol=?", (str(amfi),)).fetchone()
+        if r:
+            return r["asset"]
+    for alias, target in c.get("mf_aliases", {}).items():
+        if alias.lower() in hint.lower():
+            return target
+    is_regular = bool(plan and plan.lower().startswith("reg")) or bool(re.search(r"\bregular\b", hint, re.I))
+    known = [(r["asset"], r["symbol"]) for r in con.execute("SELECT asset, symbol FROM assets WHERE asset_class='Mutual Funds'")]
+    ht = _tokens(hint)
+    best, score = None, 0.0
+    for k, _ in known:
+        if bool(re.search(r"\(Regular\)", k)) != is_regular:
+            continue
+        kt = _tokens(k)
+        s = len(ht & kt) / max(1, len(kt | ht))
+        if s > score:
+            best, score = k, s
+    if best and score >= 0.85:          # near-identical names only; similar schemes (Mid Cap vs Large & Mid Cap) differ by one word
+        return best
+    # look the scheme up on AMFI (via mfapi) in the right plan
+    base = re.sub(r"(?i)\s*[-–]?\s*(direct|regular)\b.*$", "", hint).strip()
+    code, name = amfi, None
+    if not code:
+        try:
+            from ..sources.prices import S
+            variants = {base, re.sub(r"(?i)\b(mid|small|large|multi|flexi|micro) cap\b", r"\1cap", base),
+                        re.sub(r"(?i)\b(mid|small|large|multi|flexi|micro)cap\b", r"\1 Cap", base)}
+            res, seen = [], set()
+            for q in variants:
+                for x in S.get("https://api.mfapi.in/mf/search", params={"q": q}, timeout=20).json():
+                    if x["schemeCode"] not in seen:
+                        seen.add(x["schemeCode"])
+                        res.append(x)
+            want = "regular" if is_regular else "direct"
+            res = [x for x in res if want in x["schemeName"].lower() and "growth" in x["schemeName"].lower()
+                   and not re.search("idcw|dividend|bonus", x["schemeName"], re.I)]
+            sim = lambda x: len(_tokens(x["schemeName"]) & ht) / max(1, len(_tokens(x["schemeName"]) | ht))
+            res.sort(key=lambda x: -sim(x))
+            if res and sim(res[0]) >= 0.5:
+                code, name = res[0]["schemeCode"], res[0]["schemeName"]
+        except Exception:
+            pass
+    if code:
+        r = con.execute("SELECT asset FROM assets WHERE provider='mfapi' AND symbol=?", (str(code),)).fetchone()
+        if r:
+            return r["asset"]
+    asset = base.title() + (" (Regular)" if is_regular else "")
+    con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES(?,?,?,?)",
+                (asset, "Mutual Funds", "mfapi", str(code or "")))
+    return asset
+
+
+# ---------------------------------------------------------------- store
+def store(con, rec, source, source_ref, mailbox=None):
+    kind = rec["kind"]
+    c = cfg()
+    if kind == "noise":
+        return "noise"
+    if kind == "mandate":
+        cur = json.loads((con.execute("SELECT v FROM state WHERE k='mandates'").fetchone() or {"v": "[]"})["v"])
+        if not any(x["merchant"] == rec["merchant"] for x in cur):
+            cur.append({k: rec[k] for k in ("merchant", "amount", "card", "date")})
+            con.execute("INSERT OR REPLACE INTO state(k,v) VALUES('mandates',?)", (json.dumps(cur),))
+        return "mandate"
+    if kind == "nach":
+        con.execute("INSERT OR IGNORE INTO nach VALUES(?,?,?,?,?,?)",
+                    (source_ref, rec["date"], rec["account"], rec["amount"], rec["merchant"], int(rec["returned"])))
+        return "nach"
+    if kind == "txn":
+        cur = rec.get("currency") or "INR"
+        amount, orig = rec["amount"], None
+        if cur != "INR":
+            rate = fx_rate(con, cur, rec["ts"][:10])
+            if not rate:
+                return "fx_missing"
+            orig, amount = rec["amount"], round(rec["amount"] * rate, 2)
+        extra = [(r["kind"], r.get("category"), r["pattern"]) for r in c.get("category_rules", [])]
+        k, cat = parsers.categorize(rec["direction"], rec.get("merchant"), rec.get("core") or rec.get("info"),
+                                    extra, c.get("self_patterns", []))
+        acct = c.get("accounts", {}).get("names", {}).get(rec["account"][-4:], rec["account"])
+        # same transaction reported by another channel (email vs SMS): same account, amount, direction, within 3 min,
+        # or same day when one side has no time-of-day
+        twin = con.execute("""SELECT id FROM txns WHERE account=? AND amount=? AND direction=? AND source<>?
+                              AND (ABS(julianday(ts)-julianday(?)) <= 0.0021 OR (substr(ts,1,10)=substr(?,1,10)
+                                   AND (ts LIKE '%T00:00:00' OR ? LIKE '%T00:00:00')))""",
+                           (acct, amount, rec["direction"], source, rec["ts"], rec["ts"], rec["ts"])).fetchone()
+        if twin:
+            return "dupes"
+        # confirmation-style SMS (e.g. NEFT 'credited to beneficiary') and the plain debit SMS describe one transfer
+        same_day = con.execute("""SELECT id, raw FROM txns WHERE account=? AND amount=? AND direction=? AND substr(ts,1,10)=substr(?,1,10)""",
+                               (acct, amount, rec["direction"], rec["ts"])).fetchall()
+        if rec.get("confirmation") and same_day:
+            return "dupes"
+        if same_day and any("credited to beneficiary" in (x["raw"] or "") for x in same_day):
+            return "dupes"
+        r = con.execute(
+            "INSERT OR IGNORE INTO txns(ts,account,account_type,direction,amount,merchant,category,kind,balance_after,raw,source,source_ref,mailbox,currency,amount_orig)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (rec["ts"], acct, rec["account_type"], rec["direction"], amount, rec.get("merchant"), cat, k,
+             rec.get("balance_after"), (rec.get("core") or "")[:400], source, source_ref, mailbox, cur, orig))
+        if rec.get("balance_after") is not None:
+            con.execute("INSERT OR REPLACE INTO account_balances VALUES(?,?,?,?,?)", (acct, rec["ts"], rec["balance_after"], "bank", source))
+        return "txns" if r.rowcount else "dupes"
+
+    if kind == "card_statement":
+        l4 = rec["last4"]
+        if len(l4) < 4:          # Axis prints only the last 2 digits: match a known card of that bank
+            k = con.execute("SELECT DISTINCT account FROM txns WHERE account LIKE ? AND account_type='card'",
+                            (f"{rec['bank']} CC xx%{l4}",)).fetchall()
+            l4 = k[0]["account"][-4:] if len(k) == 1 else l4
+        acct = f"{rec['bank']} CC xx{l4}"
+        acct = c.get("accounts", {}).get("names", {}).get(rec["last4"], acct)
+        con.execute("INSERT OR REPLACE INTO account_balances VALUES(?,?,?,?,?)", (acct, rec["ts"], rec["amount"], "card_statement", source))
+        return "statements"
+
+    if kind == "demat":
+        r = con.execute("INSERT OR IGNORE INTO evidence(kind,date,asset_hint,isin,demat,direction,units,mailbox,source_ref)"
+                        " VALUES('demat',?,?,?,?,?,?,?,?)",
+                        (rec["date"], rec["name"], rec["isin"], rec.get("demat"), rec["direction"], rec["units"], mailbox, source_ref))
+        return "evidence" if r.rowcount else "dupes"
+
+    if kind == "mf":
+        if con.execute("""SELECT 1 FROM evidence WHERE kind='mf' AND source_ref=? AND asset_hint=? AND date=?
+                          AND COALESCE(amount,0)=? AND direction=?""",
+                       (source_ref, rec["fund"], rec["date"], rec.get("amount") or 0, rec.get("type", "Buy"))).fetchone():
+            return "dupes"                 # (the UNIQUE index can't catch rows whose units are NULL)
+        r = con.execute("INSERT OR IGNORE INTO evidence(kind,date,asset_hint,plan,platform,direction,units,amount,nav,mailbox,source_ref)"
+                        " VALUES('mf',?,?,?,?,?,?,?,?,?,?)",
+                        (rec["date"], rec["fund"], rec.get("plan"), rec.get("platform"), rec.get("type", "Buy"),
+                         rec.get("units"), rec.get("amount"), rec.get("nav"), mailbox, source_ref))
+        return "evidence" if r.rowcount else "dupes"
+
+    if kind == "nps_value":
+        cur = con.execute("SELECT v FROM state WHERE k='nps_valuation'").fetchone()
+        if not cur or json.loads(cur["v"])["date"] <= rec["date"]:
+            con.execute("INSERT OR REPLACE INTO state(k,v) VALUES('nps_valuation',?)", (json.dumps(rec),))
+        return "nps_value"
+
+    if kind == "nps":
+        asset = f"NPS Tier 1 (PRAN xx{rec['pran'][-4:]})"
+        con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES(?,?,?,?)", (asset, "NPS", "cost", None))
+        r = con.execute("INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (rec["date"], "NPS", asset, "Buy", rec["amount"], 1.0, rec["amount"], "NPS (Protean CRA)", "gmail:nps", source_ref, mailbox))
+        return "trades" if r.rowcount else "dupes"
+
+    if kind == "trade":          # generic broker mail with explicit price
+        cls = rec["asset_class"]
+        asset = rec["asset_hint"].upper().replace("NSE:", "").replace("BSE:", "")
+        con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES(?,?,?,?)",
+                    (asset, cls, {"Stocks": "yahoo", "US Stocks": "yahoo_usd", "Crypto": "crypto"}.get(cls, "manual"),
+                     {"Stocks": f"{asset}.NS"}.get(cls, asset)))
+        price, amount = rec.get("price"), rec.get("amount")
+        if rec.get("currency", "INR") != "INR":
+            rate = fx_rate(con, rec["currency"], rec["date"]) or 85.0
+            price = price * rate if price else None
+            amount = amount * rate if amount else None
+        if amount is None and price:
+            amount = price * rec["units"]
+        dup = con.execute("""SELECT 1 FROM trades WHERE asset=? AND type=? AND ABS(julianday(date)-julianday(?))<=4
+                             AND ABS(units-?) < 0.01""", (asset, rec["type"], rec["date"], rec["units"])).fetchone()
+        if dup:
+            return "dupes"
+        r = con.execute("INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (rec["date"], cls, asset, rec["type"], rec["units"], price, amount or 0, rec.get("platform"), "gmail", source_ref, mailbox))
+        return "trades" if r.rowcount else "dupes"
+    return "ignored"
+
+
+def seed_cutoff(con):
+    r = con.execute("SELECT MAX(date) d FROM trades WHERE source='seed_xlsx'").fetchone()
+    return r["d"] or "0000-00-00"
+
+
+def inv_match(con, txn_id, direction):
+    """A bank credit/debit equal (±1%) to a recorded sale/purchase within a week is investment cash flow."""
+    t = con.execute("SELECT ts, amount FROM txns WHERE id=?", (txn_id,)).fetchone()
+    if t["amount"] < 5000:
+        return False
+    types = ("Sell",) if direction == "credit" else ("Buy", "SIP")
+    return con.execute(f"""SELECT 1 FROM trades WHERE type IN ({",".join("?" * len(types))}) AND ABS(amount - ?) <= 0.01 * ?
+                           AND ABS(julianday(date) - julianday(substr(?,1,10))) <= 7 LIMIT 1""",
+                       (*types, t["amount"], t["amount"], t["ts"])).fetchone() is not None
+
+
+def recategorize(con):
+    """Re-apply categorisation to every transaction, so rule edits in config.json apply to history too."""
+    c = cfg()
+    extra = [(r["kind"], r.get("category"), r["pattern"]) for r in c.get("category_rules", [])]
+    rows = con.execute("SELECT id, direction, merchant, raw, kind, category FROM txns").fetchall()
+    n = 0
+    for r in rows:
+        core = parsers.trim_core(r["raw"])
+        k, cat = parsers.categorize(r["direction"], r["merchant"], core, extra, c.get("self_patterns", []))
+        if k in ("income", "spend", "transfer") and inv_match(con, r["id"], r["direction"]):
+            k, cat = ("redemption", "Investment redemptions") if r["direction"] == "credit" else ("investment", "Investments")
+        if (k, cat) != (r["kind"], r["category"]):
+            con.execute("UPDATE txns SET kind=?, category=? WHERE id=?", (k, cat, r["id"]))
+            n += 1
+    con.commit()
+    return n
+
+
+def bank_investments(con):
+    """Investments only visible as bank flows (e.g. P2P lending): debits -> Buy, credits -> Sell (cost-valued, 1 unit = Rs 1)."""
+    out = 0
+    for rule in cfg().get("bank_investments", []):
+        con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES(?,?,?,?)", (rule["asset"], rule["class"], "cost", None))
+        held = con.execute("SELECT COALESCE(SUM(CASE WHEN type='Sell' THEN -units ELSE units END),0) u FROM trades WHERE asset=?", (rule["asset"],)).fetchone()["u"]
+        rows = con.execute("SELECT * FROM txns WHERE (merchant REGEXP ? OR raw REGEXP ?) AND id NOT IN "
+                           "(SELECT CAST(substr(source_ref, 5) AS INT) FROM trades WHERE source='gmail:bank' AND source_ref LIKE 'txn:%') ORDER BY ts",
+                           (rule["pattern"], rule["pattern"])).fetchall()
+        for t in rows:
+            if t["direction"] == "debit":
+                typ, units = "Buy", t["amount"]
+            else:
+                typ, units = "Sell", min(t["amount"], max(held, 0))
+            held += units if typ == "Buy" else -units
+            con.execute("INSERT INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (t["ts"][:10], rule["class"], rule["asset"], typ, units, t["amount"] / units if units else 1, t["amount"],
+                         rule.get("platform", rule["asset"]), "gmail:bank", f"txn:{t['id']}", t["mailbox"]))
+            out += 1
+    con.commit()
+    return out
+
+
+def dedupe_statements(con):
+    """A card/bank statement line that duplicates an SMS/email alert (same account, same amount, within 3 days) is
+    removed; alerts carry the exact time and a cleaner merchant. Statement lines with no alert (deleted mail) stay."""
+    rows = con.execute("""SELECT s.id FROM txns s WHERE s.source='statement' AND EXISTS (
+                            SELECT 1 FROM txns a WHERE a.source IN ('sms','gmail') AND a.account=s.account
+                            AND a.amount=s.amount AND a.direction=s.direction
+                            AND ABS(julianday(substr(a.ts,1,10)) - julianday(substr(s.ts,1,10))) <= 3)""").fetchall()
+    con.executemany("DELETE FROM txns WHERE id=?", [(r["id"],) for r in rows])
+    # near-duplicates: the statement bills the alerted amount plus a fuel surcharge (1%) or forex markup (~3.5%).
+    # Keep the alert (exact time, cleaner merchant) but adopt the billed amount from the statement.
+    stm = [dict(r) for r in con.execute("SELECT id, ts, account, amount, direction, merchant FROM txns WHERE source='statement'")]
+    paired = set()
+    tok = lambda m: set(re.findall(r"[A-Z]{3,}", (m or "").upper())) - {"PVT", "LTD", "THE", "AND", "INDIA", "SERVIC", "SERVICES"}
+    fixes = 0
+    for st in stm:
+        cands = con.execute("""SELECT id, amount, merchant FROM txns WHERE source IN ('sms','gmail') AND account=? AND direction=?
+                               AND ABS(julianday(substr(ts,1,10)) - julianday(substr(?,1,10))) <= 3
+                               AND ABS(amount - ?) <= MAX(0.035 * ?, 15) AND ABS(amount - ?) > 0.009""",
+                            (st["account"], st["direction"], st["ts"], st["amount"], st["amount"], st["amount"])).fetchall()
+        best = None
+        for c in cands:
+            if c["id"] in paired:
+                continue
+            same_name = bool(tok(c["merchant"]) & tok(st["merchant"]))
+            if not same_name and abs(c["amount"] - st["amount"]) > 0.005 * st["amount"]:
+                continue
+            d = abs(c["amount"] - st["amount"]) - (1000 if same_name else 0)
+            if best is None or d < best[0]:
+                best = (d, c)
+        if best:
+            paired.add(best[1]["id"])
+            con.execute("UPDATE txns SET amount=? WHERE id=?", (st["amount"], best[1]["id"]))
+            con.execute("DELETE FROM txns WHERE id=?", (st["id"],))
+            fixes += 1
+    # same transaction reported twice by alerts of different channels on the same day
+    rows = con.execute("""SELECT b.id FROM txns a JOIN txns b ON a.id < b.id AND a.account=b.account AND a.amount=b.amount
+                          AND a.direction=b.direction AND a.source<>b.source AND a.source IN ('sms','gmail') AND b.source IN ('sms','gmail')
+                          AND ABS(julianday(a.ts) - julianday(b.ts)) <= 0.0021""").fetchall()
+    con.executemany("DELETE FROM txns WHERE id=?", [(r["id"],) for r in rows])
+    con.commit()
+    return len(rows) + fixes
+
+
+AUTO = "(merchant LIKE '%ZERODHA%' OR merchant LIKE '%CLEARING%' OR merchant LIKE '%ICCL%' OR raw LIKE '%ACH-DR%' OR raw LIKE '%ACH DR%')"
+
+
+def reconcile_nach(con):
+    """Each successful NACH confirmation is one auto-debit. If a day has more confirmations than itemised auto-debit
+    alerts, the extra debits are added, using the NACH amounts that the itemised alerts don't already explain."""
+    con.execute("DELETE FROM txns WHERE source='nach'")      # ('nach+statement' rows were confirmed by the bank: kept)
+    added = 0
+    covered = {}
+    for k, v in con.execute("SELECT k, v FROM state WHERE k LIKE 'bank_statement:%'"):
+        j = json.loads(v)
+        covered.setdefault(k.split(":", 1)[1], []).append((j["from"], j["to"]))
+    for d, acct in con.execute("SELECT DISTINCT date, account FROM nach WHERE returned=0").fetchall():
+        if any(a <= d <= b for a, b in covered.get(acct, [])):
+            continue                                  # the bank statement is the truth for this period
+        nach = sorted(r[0] for r in con.execute("SELECT amount FROM nach WHERE date=? AND account=? AND returned=0", (d, acct)))
+        alerts = [r[0] for r in con.execute(f"SELECT amount FROM txns WHERE account=? AND direction='debit' AND substr(ts,1,10)=? AND {AUTO}", (acct, d))]
+        missing = len(nach) - len(alerts)
+        if missing <= 0:
+            continue
+        left = list(nach)
+        for a in alerts:
+            if a in left:
+                left.remove(a)
+        for i, amt in enumerate(sorted(left, reverse=True)[:missing]):
+            merch = con.execute("SELECT merchant FROM nach WHERE date=? AND account=? AND amount=? LIMIT 1", (d, acct, amt)).fetchone()[0]
+            con.execute("INSERT INTO txns(ts,account,account_type,direction,amount,merchant,category,kind,raw,source,source_ref,mailbox,currency)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (f"{d}T09:00:00", acct, "bank", "debit", amt, merch, "Investments", "investment",
+                                                              "NACH auto-debit (no itemised alert)", "nach", f"nach:{d}:{i}", "sms", "INR"))
+            added += 1
+    con.commit()
+    return added
+
+
+def infer_sip_trades(con):
+    """Auto-debits to Zerodha/Clearing Corp after a fund's last recorded purchase are attributed to the fund whose current
+    SIP amount they match (unique match only); units from AMFI NAV on the allotment day. Anything unattributable after the
+    last authoritative MF record goes into an 'awaiting statement' pool at cost. Allotment mails/CAS later override."""
+    from .reconcile import price_on
+    con.execute("DELETE FROM trades WHERE source IN ('inferred:sip', 'pending:mf')")
+    funds = {}
+    for (asset,) in con.execute("SELECT DISTINCT asset FROM trades WHERE asset_class='Mutual Funds'").fetchall():
+        t = con.execute("""SELECT date, amount FROM trades WHERE asset=? AND type IN ('SIP','Buy') AND source NOT IN ('inferred:sip','pending:mf')
+                           ORDER BY date DESC LIMIT 8""", (asset,)).fetchall()
+        if len(t) < 3:
+            continue
+        # the SIP amount is the most common recent amount (one-off lump sums don't change it)
+        buckets = {}
+        for x in t:
+            k = next((b for b in buckets if abs(b - x["amount"]) <= 3), x["amount"])
+            buckets.setdefault(k, []).append(x["date"])
+        amt, dates = max(buckets.items(), key=lambda kv: len(kv[1]))
+        held = con.execute("SELECT COALESCE(SUM(CASE WHEN type='Sell' THEN -units ELSE units END),0) FROM trades WHERE asset=?", (asset,)).fetchone()[0]
+        recent = (dt.date.today() - dt.date.fromisoformat(max(dates))).days <= 180
+        if len(dates) >= 3 and held > 0.001 and recent:          # only SIPs that are still running
+            funds[asset] = {"amount": amt, "last": max(dates)}
+    since = con.execute("SELECT MAX(date) FROM trades WHERE asset_class='Mutual Funds' AND source LIKE 'seed_xlsx%'").fetchone()[0]
+    flows = con.execute("""SELECT id, ts, amount, direction, merchant FROM txns WHERE kind IN ('investment','redemption')
+                           AND substr(ts,1,10) > ? AND (merchant LIKE '%ZERODHA%' OR merchant LIKE '%CLEARING%' OR merchant LIKE '%ICCL%' OR merchant LIKE 'BSE%')
+                           ORDER BY ts""", (since,)).fetchall()
+    added, pool, explained = 0, [], set()
+    for d in flows:
+        day = d["ts"][:10]
+        if d["direction"] == "credit":
+            # a redemption payout settles 0-6 days after the sale: match one-to-one to a recorded MF sale
+            hit = con.execute(f"""SELECT id FROM trades WHERE asset_class='Mutual Funds' AND type='Sell' AND source<>'pending:mf'
+                                  AND ABS(amount - ?) <= MAX(0.02 * ?, 5) AND julianday(?) - julianday(date) BETWEEN 0 AND 6
+                                  AND id NOT IN ({",".join(map(str, explained)) or 0})
+                                  ORDER BY ABS(amount - ?) LIMIT 1""", (d["amount"], d["amount"], day, d["amount"])).fetchone()
+            if hit:
+                explained.add(hit["id"])
+            elif d["amount"] >= 1000:
+                pool.append((day, -d["amount"], d["id"]))
+            continue
+        hit = con.execute(f"""SELECT id FROM trades WHERE asset_class='Mutual Funds' AND type IN ('SIP','Buy') AND ABS(amount - ?) <= 3
+                              AND ABS(julianday(date) - julianday(?)) <= 3 AND source NOT IN ('inferred:sip','pending:mf')
+                              AND id NOT IN ({",".join(map(str, explained)) or 0}) ORDER BY ABS(julianday(date) - julianday(?)) LIMIT 1""",
+                          (d["amount"], day, day)).fetchone()
+        if hit:                                   # one recorded purchase explains exactly one bank debit
+            explained.add(hit["id"])
+            continue
+        match = [a for a, f in funds.items() if abs(f["amount"] - d["amount"]) <= 3 and day > f["last"]]
+        if len(match) == 1:
+            a = match[0]
+            alloc = (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat()
+            nav = price_on(con, a, "Mutual Funds", alloc) or price_on(con, a, "Mutual Funds", day)
+            if nav:
+                con.execute("INSERT INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?)", (alloc, "Mutual Funds", a, "SIP", round(d["amount"] * 0.99995 / nav, 3), nav,
+                                                                 d["amount"], "Zerodha Coin", "inferred:sip", f"txn:{d['id']}", "bank"))
+                added += 1
+                continue
+        pool.append((day, d["amount"], d["id"]))
+    con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES('MF flows awaiting statement','Mutual Funds','cost',NULL)")
+    for day, amt, tid in pool:
+        con.execute("INSERT INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (day, "Mutual Funds", "MF flows awaiting statement", "Buy" if amt > 0 else "Sell", abs(amt), 1.0, abs(amt),
+                     "Zerodha Coin", "pending:mf", f"txn:{tid}", "bank"))
+    con.commit()
+    return {"sip_inferred": added, "unattributed": len(pool), "net_pending": round(sum(a for _, a, _ in pool), 2)}

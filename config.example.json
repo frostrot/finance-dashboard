@@ -1,0 +1,107 @@
+{
+  "_readme": "Copy to config.json (scripts/setup.sh does this). config.json is git-ignored: put your personal values there, never here.",
+  "gmail": {
+    "user": "",
+    "accounts": [],
+    "lookback_days_first_run": null,
+    "_comment": "user = your Gmail address. accounts = extra mailboxes [{user,label}] merged into the same net worth (scripts/add-mailbox.sh). App passwords live in macOS Keychain (service finboard-gmail). lookback null = read all mail ever."
+  },
+  "primary_accounts": {
+    "_comment": "bank -> last 4 digits of YOUR savings account, used when an SMS only names the other party (e.g. NEFT confirmations)",
+    "HDFC": "1234"
+  },
+  "document_password_templates": [],
+  "_document_password_templates_comment": "extra statement-password rules for your banks, e.g. \"{N4}{id:hdfc_customer}\". Fields are listed in README step 3. Built-in rules cover the common ones.",
+  "importer": {
+    "_comment": "Optional one-time import of an existing trade log: python -m finboard seed path/to/file.xlsx",
+    "file": "data/seed/trades.xlsx",
+    "sheet": "Trade_SIP_Log",
+    "us_stocks": [
+      "AAPL"
+    ],
+    "unlisted": [],
+    "rename": {}
+  },
+  "mf_scheme_codes": {
+    "_comment": "fund name in your trade log -> AMFI scheme code (search https://api.mfapi.in/mf/search?q=...). Funds found in emails/statements are resolved automatically."
+  },
+  "mf_aliases": {
+    "quant active": "Quant Multi Cap Fund"
+  },
+  "yahoo_overrides": {
+    "M&M": "M&M.NS",
+    "BTC": "BTC-INR",
+    "ETH": "ETH-INR",
+    "USDT": "USDT-INR"
+  },
+  "symbol_aliases": {},
+  "isin_aliases": {
+    "_comment": "ISIN -> ledger symbol for unlisted/renamed shares that NSE's list doesn't cover"
+  },
+  "coingecko_ids": {
+    "BTC": "bitcoin",
+    "ETH": "ethereum",
+    "USDT": "tether",
+    "SOL": "solana"
+  },
+  "manual_prices": {
+    "_comment": "INR per unit for assets with no public price feed (pre-IPO / unlisted shares)"
+  },
+  "platforms": {
+    "_comment": "asset -> app/broker that holds it (statements fill most of this automatically)"
+  },
+  "default_platform": {
+    "Mutual Funds": "Zerodha Coin",
+    "Stocks": "Zerodha",
+    "Crypto": "CoinDCX",
+    "US Stocks": "INDmoney",
+    "Gold": "Zerodha"
+  },
+  "ppf_rate": 0.071,
+  "gold_grams_per_unit": 1,
+  "target_allocation": {
+    "Mutual Funds": 0.55,
+    "Stocks": 0.15,
+    "US Stocks": 0.1,
+    "Crypto": 0.05,
+    "Gold": 0.05,
+    "PPF": 0.05,
+    "Cash": 0.05
+  },
+  "monthly_budget": {
+    "Food & Dining": 15000,
+    "Shopping": 15000,
+    "Groceries": 10000,
+    "Travel": 10000,
+    "Entertainment": 5000
+  },
+  "self_patterns": [
+    "^YOUR NAME"
+  ],
+  "_self_patterns_comment": "regexes matching how YOUR name appears as a UPI/NEFT payee: transfers to yourself are not spending",
+  "category_rules": [
+    {
+      "kind": "income",
+      "category": "Salary",
+      "pattern": "EMPLOYER NAME|^SAL-"
+    },
+    {
+      "kind": "spend",
+      "category": "Family support",
+      "pattern": "^FAMILY MEMBER NAME"
+    }
+  ],
+  "_category_rules_comment": "checked before the built-in rules; edits re-apply to your whole history on the next run",
+  "bank_investments": [
+    {
+      "pattern": "liquiloan|NDX P2P",
+      "asset": "LiquiLoans",
+      "class": "P2P Lending",
+      "platform": "LiquiLoans"
+    }
+  ],
+  "accounts": {
+    "names": {},
+    "_comment": "optional: last-4 digits -> one account name (e.g. two cards sharing one statement)"
+  }
+}

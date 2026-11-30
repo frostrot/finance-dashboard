@@ -1,0 +1,29 @@
+# CLAUDE.md
+
+Guidance for Claude (and humans) working in this repo.
+
+## Setup / run
+Follow README.md "Setup". Key commands:
+- tests: `.venv/bin/python -m pytest backend -q`
+- one pipeline cycle: `.venv/bin/python -m finboard tick`
+- API + UI (foreground): `.venv/bin/python -m finboard.api.server` → http://127.0.0.1:8765
+- services: `scripts/install-services.sh` (re-run after code changes to restart them)
+- UI check: `cd automation && node tools/console-errors.mjs http://127.0.0.1:8765/` (silent = clean) and
+  `node tools/screenshot.mjs http://127.0.0.1:8765/ /tmp/ui.png [tab] [dark]`
+
+## Hard rules
+- **Never commit personal data.** No real messages, account/card numbers, names, PANs or emails in code, tests or
+  docs. Use synthetic samples (`XX1234`, `Jane Doe`). Personal values belong in `config.json`, `data/` or Keychain.
+  The pre-commit hook enforces this; don't bypass it with `--no-verify`.
+- Never ask a user to paste secrets into chat; use the Keychain commands in README step 3.
+- Gmail access is read and label only. Never delete or send mail.
+- The SMS reader needs Full Disk Access for the venv Python. Your own shell usually lacks it, so test SMS changes
+  through the launchd job (`launchctl kickstart -k gui/$(id -u)/com.finboard.tick`) or with synthetic tests.
+
+## Conventions
+- Parsers return lists of dicts with a `kind`; unrecognised money-like messages go to `unparsed`, never silently dropped.
+- Derived data must be idempotent: recompute from stored source rows each run (see docs/ARCHITECTURE.md).
+- Matching between sources is one-to-one and follows the precedence table in docs/ARCHITECTURE.md.
+- Before changing a parser, check the real distribution of formats (the `unparsed` and `missed` tables), then add a
+  synthetic test for every new wording.
+- Validate money logic against an independent truth (a statement balance, a CAS, a tradebook), not just "looks right".

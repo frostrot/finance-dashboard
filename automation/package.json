@@ -1,0 +1,15 @@
+{
+  "name": "finboard-automation",
+  "version": "1.0.0",
+  "description": "Browser automation for finboard (Playwright driving a local Chromium browser).",
+  "scripts": {
+    "login": "node task.mjs login",
+    "task": "node task.mjs run",
+    "screenshot": "node tools/screenshot.mjs",
+    "console-errors": "node tools/console-errors.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.47.2"
+  },
+  "private": true
+}

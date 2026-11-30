@@ -1,0 +1,177 @@
+# finboard
+
+A **local, private personal-finance dashboard** for Indian investors. It tracks net worth, investments and cash flow,
+and updates itself every 5 minutes from data you already receive:
+
+- **Gmail**: bank/card alerts, card and bank statements, consolidated statements (CAS), broker and fund-house mails
+- **SMS** (Messages app on a Mac linked to your iPhone): bank, card, NACH, NPS and fund-house messages
+- **Statements and exports**: bank account statements, card statements, CDSL/NSDL/CAMS CAS, Zerodha tradebook CSVs
+- **Free price feeds**: AMFI NAVs, NSE/US stocks (Yahoo), crypto (CoinGecko), gold (IBJA), NPS (npsnav.in)
+
+Everything runs on your Mac. Your data stays in `data/` and secrets stay in macOS Keychain. Nothing is sent anywhere
+except read-only requests to public price APIs and IMAP access to your own Gmail.
+
+
+---
+
+## For Claude / automated setup
+
+Follow **Setup** top to bottom. Every step has a *Verify* command; do not continue past a failing verify.
+Steps marked **USER** need a human (passwords, 2FA, macOS permission dialogs). Ask the user to run those
+(in Claude Code: prefix with `!`) and never ask them to paste a secret into chat.
+
+---
+
+## Requirements
+
+| Requirement | Why | Required? |
+|---|---|---|
+| macOS 13+ | launchd services, Keychain, Messages database | yes |
+| Python 3.11+ (installed by `uv`) | backend | yes |
+| [uv](https://docs.astral.sh/uv/) (`brew install uv`) | creates the venv and fetches Python | recommended |
+| Node 18+ and a Chromium browser (Brave/Chrome) | optional browser automation and UI screenshots | optional |
+| `sqlite3` CLI (preinstalled on macOS) | `scripts/set-balance.sh` | yes |
+
+## Access you will grant
+
+| Access | What it enables | How | Stored where |
+|---|---|---|---|
+| **Gmail app password** (per mailbox) | read-only IMAP sync plus applying a `Finance` label | Google Account → Security → 2-Step Verification on → [App passwords](https://myaccount.google.com/apppasswords) | Keychain `finboard-gmail` |
+| **Full Disk Access** for the venv's Python | reading SMS from `~/Library/Messages/chat.db` (read-only) | System Settings → Privacy & Security → Full Disk Access | macOS |
+| **PAN** | opens CAS, NSE, KFintech and many bank PDFs | Keychain (below) | Keychain `finboard-cas` / `pan` |
+| **Name + date of birth** | card and bank statement passwords (e.g. `NAME` first 4 letters + `DDMM`) | Keychain | `finboard-cas` / `name`, `dob` |
+| **PRAN** (optional) | NPS documents | Keychain | `finboard-cas` / `pran` |
+| **Other identifiers** (optional, any bank or broker) | statements whose password uses a customer ID, CIF, CRN, client ID, etc. | Keychain, one entry per identifier, named `id:<anything>` | `finboard-cas` / `id:<name>` |
+
+Gmail access is **read** plus **labels/archive only**: the organiser adds a `Finance` label and archives money mail
+out of the inbox. It never deletes or sends mail.
+
+---
+
+## Setup
+
+### 1. Clone and install
+```sh
+git clone <your-fork-url> finboard && cd finboard
+scripts/setup.sh
+```
+Creates `.venv`, installs the backend (`pip install -e backend`), installs automation deps if Node exists, creates
+`data/` and `logs/`, copies `config.example.json` → `config.json`, and installs the privacy pre-commit hook.
+
+*Verify:* `.venv/bin/python -m pytest backend -q` → all tests pass.
+
+### 2. Edit `config.json`
+Minimum: `gmail.user` (your Gmail address) and `primary_accounts` (bank label → last 4 digits of your savings account;
+labels: `HDFC`, `ICICI`, `SBI`, `Axis`, `Kotak`, `IDFC First`, `Yes`, `IndusInd`, ... see `BANKS` in `core/parsers.py`).
+Optional: `self_patterns` (how your name appears as a payee), `category_rules` (employer name → Salary, family
+names, etc.), `target_allocation`, `monthly_budget`. Every key is explained inline in `config.example.json`.
+
+*Verify:* `.venv/bin/python -c "import json; json.load(open('config.json'))"` prints nothing.
+
+### 3. Store secrets in Keychain (**USER**)
+Each command prompts for the value; nothing is echoed or written to disk.
+```sh
+scripts/add-mailbox.sh                                                           # Gmail address + app password; repeat per mailbox
+security add-generic-password -s finboard-cas -a pan  -T /usr/bin/security -w    # PAN, upper case
+security add-generic-password -s finboard-cas -a name -T /usr/bin/security -w    # name as on statements, e.g. FIRST LAST
+security add-generic-password -s finboard-cas -a dob  -T /usr/bin/security -w    # DDMMYYYY
+security add-generic-password -s finboard-cas -a pran -T /usr/bin/security -w    # optional
+# optional, any number, any bank/broker: a customer ID / CIF / CRN a statement password needs
+security add-generic-password -s finboard-cas -a id:hdfc_customer -T /usr/bin/security -w
+```
+**How statement passwords work (any bank):** the emails that carry protected PDFs state their rule, such as "first
+4 letters of your name in capitals + date of birth (DDMM)" or "your customer ID". finboard builds candidates from
+built-in templates covering the common Indian rules (`{PAN}`, `{N4}{DDMM}`, `{n4}{DDMM}`, `{DDMMYYYY}`,
+`{N4}{ID}`, `{ID}`, ...), where `{ID}` is tried with every `id:*` value you stored. For a rule the defaults
+don't cover, add a template to `config.json`:
+```json
+"document_password_templates": ["{N4}{id:hdfc_customer}", "{PAN}{YYYY}"]
+```
+Fields: `{PAN}` `{pan}` `{N4}`/`{n4}`/`{Nn4}` (first 4 letters of name: upper/lower/capitalised) `{DDMM}`
+`{DDMMYYYY}` `{YYYY}` `{YY}` `{PRAN}` `{ID}` `{ID4}` (last 4 of an ID) and `{id:<name>}`. A PDF that no candidate
+opens stays in `data/failed/` and is retried automatically after you add the missing value.
+*Verify:* `scripts/add-mailbox.sh` ends with `login OK`.
+
+### 4. (Optional) Import your existing trade history
+If you kept a trade log spreadsheet (columns: Date, Asset Class, Asset Name, Type, Units, Price, Total Amount):
+```sh
+.venv/bin/python -m finboard seed path/to/trades.xlsx
+.venv/bin/python -m finboard history          # backfill price history for the net-worth chart (2-5 min)
+```
+Without it, history builds from your email, SMS, statements and broker exports instead.
+
+### 5. Start the services
+```sh
+scripts/install-services.sh
+```
+Installs three launchd agents: `com.finboard.server` (dashboard and API, always on), `com.finboard.tick` (every 5
+minutes) and `com.finboard.nightly` (02:30). The first tick reads **all** past matching mail, which can take 5-15 minutes.
+
+*Verify:* `curl -s http://127.0.0.1:8765/api/health` → `{"ok": true}`, then open **http://127.0.0.1:8765**.
+
+### 6. Enable SMS (**USER**, optional but recommended)
+1. On your iPhone: Settings → Messages → Text Message Forwarding → enable this Mac.
+2. Grant **Full Disk Access** to the path printed by `install-services.sh` (System Settings → Privacy & Security →
+   Full Disk Access → `+` → `Cmd-Shift-G` → paste the path).
+
+*Verify:* within 5 minutes the **Pipeline** tab shows an `sms` job with `scanned > 0`.
+
+### 7. Make it exact (recommended, monthly)
+Alerts never cover everything: interest, dividends and small UPI payments often send no SMS or email. Ground truth
+comes from documents, which are picked up automatically when they arrive in Gmail or are saved to `~/Downloads`:
+- **Bank account statement** (subscribe to monthly e-statements by email): makes cash exact
+- **Consolidated Account Statement** from CDSL, NSDL or CAMS (monthly, by email): checks every holding
+- **Zerodha tradebook** (Console → Reports → Tradebook → CSV, saved to Downloads): exact MF and stock trades
+- After checking your banking app: `scripts/set-balance.sh <amount>` re-anchors the cash balance
+
+---
+
+## Daily use
+- Dashboard: http://127.0.0.1:8765 (Overview, Investments, Cash flow, Pipeline)
+- **Pipeline** tab: job health, emails/SMS no parser understood, holdings vs depository statement
+- Manual run: `.venv/bin/python -m finboard tick` (jobs: `live mail sms organize inbox history snapshot tick nightly seed`)
+- Logs: `logs/*.log`
+
+## Troubleshooting
+| Symptom | Fix |
+|---|---|
+| `mail -> skipped: ...` | set `gmail.user` in config.json and run `scripts/add-mailbox.sh` |
+| `sms -> no access` | Full Disk Access is missing for the exact path printed by `install-services.sh` |
+| a PDF stays in `data/failed/` | its password isn't derivable from Keychain; the email body usually says the rule. Add the missing value (step 3) |
+| cash looks wrong | load a bank statement, or `scripts/set-balance.sh <amount>` |
+| a fund's units look wrong | save a Zerodha tradebook CSV to Downloads, or forward a CAS to your Gmail |
+| dashboard down | `scripts/install-services.sh` (re-run is safe); check `logs/server.log` |
+
+## Uninstall
+`scripts/uninstall-services.sh` removes the services. Delete the folder to remove all data. Remove the Keychain
+entries with `security delete-generic-password -s finboard-gmail -a <email>` (and `finboard-cas`).
+
+## Project layout
+```
+backend/finboard/
+  core/        config, database, parsers (email/SMS wording), ingest (storage, dedupe, categories), reconcile
+  sources/     gmail, sms, inbox (PDF/CSV), statements, tradebook, organize (Gmail labels), prices, importer
+  analytics/   portfolio (FIFO, XIRR, tax, history), cashflow (income, spend, subscriptions, balances)
+  api/         Flask JSON API; also serves the frontend
+  cli.py       python -m finboard <job>
+backend/tests/ parser tests on synthetic samples
+frontend/      static dashboard (index.html, src/app.js, src/styles.css); no build step
+automation/    Playwright runner driving your Chromium browser (login once, run tasks headless)
+deploy/        launchd templates      scripts/   setup, services, mailbox, balance, privacy check
+docs/          architecture and data-source notes
+```
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how sources are merged and which source wins.
+
+## Privacy
+- `config.json`, `data/`, `logs/`, `automation/profile/` and `.private-patterns` are git-ignored.
+- The pre-commit hook (`scripts/check-private-data.sh`) blocks commits containing personal files, PAN-shaped
+  strings, personal email addresses, or anything listed in your local `.private-patterns`.
+- The API binds to `127.0.0.1` only.
+
+## Contributing
+New bank or broker formats are the most valuable contribution. Add a parser in `backend/finboard/core/parsers.py`
+plus a **synthetic** sample in `backend/tests/test_parsers.py` (never real messages), and run
+`.venv/bin/python -m pytest backend`. See [CLAUDE.md](CLAUDE.md) for conventions.
+
+## License
+MIT. See [LICENSE](LICENSE). This is not financial advice; tax figures are estimates.

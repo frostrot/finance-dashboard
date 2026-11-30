@@ -1,0 +1,78 @@
+"""Pipeline entry point.  python -m finboard <job>   (run from backend/, or after `pip install -e backend`)
+
+jobs:
+  seed      import a trade-log spreadsheet: python -m finboard seed [path.xlsx] (idempotent)
+  live      refresh latest prices for held assets           (launchd: every 5 min)
+  mail      pull + parse new Gmail messages                 (launchd: every 15 min)
+  inbox     parse files dropped in data/inbox (CAS/statements)
+  history   backfill full price history                     (launchd: daily)
+  snapshot  record today's net worth
+  tick      live + mail + inbox + snapshot  (what the scheduler runs)
+  nightly   history + tick
+"""
+import datetime as dt
+import sys
+import traceback
+
+from .analytics import portfolio
+
+from .sources import prices
+
+from .sources import importer as seed
+from .core.db import connect
+
+
+def _log(con, job, ok, detail, started):
+    con.execute("INSERT INTO runs(job,started,finished,ok,detail) VALUES(?,?,?,?,?)",
+                (job, started, dt.datetime.now().isoformat(timespec="seconds"), int(ok), str(detail)[:4000]))
+    con.execute("DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 2000)")
+    con.commit()
+
+
+def job(name):
+    con = connect()
+    started = dt.datetime.now().isoformat(timespec="seconds")
+    try:
+        if name == "seed":
+            detail = seed.run(sys.argv[2] if len(sys.argv) > 2 else None)
+        elif name == "live":
+            detail = prices.refresh_live(con) or "ok"
+        elif name == "history":
+            detail = prices.backfill_history(con) or "ok"
+        elif name == "mail":
+            from .sources import gmail
+            detail = gmail.run(con)
+        elif name == "inbox":
+            from .sources import inbox
+            detail = inbox.run(con)
+        elif name == "sms":
+            from .sources import sms
+            detail = sms.run(con)
+        elif name == "organize":
+            from .sources import organize
+            detail = organize.run(con)
+        elif name == "snapshot":
+            s = portfolio.snapshot(con)
+            detail = f"net worth {s['net_worth']:,.0f}"
+        else:
+            raise SystemExit(__doc__)
+        _log(con, name, True, detail, started)
+        print(name, "->", detail)
+    except SystemExit:
+        raise
+    except Exception:
+        tb = traceback.format_exc()
+        _log(con, name, False, tb, started)
+        print(name, "FAILED\n", tb, file=sys.stderr)
+
+
+def main():
+    name = sys.argv[1] if len(sys.argv) > 1 else "tick"
+    plan = {"tick": ["live", "mail", "sms", "organize", "inbox", "snapshot"],
+            "nightly": ["history", "live", "mail", "sms", "organize", "inbox", "snapshot"]}.get(name, [name])
+    for j in plan:
+        job(j)
+
+
+if __name__ == "__main__":
+    main()
