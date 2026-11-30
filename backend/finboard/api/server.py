@@ -2,6 +2,7 @@
 from ..core.config import load_config
 import datetime as dt
 import json
+from .. import pipeline
 import threading
 import time
 
@@ -55,6 +56,7 @@ def build():
         "gmail_last_sync": get_state(con, "gmail_last_sync"), "gmail_configured": bool(load_config()["gmail"].get("user")),
         "reconciliation": recon, "latest_price_date": price_age,
         "trade_sources": [dict(r) for r in con.execute("SELECT source, COUNT(*) n, MAX(date) last FROM trades GROUP BY source")],
+        "coverage": pipeline.coverage(con), "documents": pipeline.documents(con),
     }
     return _clean({"portfolio": p, "cashflow": cf, "history": hist, "health": health,
                    "generated": dt.datetime.now().isoformat(timespec="seconds")})

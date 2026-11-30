@@ -12,7 +12,8 @@ import shutil
 from ..core.parsers import broker_name
 from ..core.db import ROOT, set_state
 from .gmail import secret
-from ..core.ingest import resolve_mf, seed_cutoff
+from ..core import authority
+from ..core.ingest import resolve_mf
 
 INBOX = ROOT / "data" / "inbox"
 DONE = ROOT / "data" / "processed"
@@ -109,7 +110,6 @@ def run(con):
     if not pdfs:
         return stats_tb if len(stats_tb) > 1 or stats_tb["downloads"] else "no new files"
     stats = {"files": 0, "mf_txns": 0, "reconciled": 0, "failed": 0}
-    cutoff = seed_cutoff(con)
     recon = []
     for f in pdfs:
         data = None
@@ -138,26 +138,29 @@ def run(con):
             continue
         stats["files"] += 1
         d = data if isinstance(data, dict) else data.model_dump()
-        if "folios" in d:                                   # CAMS / KFintech
+        if "folios" in d:                                   # CAMS / KFintech: the MF registrar of record, any broker or app
+            rows, assets = [], []
             for folio in d["folios"]:
                 for sch in folio["schemes"]:
                     asset = resolve_mf(con, sch["scheme"], sch.get("amfi"))
+                    assets.append(asset)
+                    stamp = {}
+                    for t in sch["transactions"]:
+                        if "STAMP" in str(t["type"]).upper():
+                            stamp[str(t["date"])] = stamp.get(str(t["date"]), 0) + abs(float(t["amount"] or 0))
                     for t in sch["transactions"]:
                         typ = TYPE_MAP.get(str(t["type"]).split(".")[-1])
-                        date = str(t["date"])
-                        if not typ or date <= cutoff or not t.get("units"):
-                            continue
-                        units, amt = abs(float(t["units"])), abs(float(t["amount"] or 0))
-                        dup = con.execute("""SELECT 1 FROM trades WHERE asset=? AND ABS(julianday(date)-julianday(?))<=4
-                                             AND ABS(units-?)<0.01""", (asset, date, units)).fetchone()
-                        if dup:
-                            continue
-                        con.execute("INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref)"
-                                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                                    (date, "Mutual Funds", asset, typ, units, float(t["nav"] or 0), amt,
-                                     folio.get("amc"), "cas", f.name))
-                        stats["mf_txns"] += 1
+                        if not typ or not t.get("units"):
+                            continue                         # stamp duty, tax and other rows without units
+                        units = abs(float(t["units"]))
+                        rows.append({"asset": asset, "cls": "Mutual Funds", "date": str(t["date"]),
+                                     "side": "sell" if typ == "Sell" else "buy", "units": units,
+                                     "price": float(t["nav"] or 0) or abs(float(t["amount"] or 0)) / units,
+                                     "amount": (abs(float(t["amount"] or 0)) + (stamp.pop(str(t["date"]), 0) if typ != "Sell" else 0)) or None})
                     recon.append({"asset": asset, "source_units": float(sch["close"]), "source": "CAMS/KFin", "asof": d["statement_period"]["to"]})
+            period = d["statement_period"]
+            authority.save(con, f.name, "cas_mf", rows, _iso(period.get("from") or period.get("from_")), _iso(period["to"]), assets)
+            stats["mf_txns"] += len(rows)
         elif "accounts" in d:                               # NSDL / CDSL
             for acc in d["accounts"]:
                 for e in acc["equities"]:
@@ -274,20 +277,33 @@ def reconcile_holdings(con, recon):
                 r["ok"], r["note"] = True, "matches once in-flight allotment settles"
         rows[(r["asof"], r["asset"])] = r
     out = sorted(rows.values(), key=lambda r: (r["asof"], r["asset"]))
-    latest = max(r["asof"] for r in out)
+    # Two kinds of statement, each complete only for its own scope:
+    #   depository (CDSL/NSDL): every demat holding (stocks, ETFs, SGBs, demat MFs)  -> may declare a stock absent
+    #   registrar (CAMS/KFin):  every non-demat MF folio                               -> checks MF units only
+    scope = lambda r: "registrar" if r["source"].startswith(("CAMS", "KFin")) else "depository"
+    latest_of = {}
+    for r in out:
+        latest_of[scope(r)] = max(latest_of.get(scope(r), ""), r["asof"])
+    current = [r for r in out if r["asof"] == latest_of[scope(r)]]
+    latest = latest_of.get("depository")
+    if not latest:                                   # no depository statement yet: nothing can be declared absent
+        set_state(con, "reconciliation", json.dumps({"checked": dt.datetime.now().isoformat(timespec="seconds"),
+                                                     "latest": max(latest_of.values()), "rows": current}, default=str))
+        con.commit()
+        return
     # stocks the ledger holds in a broker demat that the depository no longer shows
     zerodha = {r["asset"] for r in out if r.get("broker")}
     broker_of = {r["asset"]: r["broker"] for r in out if r.get("broker")}
-    in_latest = {r["asset"] for r in out if r["asof"] == latest}
+    in_latest = {r["asset"] for r in out if r["asof"] == latest and scope(r) == "depository"}
     held = cache.get(latest) or replay([t for t in trades if t["date"] <= latest])[0]
     cls = {t["asset"]: t["asset_class"] for t in trades}
     for a, ls in held.items():
         u = sum(l.units for l in ls)
         if u > 1e-6 and cls.get(a) == "Stocks" and a not in in_latest and (a in zerodha or not any(t["asset"] == a and t["date"] > latest for t in trades)):
-            out.append({"asset": a, "asof": latest, "source": "CDSL (absent)", "source_units": 0.0, "ledger_units": u, "ok": False})
+            out.append({"asset": a, "asof": latest, "source": "Depository (absent)", "source_units": 0.0, "ledger_units": u, "ok": False})
     # email-as-truth for stocks: the depository is complete for this PAN, so correct the ledger to it
     from ..core.reconcile import price_on
-    for r in [r for r in out if r["asof"] == latest and not r["ok"] and cls.get(r["asset"]) == "Stocks"]:
+    for r in [r for r in out if r["asof"] == latest and scope(r) == "depository" and not r["ok"] and cls.get(r["asset"]) == "Stocks"]:
         diff = r["ledger_units"] - r["source_units"]
         if abs(diff) < 1e-6 or con.execute("SELECT 1 FROM trades WHERE asset=? AND source='cas-adjust' AND date=?", (r["asset"], latest)).fetchone():
             continue
@@ -298,5 +314,5 @@ def reconcile_holdings(con, recon):
                      "statement"))
         r["ok"], r["note"] = True, "ledger corrected to depository"
     set_state(con, "reconciliation", json.dumps({"checked": dt.datetime.now().isoformat(timespec="seconds"),
-                                                 "latest": latest, "rows": [r for r in out if r["asof"] == latest],
+                                                 "latest": latest, "rows": [r for r in out if r["asof"] == latest_of[scope(r)]],
                                                  "history_mismatches": sum(1 for r in out if not r["ok"])}))

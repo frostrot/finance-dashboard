@@ -200,3 +200,46 @@ def test_broker_detection():
     assert broker_name("NSDL NEXTBILLION TECHNOLOGY PVT LTD") == "Groww"
     assert broker_name("UPSTOX SECURITIES") == "Upstox" and broker_name("random dp") is None
     assert MF_PLATFORM.get("Groww", "Groww") == "Groww"
+
+
+def test_coin_failed_order_is_not_a_purchase():
+    body = ("Coin ver 3.0 Hi Jane, Here are your latest mutual fund updates. Order failed Fund Remarks EXAMPLE NIFTY INDEX FUND - "
+            "DIRECT PLAN - GROWTH Payment not initiated from client end Order value: ₹5000.0000 Any funds debited from your bank account will be refunded")
+    r = parse_invest("noreply-coin@qmailer.zerodha.net", "Coin by Zerodha - Order report - 01-01-2026", body, NOW)
+    assert [(x["kind"], x["fund"], x["amount"]) for x in r] == [("mf_failed", "EXAMPLE NIFTY INDEX FUND - DIRECT PLAN - GROWTH", 5000.0)]
+
+
+@pytest.mark.parametrize("body,expect", [
+    ("Purchase confirmation Fund Amount EXAMPLE FLEXI CAP FUND - DIRECT PLAN GROWTH Folio no.: 12345678, NAV: 50.00 ₹10000.0 200.000",
+     [("EXAMPLE FLEXI CAP FUND - DIRECT PLAN GROWTH", 10000.0, 200.0, "Buy")]),
+    ("Here are your latest mutual fund updates. Allotment success Fund Amount EXAMPLE MULTI CAP FUND - DIRECT GROWTH PLAN Folio no.: 1234, "
+     "NAV: ₹100.00 Stamp Duty: ₹1 ₹9999 99.99 units EXAMPLE INDEX FUND - DIRECT PLAN - GROWTH Folio no.: 5678, NAV: ₹20.00 Stamp Duty: ₹1.25 "
+     "₹24,998.75 1,249.937 units Best, Team",
+     [("EXAMPLE MULTI CAP FUND - DIRECT GROWTH PLAN", 9999.0, 99.99, "Buy"), ("EXAMPLE INDEX FUND - DIRECT PLAN - GROWTH", 24998.75, 1249.937, "Buy")]),
+])
+def test_coin_v3_layouts(body, expect):
+    r = parse_invest("noreply-coin@qmailer.zerodha.net", "Coin by Zerodha - Allotment report - 01-01-2026", body, NOW)
+    assert [(x["fund"], x["amount"], x["units"], x["type"]) for x in r] == expect
+
+
+def test_coin_sip_registration_is_not_a_trade():
+    r = parse_invest("noreply-coin@qmailer.zerodha.net", "Coin by Zerodha — Updates — 01-01-2026",
+                     "Here are your latest mutual fund updates. SIP mandate order Fund Amount Example Index Fund - Direct Plan - Growth "
+                     "₹5,000.00 Cycle: 15-Days Amount will be debited automatically", NOW)
+    assert r == [{"kind": "noise"}]
+
+
+@pytest.mark.parametrize("text,ref", [
+    ("Debit INR 500.00 Axis Bank A/c XX1234 01-01-26 10:00:00 UPI/P2M/600000000001/SHOP NAME", "600000000001"),
+    ("IMPS/P2A/600000000002/JANE", "600000000002"),
+    ("Rs.500.00 debited from a/c **1234 on 05-01-26 to VPA jane@okbank (UPI Ref No 600000000003).", "600000000003"),
+    ("ICICI Bank Acct XX123 debited for Rs 1,500.00 on 14-Jan-26; SHOP credited. UPI:600000000004.", "600000000004"),
+    ("Sent Rs.250.00 from Kotak Bank AC X1234 to jane@okbank on 05-01-26.UPI Ref 600000000005.", "600000000005"),
+    ("NEFT/MB/AXOMB00000000001/JANE ROE", "AXOMB00000000001"),
+    ("Credit INR 90000.00 NEFT/HDFCH00012345678/ACME CORP", "HDFCH00012345678"),
+    ("ACH-DR-EXAMPLE AMC LTD", None),
+    ("NEFT/HDFCH0/ACME", None),
+])
+def test_txn_ref(text, ref):
+    from finboard.core.parsers import txn_ref
+    assert txn_ref(text) == ref

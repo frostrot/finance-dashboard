@@ -1,0 +1,204 @@
+"""Bank account and credit card alerts (email and SMS). Field-based: amount + direction, account, date, counterparty,
+balance are extracted independently, because banks reword alerts every year or two."""
+import datetime as dt
+import re
+
+from .common import NUM, clean, counterparty, cur_code, flat, money, parse_date, trim_core
+from .institutions import BANKS, _primary
+
+# ---------------------------------------------------------------- bank account alerts (field extraction)
+_AMT_DIR = [
+    r"(?:INR|Rs\.?)\s?" + NUM + r"\s+(?:has been |was |is )?(debited|credited)",
+    r"(?:is|has been|was)\s+(debited|credited)\s+(?:with|by|for)\s+(?:INR|Rs\.?)\s?" + NUM,
+    r"\b(debited|credited)\s+(?:with|by|for)\s+(?:INR|Rs\.?)\s?" + NUM,
+    r"^(Debit|Credit) INR " + NUM + r" Axis Bank A/c",                     # Axis SMS (2025+)
+    # generic wordings used by most other Indian banks
+    r"\b(debited|credited)\s+(?:with\s+|by\s+|for\s+)?(?:INR|Rs\.?|₹)\s?" + NUM,        # "A/C X1234 Debited INR 500.00"
+    r"\b(Sent|Received|Paid|Withdrawn|Deposited)\s+(?:INR|Rs\.?|₹)\s?" + NUM,           # "Sent Rs.500.00 from ... AC X1234"
+    r"(?:INR|Rs\.?|₹)\s?" + NUM + r"\s+(?:has been |was )?(sent|received|paid|withdrawn|deposited|transferred)\b",
+]
+_DEBIT_WORDS = ("debited", "debit", "sent", "paid", "withdrawn", "transferred")
+_INFO = [
+    r"Info\s?[:\-]\s?(.+?)(?:\.\s(?:Avl|Avbl|Available|For any|Call|To check|Please|Should|If|Chk)|\sUse your|\sIf you|\sCall\s|\sChk Bal|\.?\s*$)",
+    r"\bIST (?:at|by|for) (.+?)(?:\.\s(?:Avl|Avbl|Available|For|Call|To check|Please|Should)|\sIf you|\.?\s*$)",
+    r"\d{2}:\d{2}:\d{2} (?:at|by) (.+?)(?:\.\s(?:Avl|Avbl|Available|For|Call|Please|Should)|\.?\s*$)",
+    r"towards (.+?)(?:\.\s|\sNew Bal|$)",
+    r";\s*(.+?) credited",
+    r"\d\d:\d\d:\d\d,? ((?:UPI|NEFT|IMPS|RTGS|ACH)[/-]\S+(?: \S+)*?)(?= Not you| Not You| WhatsApp| Avl| Call|\.|$)",
+    r"\d\d-\d\d-\d\d \d\d:\d\d:\d\d (.+?)(?= WhatsApp| Not You| Avl|$)",      # Axis SMS (2025+)
+    r"IST ((?:UPI|NEFT|IMPS|IFT|ACH|RTGS|MMT)[/-].+?)(?= - Axis| Not| Chk|\. |$)",
+    # generic: "... to VPA name@bank on ...", "-Transferred to MR X.", "from ACME LTD on 05-01-26"
+    r"\b(?:to|from)\s+(?:VPA\s+)?([\w.@&' -]{3,40}?)(?=\s+on\s+\d|\s*\(|\s+Ref|\s+UPI|\.\s|\.$|$)",
+    r"Ref:\s?(.+?)\s?\.\s?View bal",
+    r"debited from A/c no\.? XX\d+ on \+?(.+?) \d\d-\d\d-\d{4}",                 # debit card
+]
+_BAL = r"(?:Avbl\.? Bal|Avl\.? Bal|Avail\.? Bal|A/c bal|Available balance|New Bal|Closing Balance)[:\-.]?\s*(?:is\s)?(?:INR|Rs\.?|₹)\s?" + NUM
+
+
+def bank_alert(bank, subject, text, received):
+    if re.search(r"declined|failed|OTP|one time password|login|security question|beneficiary", subject + text[:200], re.I):
+        return []
+    amt = direction = None
+    for i, p in enumerate(_AMT_DIR):
+        m = re.search(p, text, re.I)
+        if m:
+            a, d = (m.group(1), m.group(2)) if (i == 0 or i == len(_AMT_DIR) - 1) else (m.group(2), m.group(1))
+            amt, direction = money(a), "debit" if d.lower() in _DEBIT_WORDS else "credit"
+            break
+    if amt is None:
+        return []
+    acct = re.search(r"(?:a/c|acct|\bac)(?:ount)?(?: no\.?)?\s*(?:[X*x]+|\.\.+)?\s?(\d{3,})", text, re.I)
+    when = parse_date(text[m.start():], received.date()) or received.date()
+    info = None
+    for p in _INFO:
+        mm = re.search(p, text[m.start():], re.I)
+        if mm:
+            info = mm.group(1)
+            break
+    bal = re.search(_BAL, text, re.I)
+    tm = re.search(r"(\d{2}):(\d{2}):(\d{2})", text[m.start():m.start() + 120])
+    ts = dt.datetime.combine(when, dt.time(*map(int, tm.groups())) if tm else received.time())
+    core = trim_core(text[m.start(): m.start() + 400])
+    return [{"kind": "txn", "ts": ts.isoformat(), "account": f"{bank} Bank xx{acct.group(1)[-4:] if acct else '????'}",
+             "account_type": "bank", "direction": direction, "amount": amt, "currency": "INR",
+             "merchant": counterparty(info), "info": info, "balance_after": money(bal.group(1)) if bal else None,
+             "core": core, "raw": text[:700]}]
+
+
+# ---------------------------------------------------------------- credit cards
+_CARD_SPEND = [
+    # Axis SMS (late 2026): "Spent INR 1000.5 using Axis Bank Credit Card no. XX1234 on 01-01-26 10:00:00 IST at SHOP NAME."
+    r"Spent (?P<cur>[A-Z]{3}) (?P<amt>[\d,.]+) using .*?Card no\.? XX(?P<l4>\d{4}) on (?P<d>\d\d-\d\d-\d\d) (?P<t>[\d:]{8}) IST at (?P<m>.+?)\.(?= Avl| |$)",
+    # ICICI SMS: "Rs 12,345.67 spent on ICICI Bank Card XX1234 on 01-Jan-26 at MERCHANT. Avl Lmt"
+    r"(?P<cur>Rs\.?|INR|[A-Z]{3}) ?(?P<amt>[\d,.]+) spent on ICICI Bank Card XX(?P<l4>\d{4}) on (?P<d>\d\d-\w{3}-\d\d) at (?P<m>.+?)\. Avl",
+    # Axis SMS (2025+): "Spent Card no. XX1234 INR 250 01-01-26 10:00:00 FOOD APP Avl Lmt INR ..."
+    r"Spent Card no\.? XX(?P<l4>\d{4}) (?P<cur>[A-Z]{3}) (?P<amt>[\d,.]+) (?P<d>\d\d-\d\d-\d\d) (?P<t>[\d:]{8}) (?P<m>.+?)(?= Avl| SMS BLOCK|$)",
+    # Axis SMS: "Spent INR 500 Axis Bank Card no. XX1234 01-01-26 10:00:00 IST FOOD APP Avl Limit: INR 50000"
+    r"Spent (?P<cur>[A-Z]{3}|Rs\.?) ?(?P<amt>[\d,.]+) Axis Bank Card no\.? XX(?P<l4>\d{4}) (?P<d>\d\d-\d\d-\d\d),? (?P<t>[\d:]{8})(?: IST)? (?P<m>.+?)(?= Avl| Not you|\.|$)",
+    # ICICI SMS: "INR 500.00 spent using ICICI Bank Card XX1234 on 01-Jan-26 on SHOP NAME. Avl Limit: INR ..."
+    r"(?P<cur>[A-Z]{3}|Rs\.?) ?(?P<amt>[\d,.]+) spent using ICICI Bank Card XX(?P<l4>\d{4}) on (?P<d>\d\d-[A-Za-z]{3}-\d\d) on (?P<m>.+?)\. Avl",
+    # Axis: "using your (credit )?card no. XX1234 for INR 500.00 at SHOP NAME on 01-01-2026 10:00:00"
+    r"[Cc]ard no\.? XX(?P<l4>\d{4}) for (?P<cur>[A-Z]{3}|Rs\.?) (?P<amt>[\d,.]+) at (?P<m>.+?) on (?P<d>[\d-]+)(?: (?P<t>[\d:]+))?",
+    # IDFC: "INR 100.00 spent on your IDFC FIRST Bank Credit Card ending XX1234 at SHOP NAME on 01-JAN-2026 at 10:00 AM"
+    r"(?P<cur>[A-Z]{3}|Rs\.?) (?P<amt>[\d,.]+) spent on your .*?Card ending (?:with )?XX(?P<l4>\d{4})\.? at (?P<m>.+?) on (?P<d>\d{1,2}[- ][A-Za-z]{3}[- ]\d{4})",
+    # ICICI: "Credit Card XX1234 has been used for a transaction of USD 40.00 on Jan 01, 2026 at 10:00:00. Info: SHOP NAME."
+    r"Card XX(?P<l4>\d{4}) has been used for a transaction of (?P<cur>[A-Z]{3}) (?P<amt>[\d,.]+) on (?P<d>[A-Za-z]{3} \d{1,2}, \d{4})(?: at (?P<t>[\d:]+))?\. Info: (?P<m>.+?)\. The",
+]
+_CARD_SPEND += [
+    # generic issuer wordings, amount first: "Rs.500.00 spent on HDFC Bank Card x1234 at AMAZON on 2026-01-05:10:00:00",
+    # "INR 500.00 spent on your SBI Credit Card ending 1234 at AMAZON on 05/01/26", "... used at MERCHANT on DATE"
+    r"(?P<cur>Rs\.?|INR|₹|[A-Z]{3}) ?(?P<amt>[\d,]+(?:\.\d+)?) (?:was |has been )?(?:spent|used|debited)(?: on| using| at| via| from)?(?: your)? .{0,40}?Card\s*(?:ending(?: with)?|no\.?|x+|X+|\*+)\s?[xX*]*(?P<l4>\d{4}) (?:at|on|towards) (?P<m>.+?) on (?P<d>[\w/:,-]+(?: \d{1,2},? \d{4})?)",
+    # card + date before merchant: "INR 500.00 spent on Kotak Credit Card x1234 on 05-Jan-2026 at AMAZON"
+    r"(?P<cur>Rs\.?|INR|₹|[A-Z]{3}) ?(?P<amt>[\d,]+(?:\.\d+)?) (?:was |has been )?(?:spent|used|debited)(?: on| using| at| via| from)?(?: your)? .{0,40}?Card\s*(?:ending(?: with)?|no\.?|x+|X+|\*+)\s?[xX*]*(?P<l4>\d{4}) on (?P<d>[\w/:-]+) at (?P<m>.+?)(?:\.\s|\. |\.$| Avl|$)",
+]
+_CARD_PAY = [
+    r"(?:Rs|INR)\.? ?(?P<amt>[\d,.]+) (?:has been )?credited to .*?Credit Card (?:no\.? )?XX(?P<l4>\d{4})(?: on (?P<d>[\w-]+))?",
+    r"payment of INR (?P<amt>[\d,.]+) towards your .*?Card XX(?P<l4>\d{4})(?: on (?P<d>\d{1,2} \w{3},? \d{4}))?",
+    r"Payment of (?:Rs\.?|INR) ?(?P<amt>[\d,.]+) (?:was |has been )?received (?:on|towards) your .*?Card (?:ending (?:with )?|no\.? )?XX(?P<l4>\d{4})(?: (?:through [\w ]+ )?on (?P<d>[\w ,-]+?\d{2,4}))?",
+    r"(?:payment|amount) of (?:Rs\.?|INR) ?(?P<amt>[\d,.]+) .*?credited to your .*?Card (?:ending|no\.?|XX) ?XX?(?P<l4>\d{4})",
+]
+_CARD_REFUND = r"(?:refund|reversal|credit|transaction) of ?(?:INR|Rs\.?) ?(?P<amt>[\d,.]+) (?:on your |.*?)Card (?:ending (?:with )?|no\.? )XX(?P<l4>\d{4})(?=.*(?:reversed|refund|credited))"
+
+
+def card_alert(bank, subject, text, received):
+    if re.search(r"declined|OTP|one time password|blocking|delivery|approved|application|dispatched", subject, re.I):
+        return []
+    for p in _CARD_SPEND:
+        m = re.search(p, text)
+        if m:
+            g = m.groupdict()
+            when = parse_date(g["d"], received.date(), 400) or received.date()
+            t = dt.time(*map(int, g["t"].split(":")[:3])) if g.get("t") and g["t"].count(":") == 2 else received.time()
+            return [{"kind": "txn", "ts": dt.datetime.combine(when, t).isoformat(), "account": f"{bank} CC xx{g['l4']}",
+                     "account_type": "card", "direction": "debit", "amount": money(g["amt"]), "currency": cur_code(g["cur"]),
+                     "merchant": g["m"].strip()[:60], "core": m.group(0), "raw": text[:700]}]
+    for p in _CARD_PAY:
+        m = re.search(p, text, re.I)
+        if m:
+            g = m.groupdict()
+            when = parse_date(g.get("d") or "", received.date(), 60) or received.date()
+            cb = re.search(r"cash ?back|last month spends|reward", text, re.I)
+            return [{"kind": "txn", "ts": dt.datetime.combine(when, received.time()).isoformat(), "account": f"{bank} CC xx{g['l4']}",
+                     "account_type": "card", "direction": "credit", "amount": money(g["amt"]), "currency": "INR",
+                     "merchant": "Cashback" if cb else "Card payment",
+                     "core": "cashback refund" if cb else "credit card payment received", "raw": text[:700]}]
+    m = re.search(_CARD_REFUND, text, re.I)
+    if m:
+        return [{"kind": "txn", "ts": received.isoformat(), "account": f"{bank} CC xx{m.group('l4')}", "account_type": "card",
+                 "direction": "credit", "amount": money(m.group("amt")), "currency": "INR", "merchant": "Refund",
+                 "core": "refund", "raw": text[:700]}]
+    return []
+
+
+def card_statement(bank, subject, text, received):
+    l4 = re.search(r"(?:XX+|ending (?:with )?X*)(\d{2,4})\b", subject + " " + text)
+    pats = [
+        r"Total Amount Due\s*(?:₹|Rs\.?|INR)\s?" + NUM,                                    # ICICI
+        r"Payment Due Date \(DD-MM-YYYY\)\s*" + NUM + r"\s*(Dr|Cr)?",                       # Axis table
+        r"Total Amount Due Rewards Earned Payment Due Date [\d/-]+ ₹?\s?" + NUM,            # IDFC table (old)
+        r"Total Amount Due\s+" + NUM,                                                       # IDFC summary (new)
+    ]
+    for p in pats:
+        m = re.search(p, text)
+        if m:
+            amt = money(m.group(1))
+            if m.lastindex and m.lastindex >= 2 and m.group(2) == "Cr":
+                amt = -amt
+            return [{"kind": "card_statement", "bank": bank, "last4": l4.group(1) if l4 else "????",
+                     "amount": amt, "ts": received.isoformat()}]
+    return []
+
+
+# sender/subject/statement text -> bank label (labels are what config.json "primary_accounts" keys refer to)
+
+
+_SMS_STATEMENT = [
+    r"Card XX(?P<l4>\d{4}) bill due by .*?Total (?:Due|Amt): INR (?P<amt>[\d,.]+)",
+    r"Card XX(?P<l4>\d{4}) is here .*?Total Due: INR (?P<amt>[\d,.]+)",
+    r"Card XX(?P<l4>\d{4}) Statement is sent .*?Total of Rs (?P<amt>[\d,.]+)",
+    r"Statement for your Axis Bank Credit Card XX(?P<l4>\d{4}) of INR (?P<amt>[\d,.]+) has been generated",
+    r"Statement generated for .*?Credit Card no\. \*+(?P<l4>\d{4})\. Total amt\. due INR (?P<amt>[\d,.]+)",
+]
+SMS_NOISE = re.compile(r"fund transfer limit|e-?mandate|NACH debit towards .* (?:successfully processed|has been received|has been returned)|One-Time Password|\bOTP\b|"
+                       r"declined|reported your Fund bal|credited to beneficiary|earned a total cash ?back|"
+                       r"Pay Total Amount Due|is overdue|is due on|Pay min due|bill of INR .* is overdue|Fee Reversed|IGST Reversal|will be debited|is due on|"
+                       r"mandate|registered successfully|e-?mandate|auto ?debit .* scheduled", re.I)
+
+
+def parse_alert(sender, subject, body, received):
+    bank = next((v for k, v in BANKS.items() if re.search(k, sender.lower())), None)
+    if not bank:
+        return []
+    text = flat(body)
+    if not subject:                                   # SMS
+        for p in _SMS_STATEMENT:
+            m = re.search(p, text, re.I)
+            if m:
+                return [{"kind": "card_statement", "bank": bank, "last4": m.group("l4"), "amount": money(m.group("amt")),
+                         "ts": received.isoformat()}]
+        m = re.search(r"AutoPay activation successful\. Txn amt: INR ([\d,.]+) Merchant: (.+?) Axis Bank Card no\.?:? XX(\d{4})", text, re.I)
+        if m:
+            return [{"kind": "mandate", "merchant": m.group(2).strip(), "amount": money(m.group(1)), "card": m.group(3),
+                     "date": received.date().isoformat()}]
+        m = re.search(r"NACH debit towards (.+?) for INR ([\d,.]+) .*?(successfully processed|has been received|has been returned) in A/c (?:no\.? )?XX(\d+)", text, re.I) \
+            or re.search(r"NACH debit towards (.+?) for INR ([\d,.]+) .*?(has been returned)", text, re.I)
+        if m:
+            acct = m.group(4) if m.lastindex >= 4 else _primary().get(bank, "????")
+            return [{"kind": "nach", "date": received.date().isoformat(), "account": f"{bank} Bank xx{acct[-4:]}",
+                     "amount": money(m.group(2)), "merchant": m.group(1).strip()[:60], "returned": "returned" in m.group(3)}]
+        m = re.search(r"Your NEFT txn with ref\. no\. \S+ for INR ([\d,.]+) is credited to beneficiary (.+?)(?:, A/c no\. XX\d+)? on (\d\d-\d\d-\d\d) at ([\d:]{8})", text, re.I)
+        if m:          # outgoing NEFT: often the ONLY record of the debit
+            when = dt.datetime.strptime(f"{m.group(3)} {m.group(4)}", "%d-%m-%y %H:%M:%S")
+            # the 'A/c no.' in this SMS is the BENEFICIARY's account; the payer is always your own account at this bank
+            return [{"kind": "txn", "ts": when.isoformat(), "account": f"{bank} Bank xx{_primary().get(bank, '????')}",
+                     "account_type": "bank", "direction": "debit", "amount": money(m.group(1)), "currency": "INR",
+                     "merchant": m.group(2).strip()[:60], "core": f"NEFT to {m.group(2)}", "raw": text[:400], "confirmation": True}]
+        if SMS_NOISE.search(text):
+            return [{"kind": "noise"}]
+    if re.search(r"statement", subject, re.I) and re.search(r"card", subject + text[:300], re.I):
+        return card_statement(bank, subject, text, received)
+    if re.search(r"card", subject, re.I) or re.search(r"credit card|card no\.? XX|card ending|Bank Card", text[:400], re.I):
+        out = card_alert(bank, subject, text, received)
+        if out:
+            return out
+    return bank_alert(bank, subject, text, received)

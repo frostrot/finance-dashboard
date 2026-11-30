@@ -27,6 +27,10 @@ Follow README.md "Setup". Key commands:
   work for a user with different banks, brokers and no seed sheet; add a synthetic test in another bank's wording.
 
 ## Conventions
+- Sources only **capture and process** (`pipeline.capture/process`). Every derived step lives in `pipeline.resolve()`;
+  never call derived steps from a source module.
+- A document that states trades as fact becomes a `trade_documents` row (`core/authority.py`), never ad-hoc trade inserts.
+- Merge on the strongest key that exists (network reference, document hash, instrument + date) before any fuzzy key.
 - Parsers return lists of dicts with a `kind`; unrecognised money-like messages go to `unparsed`, never silently dropped.
 - Derived data must be idempotent: recompute from stored source rows each run (see docs/ARCHITECTURE.md).
 - Matching between sources is one-to-one and follows the precedence table in docs/ARCHITECTURE.md.

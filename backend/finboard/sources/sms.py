@@ -69,6 +69,23 @@ def decode_attributed(blob):
         return None
 
 
+def _when(date):
+    secs = date / 1e9 if date > 1e12 else date            # ns since 2001 on modern macOS
+    return dt.datetime.fromtimestamp(secs + APPLE_EPOCH)
+
+
+def _sender(handle, text, ab):
+    """(parser sender key, body) for a business sender writing about money, else (None, None). Personal chats are skipped."""
+    body = text or decode_attributed(ab)
+    if not body or re.search(r"\bOTP\b|one time password|verification code", body, re.I):
+        return None, None
+    sender = next((s for pat, s in SENDERS if re.search(pat, handle or "", re.I)), None)
+    if not sender and MONEYISH.search(body) and re.match(r"^[A-Z]{2}-|^[A-Z0-9]{6}(-[A-Z])?$", handle or ""):
+        bank = parsers.detect_bank(handle, body[:200])   # unknown business sender: route by the bank it names
+        sender = f"alerts@{bank.lower().replace(' ', '')}.unknown" if bank else f"unknown@{handle}"
+    return (sender, body) if sender else (None, None)
+
+
 def run(con):
     if not CHAT_DB.exists():
         return "no Messages database"
@@ -81,34 +98,27 @@ def run(con):
     rows = sc.execute("""SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id FROM message m
                          JOIN handle h ON h.ROWID = m.handle_id
                          WHERE m.ROWID > ? AND m.is_from_me = 0 ORDER BY m.ROWID""", (last,)).fetchall()
+    from ..pipeline import capture, process
     stats = {"scanned": 0}
+    if not get_state(con, "sms_raw_backfilled") and last:              # one-time: capture SMS processed before capture existed
+        for rowid, text, ab, date, handle in sc.execute("""SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id FROM message m
+                                 JOIN handle h ON h.ROWID = m.handle_id WHERE m.ROWID <= ? AND m.is_from_me = 0""", (last,)):
+            sender, body = _sender(handle, text, ab)
+            if sender:
+                capture(con, f"sms:{rowid}", "sms", _when(date), sender, "", body, "sms")
+        set_state(con, "sms_raw_backfilled", dt.datetime.now().isoformat(timespec="seconds"))
+        con.commit()
     maxid = last
     for rowid, text, ab, date, handle in rows:
         maxid = max(maxid, rowid)
-        sender = next((s for pat, s in SENDERS if re.search(pat, handle or "", re.I)), None)
-        body = text or decode_attributed(ab)
-        if not sender and body and MONEYISH.search(body) and re.match(r"^[A-Z]{2}-|^[A-Z0-9]{6}(-[A-Z])?$", handle or ""):
-            # an unknown business sender writing about money: route it by the bank it names
-            bank = parsers.detect_bank(handle, body[:200])
-            sender = f"alerts@{bank.lower().replace(' ', '')}.unknown" if bank else f"unknown@{handle}"
+        sender, body = _sender(handle, text, ab)
         if not sender:
             continue
-        if not body or re.search(r"\bOTP\b|one time password|verification code", body, re.I):
-            continue
         stats["scanned"] += 1
-        secs = date / 1e9 if date > 1e12 else date            # ns since 2001 on modern macOS
-        received = dt.datetime.fromtimestamp(secs + APPLE_EPOCH)
-        try:
-            recs = parsers.parse_alert(sender, "", body, received) or parsers.parse_invest(sender, "", body, received)
-        except Exception:
-            recs = []
-        for r in recs:
-            k = store(con, r, source="sms", source_ref=f"sms:{rowid}", mailbox="sms")
-            stats[k] = stats.get(k, 0) + 1
-        if not recs and re.search(r"(?:INR|Rs\.?|₹)\s?[\d,]+", body) and not parsers.SMS_NOISE.search(body) and "NACH" not in body:
-            con.execute("INSERT OR IGNORE INTO unparsed(source_ref,received,sender,subject,snippet,reason,mailbox) VALUES(?,?,?,?,?,?,?)",
-                        (f"sms:{rowid}", received.isoformat(), handle, "(SMS)", body[:500], "no parser matched", "sms"))
-            stats["unparsed"] = stats.get("unparsed", 0) + 1
+        received = _when(date)
+        if capture(con, f"sms:{rowid}", "sms", received, sender, "", body, "sms"):
+            for k, v in process(con, f"sms:{rowid}", "sms", received, sender, "", body, "sms").items():
+                stats[k] = stats.get(k, 0) + v
         if stats["scanned"] % 500 == 0:
             set_state(con, "sms_last_rowid", maxid)
             con.commit()
@@ -116,19 +126,4 @@ def run(con):
     set_state(con, "sms_last_sync", dt.datetime.now().isoformat(timespec="seconds"))
     con.commit()
     sc.close()
-    from ..core.ingest import reconcile_nach
-    stats["nach_filled"] = reconcile_nach(con)
-    from .statements import reapply_bank_statements
-    reapply_bank_statements(con)
-    from . import tradebook
-    tradebook.reapply_all(con)
-    from ..core.ingest import infer_sip_trades
-    infer_sip_trades(con)
-    from ..core.ingest import epf_trades
-    epf_trades(con)
-    from ..core.ingest import apply_confirmed_balances
-    apply_confirmed_balances(con)
-    if stats.get("evidence"):
-        from ..core import reconcile
-        stats["reconcile"] = reconcile.run(con)
     return stats

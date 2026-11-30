@@ -20,51 +20,36 @@ def money(s):
 
 
 # ---------------------------------------------------------------- NSE "Trades executed"
-NSE_ROW = re.compile(r"\d+ .+? (?:CZ|[A-Z]{2})\d+ (?P<side>[BS]) (?P<name>.+?) (?P<sym>[A-Z0-9&-]+) EQ \S+ "
+# one row per fill: "<sr> <trade no> <client code> <B|S> <company> <SYMBOL> EQ <series> <time> <qty> <price> <value>"
+# (client code format differs by broker, so it is matched loosely)
+NSE_ROW = re.compile(r"\d+ .+? [A-Z0-9]{3,} (?P<side>[BS]) (?P<name>.+?) (?P<sym>[A-Z0-9&-]+) EQ \S+ "
                      r"(?P<time>\d{1,2}:\d\d:\d\d [AP]M) (?P<qty>\d+) (?P<px>[\d.]+) (?P<val>[\d.]+)")
 
 
 def nse_trades(con, text, meta, fname):
+    """Exchange trade alert -> an 'exchange' trade document (one row per instrument and side, at the average price)."""
+    from ..core import authority
+    from ..core.config import load_config
+    from ..core.parsers import broker_name
     from ..core.reconcile import SymbolMap
     rec = dt.datetime.fromisoformat(meta["received"]) if meta.get("received") else dt.datetime.now()
     m = re.search(r"for (\d{1,2}-[A-Z]{3}-\d{4})", meta.get("body", "") or "")
-    day = dt.datetime.strptime(m.group(1), "%d-%b-%Y").date() if m else rec.date()
+    day = (dt.datetime.strptime(m.group(1), "%d-%b-%Y").date() if m else rec.date()).isoformat()
     alias = SymbolMap(con).alias
-    from ..core.config import load_config
-    from ..core.parsers import broker_name
-    broker = broker_name(text[:3000], meta.get("body", "") or "") or load_config().get("default_platform", {}).get("Stocks") or "Broker"
+    broker = broker_name(text[:3000], meta.get("body", "") or "") or load_config().get("default_platform", {}).get("Stocks")
     groups = defaultdict(lambda: [0, 0.0])
     for r in NSE_ROW.finditer(text):
         sym = alias.get(r.group("sym"), r.group("sym"))
-        g = groups[(sym, "Buy" if r.group("side") == "B" else "Sell")]
+        g = groups[(sym, "sell" if r.group("side") == "S" else "buy")]
         g[0] += int(r.group("qty"))
         g[1] += float(r.group("val"))
-    out = {"matched": 0, "repriced": 0, "added": 0, "review": 0}
-    for (sym, typ), (qty, val) in groups.items():
-        vwap = val / qty
-        lo, hi = (day - dt.timedelta(days=1)).isoformat(), (day + dt.timedelta(days=1)).isoformat()
-        led = [dict(x) for x in con.execute("SELECT * FROM trades WHERE asset=? AND type=? AND date BETWEEN ? AND ?", (sym, typ, lo, hi))]
-        lq = sum(t["units"] for t in led)
-        if not led:
-            cls = (con.execute("SELECT asset_class FROM assets WHERE asset=?", (sym,)).fetchone() or {"asset_class": "Stocks"})["asset_class"]
-            con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES(?,?,?,?)", (sym, cls, "yahoo", f"{sym}.NS"))
-            con.execute("INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)", (day.isoformat(), cls, sym, typ, qty, vwap, val, broker, "nse", fname, "statement"))
-            out["added"] += 1
-        elif abs(lq - qty) < 1e-6:
-            lval = sum(t["amount"] for t in led)
-            if abs(lval - val) > 0.005 * val:
-                for t in led:
-                    con.execute("UPDATE trades SET price=?, amount=?, source=source||'+nse' WHERE id=?", (vwap, vwap * t["units"], t["id"]))
-                out["repriced"] += 1
-            else:
-                out["matched"] += 1
-        else:
-            out["review"] += 1
-            con.execute("INSERT OR IGNORE INTO evidence(kind,date,asset_hint,asset,direction,units,amount,source_ref,status,note)"
-                        " VALUES('nse',?,?,?,?,?,?,?,'review',?)", (day.isoformat(), sym, sym, typ, qty, val, fname,
-                                                                    f"NSE {qty} vs ledger {lq:g} on {day}"))
-    return out
+    rows = []
+    for (sym, side), (qty, val) in groups.items():
+        cls = (con.execute("SELECT asset_class FROM assets WHERE asset=?", (sym,)).fetchone() or {"asset_class": "Stocks"})["asset_class"]
+        con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES(?,?,?,?)", (sym, cls, "yahoo", f"{sym}.NS"))
+        rows.append({"asset": sym, "cls": cls, "date": day, "side": side, "units": qty, "price": val / qty, "amount": val})
+    authority.save(con, fname, "exchange", rows, day, day, platform=broker)
+    return {"trades": len(rows), "date": day}
 
 
 # ---------------------------------------------------------------- credit cards
@@ -237,18 +222,27 @@ def reconcile_bank(con, acct, rows, lo, hi, fname):
     con.execute("INSERT OR REPLACE INTO state(k,v) VALUES(?,?)", (f"bank_rows:{acct}:{fname}", json.dumps({"lo": lo, "hi": hi, "rows": rows})))
     con.execute("DELETE FROM txns WHERE account=? AND source='bank_statement' AND substr(ts,1,10) BETWEEN ? AND ?", (acct, lo, hi))
     existing = [dict(r) for r in con.execute(
-        "SELECT id, ts, amount, direction, source, merchant FROM txns WHERE account=? AND substr(ts,1,10) BETWEEN ? AND ? AND source<>'bank_statement'",
+        "SELECT id, ts, amount, direction, source, merchant, ref FROM txns WHERE account=? AND substr(ts,1,10) BETWEEN ? AND ? AND source<>'bank_statement'",
         (acct, (dt.date.fromisoformat(lo) - dt.timedelta(days=3)).isoformat(), hi))]
     used = set()
-    stats = {"rows": len(rows), "confirmed": 0, "added": 0, "removed": 0}
+    stats = {"rows": len(rows), "confirmed": 0, "by_ref": 0, "added": 0, "removed": 0}
+    by_ref = {(e["ref"], e["direction"]): e for e in existing if e["ref"]}
+    stmt_refs = {parsers.txn_ref(r["desc"]) for r in rows} - {None}      # reserved: only their own line may claim them
     c = cfg()
     extra = [(r["kind"], r.get("category"), r["pattern"]) for r in c.get("category_rules", [])]
     con.execute("DELETE FROM missed WHERE account=? AND date BETWEEN ? AND ?", (acct, lo, hi))
     for i, r in enumerate(rows):
         best = None
         rt = set(re.findall(r"[A-Z]{3,}", r["desc"].upper()))
-        for e in existing:
+        rref = parsers.txn_ref(r["desc"])
+        hit = by_ref.get((rref, r["direction"])) if rref else None
+        if hit and hit["id"] not in used and abs(hit["amount"] - r["amount"]) <= 0.01:
+            best = (-99, hit)                                    # key 1: same network reference
+            stats["by_ref"] += 1
+        for e in ([] if best else existing):                     # key 2: amount + direction + date window + payee name
             if e["id"] in used or e["direction"] != r["direction"] or abs(e["amount"] - r["amount"]) > 0.01:
+                continue
+            if e["ref"] and e["ref"] != rref and (rref or e["ref"] in stmt_refs):   # different references never pair
                 continue
             gap = abs((dt.date.fromisoformat(e["ts"][:10]) - dt.date.fromisoformat(r["date"])).days)
             if gap > 3:
@@ -266,9 +260,9 @@ def reconcile_bank(con, acct, rows, lo, hi, fname):
         else:
             merchant = parsers.counterparty(r["desc"]) or r["desc"][:60]
             k, cat = parsers.categorize(r["direction"], merchant, r["desc"], extra, c.get("self_patterns", []))
-            con.execute("INSERT OR IGNORE INTO txns(ts,account,account_type,direction,amount,merchant,category,kind,balance_after,raw,source,source_ref,mailbox,currency)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (f"{r['date']}T12:00:00", acct, "bank", r["direction"], r["amount"],
-                                                                 merchant, cat, k, r["balance"], r["desc"][:300], "bank_statement", ref, "statement", "INR"))
+            con.execute("INSERT OR IGNORE INTO txns(ts,account,account_type,direction,amount,merchant,category,kind,balance_after,raw,source,source_ref,mailbox,currency,ref)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (f"{r['date']}T12:00:00", acct, "bank", r["direction"], r["amount"],
+                                                                 merchant, cat, k, r["balance"], r["desc"][:300], "bank_statement", ref, "statement", "INR", rref))
             con.execute("INSERT OR REPLACE INTO missed VALUES(?,?,?,?,?,?)", (ref, acct, r["date"], r["direction"], r["amount"], r["desc"][:200]))
             stats["added"] += 1
         con.execute("INSERT OR REPLACE INTO account_balances VALUES(?,?,?,?,?)", (acct, f"{r['date']}T23:59:{i % 60:02d}", r["balance"], "bank", "bank_statement"))

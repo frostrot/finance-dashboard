@@ -69,89 +69,27 @@ def load_csv(path):
     return rows
 
 
+BROKER = "Zerodha"            # this CSV layout is Zerodha Console's tradebook export
+
+
+def rows_to_doc(con, rows):
+    from ..core.parsers import MF_PLATFORM
+    out = []
+    for r in rows:
+        mf = r.get("segment") == "MF"
+        a, cls = resolve(con, r["isin"], r["symbol"], "MF" if mf else "EQ")
+        out.append({"asset": a, "cls": cls, "date": r["date"], "side": r["side"], "units": r["units"], "price": r["price"],
+                    "trade_id": r.get("trade_id"), "platform": MF_PLATFORM.get(BROKER, BROKER) if mf else BROKER})
+    return out
+
+
 def ingest_file(con, path):
+    """Store the tradebook as an authoritative document; pipeline.resolve() applies it."""
+    from ..core import authority
     rows = load_csv(path)
     if not rows:
         return None
-    stats = apply(con, rows, Path(path).name)                    # resolves each row's asset
-    con.execute("INSERT OR REPLACE INTO state(k,v) VALUES(?,?)", (f"tradebook:{Path(path).name}", json.dumps(rows)))
-    con.commit()
+    doc = rows_to_doc(con, rows)
+    authority.save(con, Path(path).name, "tradebook", doc)
     shutil.move(str(path), DONE / Path(path).name)
-    return stats
-
-
-def apply(con, rows, fname):
-    lo, hi = min(r["date"] for r in rows), max(r["date"] for r in rows)
-    stats = {"rows": len(rows), "confirmed": 0, "corrected": 0, "added": 0, "removed": 0}
-    by_asset = {}
-    for r in rows:
-        a, cls = resolve(con, r["isin"], r["symbol"], "MF" if r["segment"] == "MF" else "EQ")
-        r["asset"], r["cls"] = a, cls
-        by_asset.setdefault(a, []).append(r)
-    for asset, trs in by_asset.items():
-        cls = trs[0]["cls"]
-        led = [dict(x) for x in con.execute(
-            """SELECT id, date, type, units, price, amount, source FROM trades WHERE asset=? AND type IN ('Buy','SIP','Sell')
-               AND date BETWEEN date(?, '-4 day') AND date(?, '+4 day')""", (asset, lo, hi))]
-        used = set()
-        for i, r in enumerate(sorted(trs, key=lambda x: x["date"])):
-            amt = round(r["units"] * r["price"], 2)
-            want_sell = r["side"] == "sell"
-            best = None
-            for t in led:
-                if t["id"] in used or (t["type"] == "Sell") != want_sell:
-                    continue
-                gap = abs((dt.date.fromisoformat(t["date"]) - dt.date.fromisoformat(r["date"])).days)
-                if gap > 4:
-                    continue
-                close = abs(t["amount"] - amt) <= max(0.02 * amt, 5) or abs(t["units"] - r["units"]) <= 0.01 * r["units"]
-                score = gap + (0 if close else 10)
-                if best is None or score < best[0]:
-                    best = (score, t)
-            ref = f"{fname}#{r['trade_id'] or i}"
-            if best and best[0] < 10:
-                t = best[1]
-                used.add(t["id"])
-                exact = abs(t["units"] - r["units"]) < 0.0005 and t["date"] == r["date"]
-                con.execute("""UPDATE trades SET units=?, price=?, amount=?, date=?, platform='Zerodha Coin',
-                               source=CASE WHEN source LIKE '%+tradebook' THEN source ELSE source||'+tradebook' END WHERE id=?""",
-                            (r["units"], r["price"], amt, r["date"], t["id"]))
-                stats["confirmed" if exact else "corrected"] += 1
-            else:
-                cur = con.execute("INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
-                                  " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                                  (r["date"], cls, asset, "Sell" if want_sell else "Buy", r["units"], r["price"], amt,
-                                   "Zerodha Coin", "tradebook", ref, "tradebook"))
-                if cur.rowcount:
-                    used.add(cur.lastrowid)
-                    stats["added"] += 1
-                else:   # already inserted on a previous apply
-                    x = con.execute("SELECT id FROM trades WHERE source='tradebook' AND source_ref=?", (ref,)).fetchone()
-                    if x:
-                        used.add(x["id"])
-                    stats["confirmed"] += 1
-        # anything else recorded for this fund inside the tradebook's window that the broker never executed
-        gone = [t["id"] for t in led if t["id"] not in used and lo <= t["date"] <= hi]
-        con.executemany("DELETE FROM trades WHERE id=?", [(x,) for x in gone])
-        stats["removed"] += len(gone)
-    con.execute("INSERT OR REPLACE INTO state(k,v) VALUES(?,?)", (f"tradebook_stats:{fname}", json.dumps({"from": lo, "to": hi, **stats})))
-    con.commit()
-    return stats
-
-
-def reapply_all(con):
-    out = {}
-    for k, v in con.execute("SELECT k, v FROM state WHERE k LIKE 'tradebook:%'").fetchall():
-        out[k.split(":", 1)[1]] = apply(con, json.loads(v), k.split(":", 1)[1])
-    return out
-
-
-def covered(con):
-    """(asset, from, to) windows that a tradebook makes authoritative."""
-    out = []
-    for k, v in con.execute("SELECT k, v FROM state WHERE k LIKE 'tradebook:%'").fetchall():
-        rows = json.loads(v)
-        lo, hi = min(r["date"] for r in rows), max(r["date"] for r in rows)
-        for a in {r.get("asset") for r in rows if r.get("asset")}:
-            out.append((a, lo, hi))
-    return out
+    return {"rows": len(doc), "from": min(r["date"] for r in doc), "to": max(r["date"] for r in doc)}

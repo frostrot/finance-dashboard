@@ -3,18 +3,24 @@
 ## Pipeline (one `tick`, every 5 minutes)
 ```
 live      prices for held assets (AMFI, Yahoo, CoinGecko, IBJA, npsnav)
-mail      Gmail IMAP (all mailboxes, incremental by UID)  ─┐
-sms       Messages chat.db (incremental by ROWID)          ├─> parsers ─> store() ─> txns / evidence / trades
-organize  Gmail: Finance label + archive (read/label only) │
-inbox     PDFs/CSVs (saved from mail, or ~/Downloads)     ─┘
-          then, after every alert sync (idempotent, re-applied each time):
-            dedupe_statements -> bank statements -> tradebooks -> NACH fill -> SIP inference -> recategorize
+mail      Gmail IMAP, incremental by UID      ─┐  capture: raw_messages (once, immutable)
+sms       Messages chat.db, incremental        ├─ process: parsers -> store() -> txns / evidence / epf / nach ...
+organize  Gmail: Finance label + archive       │
+inbox     documents (mail attachments, ~/Downloads, recognised by content) -> trade_documents, statements
+resolve   pipeline.resolve(): the ONLY place derived data is computed, in this order:
+            evidence -> card statements -> NACH fill -> bank statements -> one txn per network reference
+            -> categories -> trade documents (exchange, tradebook, MF registrar CAS) -> SIP inference
+            -> EPF -> confirmed balances -> bank-only investments
 snapshot  daily net-worth snapshot
 ```
+`reparse` / `replay` re-run today's parsers over `raw_messages` (no download), then `resolve`.
+Design rationale and roadmap: [PIPELINE_DESIGN.md](PIPELINE_DESIGN.md).
 
 ## Storage (`data/finance.db`, SQLite WAL)
 | table | contents |
 |---|---|
+| `raw_messages` | every captured email/SMS, raw (the replay source) |
+| `trade_documents` | authoritative trade documents (exchange alerts, tradebooks, MF registrar CAS) with their date windows |
 | `trades` | investment ledger (Buy/Sell/SIP/Bonus/Split/Interest), with `source` provenance |
 | `txns` | bank and card transactions, with `source` (gmail/sms/statement/bank_statement/nach) |
 | `evidence` | investment facts from mail/SMS (demat movements, MF allotments), reconciled into `trades` |
@@ -28,8 +34,9 @@ are **merged, never summed**.
 
 | Domain | Highest → lowest |
 |---|---|
-| Investments | broker tradebook / CAS → allotment email → fund-house SMS → inferred from bank debit (SIP amount match) → imported sheet |
+| Investments | MF registrar CAS → broker tradebook → exchange trade alert → allotment email → fund-house SMS → inferred from bank debit → imported sheet |
 | Bank cash | bank account statement → SMS/email alert → NACH-count fill → manual anchor roll-forward |
+| Matching keys | bank: network reference (UPI/IMPS RRN, NEFT/RTGS UTR), else account + amount + direction + date window; trades: instrument + side + date ±4d + amount/units; documents: content hash; messages: Message-ID / SMS row |
 | Card | card statement (billed amount, incl. surcharge/markup) merged into the alert row (exact time) |
 | Holdings check | depository CAS: stocks auto-corrected; MFs flagged |
 

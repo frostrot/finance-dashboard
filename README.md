@@ -116,17 +116,29 @@ minutes) and `com.finboard.nightly` (02:30). The first tick reads **all** past m
 
 *Verify:* within 5 minutes the **Pipeline** tab shows an `sms` job with `scanned > 0`.
 
-### 7. Make it exact (recommended, monthly)
-Alerts never cover everything: interest, dividends and small UPI payments often send no SMS or email. Ground truth
-comes from documents. **Just download them; no renaming and no command.** Anything saved under `~/Downloads` (or the
-`watch_folders` in config.json) is recognised by its content within 5 minutes, deduplicated by content hash, and
-merged with what's already known: newer and more authoritative data wins, overlapping documents count once. The
-same documents arriving by email are handled identically.
-- **Bank account statement** (subscribe to monthly e-statements by email): makes cash exact
-- **Consolidated Account Statement** from CDSL, NSDL or CAMS (monthly, by email): checks every holding
-- **Zerodha tradebook** (Console → Reports → Tradebook → CSV): exact MF and stock trades
-- **EPF passbook** (EPFO member portal → Passbook, any year/format): every contribution, transfer and balance
-- After checking your banking app: `scripts/set-balance.sh <amount>` re-anchors the cash balance
+### 7. One-time document setup (**USER**, about 15 minutes, any bank or broker)
+Alerts are a convenience, not a record: about a quarter of real bank transactions never produce an SMS or email,
+and broker emails differ per app. The ledger is built from **official statements that are the same whichever app,
+broker or bank you use**. Arrange these once; afterwards they arrive by email and are picked up automatically.
+Use your **PAN in capitals** as the password wherever a form asks you to set one, so finboard can open the PDF.
+
+| # | Document | What it makes exact | How (once) |
+|---|---|---|---|
+| 1 | **Mutual fund CAS, CAMS + KFintech, "Detailed", since 1990** | Every mutual fund transaction and unit, whichever app bought it (Groww, Zerodha Coin, Kuvera, INDmoney, direct) | camsonline.com → Investors → Statements → CAS – CAMS+KFintech. Statement type **Detailed (includes transaction listing)**, period **Specific: 01-01-1990 to today**, folio listing **Transacted and non-transacted (with zero-balance folios)**, email = the Gmail you connected, password = PAN. Arrives in minutes to a day. Repeat any time to re-sync. |
+| 2 | **Depository CAS (NSDL or CDSL)** | Stocks, ETFs, bonds, SGBs and demat mutual funds across all your demat accounts | Sent monthly by default to the email registered with your broker. If you don't get it, register your email at cdslindia.com or nsdl.co.in (CAS section). |
+| 3 | **Exchange trade alerts (NSE/BSE)** | Every stock trade with exchange prices, any broker | On by default (SEBI rule) for the email your broker registered. Nothing to do. |
+| 4 | **Bank account e-statement, monthly by email** | Cash, to the paisa | In each bank's net banking: e-statements / statement subscription → monthly, by email. |
+| 5 | **Credit card statements by email** | Billed amounts, dues | Usually on by default. |
+| 6 | **EPF passbook** (salaried) | Every PF contribution, transfer and balance | passbook.epfindia.gov.in → each member ID → download every year's passbook into `~/Downloads`. Again once a year. |
+| 7 | **NPS statement** (if you have NPS) | NPS units and value | Sent by the CRA quarterly; or download the transaction statement into `~/Downloads`. |
+| 8 | *Optional:* broker tradebook CSV | Exact fills between statements | e.g. Zerodha Console → Reports → Tradebook → CSV into `~/Downloads`. |
+
+Documents downloaded to `~/Downloads` (or `watch_folders`) are recognised by content within 5 minutes; file names
+don't matter and nothing needs renaming. *Verify:* **Pipeline → Authoritative documents** lists each statement with
+the date range it governs, and **Holdings reconciliation** shows ✓ for every holding.
+
+If you kept a trade spreadsheet (step 4), it is only a starting point: the statements above override it for every
+period they cover.
 
 ---
 
@@ -145,8 +157,9 @@ count as saved, not spent), and known balances (`confirmed_balances`).
 ## Daily use
 - Dashboard: http://127.0.0.1:8765 (Overview, Investments, Cash flow, Pipeline)
 - **Pipeline** tab: job health, emails/SMS no parser understood, holdings vs depository statement
-- Manual run: `.venv/bin/python -m finboard tick` (jobs: `live mail sms organize inbox history snapshot tick nightly seed`)
-- After a parser fix, apply it to past mail: `.venv/bin/python -m finboard reparse "from:example-exchange.com"`
+- Manual run: `.venv/bin/python -m finboard tick` (jobs: `live mail sms organize inbox resolve history snapshot tick nightly seed replay reparse`)
+- After a parser fix, re-run it over already-captured mail (no download): `.venv/bin/python -m finboard reparse "from:example-exchange.com"`,
+  or everything with `.venv/bin/python -m finboard replay`
 - Email trails can be incomplete (deleted mails, withdrawals with no email). State known facts in `config.json`
   `confirmed_balances` (e.g. "this old exchange account is empty") and the ledger is reconciled to them.
 - Logs: `logs/*.log`
@@ -168,7 +181,8 @@ entries with `security delete-generic-password -s finboard-gmail -a <email>` (an
 ## Project layout
 ```
 backend/finboard/
-  core/        config, database, parsers (email/SMS wording), ingest (storage, dedupe, categories), reconcile
+  pipeline.py  capture -> process -> resolve -> replay: the whole flow in one file
+  core/        config, database, parsers/ (wording per area), ingest (storage, dedupe), authority (trade documents), reconcile
   sources/     gmail, sms, inbox (PDF/CSV), statements, tradebook, organize (Gmail labels), prices, importer
   analytics/   portfolio (FIFO, XIRR, tax, history), cashflow (income, spend, subscriptions, balances)
   api/         Flask JSON API; also serves the frontend

@@ -129,10 +129,11 @@ def connect() -> sqlite3.Connection:
     con.create_function("REGEXP", 2, lambda p, s: 1 if s and _re.search(p, s, _re.I) else 0)
     con.executescript(SCHEMA)
     for tbl, col, typ in (("trades", "mailbox", "TEXT"), ("txns", "mailbox", "TEXT"), ("txns", "currency", "TEXT"),
-                          ("txns", "amount_orig", "REAL"), ("unparsed", "mailbox", "TEXT")):
+                          ("txns", "amount_orig", "REAL"), ("unparsed", "mailbox", "TEXT"), ("txns", "ref", "TEXT")):
         cols = {r[1] for r in con.execute(f"PRAGMA table_info({tbl})")}
         if col not in cols:
             con.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {typ}")
+    con.execute("CREATE INDEX IF NOT EXISTS txns_ref ON txns(account, ref)")
     return con
 
 

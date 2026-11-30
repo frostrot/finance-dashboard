@@ -101,6 +101,10 @@
       <div class="card"><h2>Data sources</h2><p class="sub">Where the trade ledger came from</p><div class="tablewrap" id="sources"></div></div>
     </div>
     <div class="card" style="margin-bottom:16px"><h2>Holdings reconciliation</h2><p class="sub">Latest CAS statement units vs ledger units</p><div class="tablewrap" id="recon"></div></div>
+    <div class="grid2e">
+      <div class="card"><h2>Coverage by sender</h2><p class="sub">Every captured email/SMS: did it produce data? Senders with "not understood" need a parser.</p><div class="tablewrap" id="coverage"></div></div>
+      <div class="card"><h2>Authoritative documents</h2><p class="sub">Statements and exports that define the ledger for their date range</p><div class="tablewrap" id="documents"></div></div>
+    </div>
     <div class="card" style="margin-bottom:16px"><h2>Emails not understood</h2><p class="sub">Matched a bank or app sender but no parser recognised them. Nothing is dropped silently.</p><div class="tablewrap" id="unparsed"></div></div>
     <div class="card"><h2>Recent failures</h2><div id="fails"></div></div>
   </section>

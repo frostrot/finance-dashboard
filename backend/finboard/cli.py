@@ -7,8 +7,10 @@ jobs:
   inbox     parse files dropped in data/inbox (CAS/statements)
   history   backfill full price history                     (launchd: daily)
   snapshot  record today's net worth
-  reparse   re-run current parsers over past mail: python -m finboard reparse "from:wazirx.com"
-  tick      live + mail + inbox + snapshot  (what the scheduler runs)
+  resolve   derive the ledger from stored facts (statements, tradebooks, matching); idempotent
+  reparse   re-run current parsers over captured mail, no download: python -m finboard reparse "from:wazirx.com"
+  replay    re-run current parsers over ALL captured mail and SMS
+  tick      live + mail + sms + organize + inbox + resolve + snapshot  (what the scheduler runs)
   nightly   history + tick
 """
 import datetime as dt
@@ -55,6 +57,12 @@ def job(name):
         elif name == "organize":
             from .sources import organize
             detail = organize.run(con)
+        elif name == "resolve":
+            from .pipeline import resolve
+            detail = resolve(con)
+        elif name == "replay":
+            from .pipeline import replay
+            detail = replay(con)
         elif name == "snapshot":
             s = portfolio.snapshot(con)
             detail = f"net worth {s['net_worth']:,.0f}"
@@ -72,8 +80,8 @@ def job(name):
 
 def main():
     name = sys.argv[1] if len(sys.argv) > 1 else "tick"
-    plan = {"tick": ["live", "mail", "sms", "organize", "inbox", "snapshot"],
-            "nightly": ["history", "live", "mail", "sms", "organize", "inbox", "snapshot"]}.get(name, [name])
+    plan = {"tick": ["live", "mail", "sms", "organize", "inbox", "resolve", "snapshot"],
+            "nightly": ["history", "live", "mail", "sms", "organize", "inbox", "resolve", "snapshot"]}.get(name, [name])
     for j in plan:
         job(j)
 

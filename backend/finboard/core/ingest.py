@@ -100,6 +100,13 @@ def store(con, rec, source, source_ref, mailbox=None):
     c = cfg()
     if kind == "noise":
         return "noise"
+    if kind == "mf_failed":     # a failed/cancelled MF order: no units; a debit for it is refunded, so it is not an investment
+        con.execute("CREATE TABLE IF NOT EXISTS mf_failed (source_ref TEXT, date TEXT, fund TEXT, amount REAL, reason TEXT, platform TEXT,"
+                    " PRIMARY KEY (source_ref, fund, amount))")
+        con.execute("INSERT OR IGNORE INTO mf_failed VALUES(?,?,?,?,?,?)",
+                    (source_ref, rec["date"], rec["fund"], rec["amount"], rec["reason"], rec.get("platform")))
+        con.commit()
+        return "mf_failed"
     if kind == "epf":
         r = con.execute("INSERT OR IGNORE INTO epf(source_ref,date,member,balance,contribution,month) VALUES(?,?,?,?,?,?)",
                         (source_ref, rec["date"], rec["member"], rec["balance"], rec["contribution"], rec["month"]))
@@ -130,13 +137,21 @@ def store(con, rec, source, source_ref, mailbox=None):
         k, cat = parsers.categorize(rec["direction"], rec.get("merchant"), rec.get("core") or rec.get("info"),
                                     extra, c.get("self_patterns", []))
         acct = c.get("accounts", {}).get("names", {}).get(rec["account"][-4:], rec["account"])
-        # same transaction reported by another channel (email vs SMS): same account, amount, direction, within 3 min,
-        # or same day when one side has no time-of-day
+        ref = rec.get("ref") or parsers.txn_ref(rec.get("raw") or rec.get("core") or "")
+        # same transaction reported by another channel (email vs SMS).
+        # key 1: the network reference (UPI/IMPS RRN, NEFT UTR) -- exact
+        if ref and con.execute("SELECT 1 FROM txns WHERE account=? AND ref=? AND direction=?", (acct, ref, rec["direction"])).fetchone():
+            return "dupes"
+        # key 2 (only when a side has no reference): account + amount + direction within 3 min, or same day if a side
+        # has no time of day. Two rows with DIFFERENT references are never twins.
         twin = con.execute("""SELECT id FROM txns WHERE account=? AND amount=? AND direction=? AND source<>?
+                              AND (ref IS NULL OR ? IS NULL)
                               AND (ABS(julianday(ts)-julianday(?)) <= 0.0021 OR (substr(ts,1,10)=substr(?,1,10)
                                    AND (ts LIKE '%T00:00:00' OR ? LIKE '%T00:00:00')))""",
-                           (acct, amount, rec["direction"], source, rec["ts"], rec["ts"], rec["ts"])).fetchone()
+                           (acct, amount, rec["direction"], source, ref, rec["ts"], rec["ts"], rec["ts"])).fetchone()
         if twin:
+            if ref:
+                con.execute("UPDATE txns SET ref=? WHERE id=? AND ref IS NULL", (ref, twin["id"]))
             return "dupes"
         # confirmation-style SMS (e.g. NEFT 'credited to beneficiary') and the plain debit SMS describe one transfer
         same_day = con.execute("""SELECT id, raw FROM txns WHERE account=? AND amount=? AND direction=? AND substr(ts,1,10)=substr(?,1,10)""",
@@ -146,10 +161,10 @@ def store(con, rec, source, source_ref, mailbox=None):
         if same_day and any("credited to beneficiary" in (x["raw"] or "") for x in same_day):
             return "dupes"
         r = con.execute(
-            "INSERT OR IGNORE INTO txns(ts,account,account_type,direction,amount,merchant,category,kind,balance_after,raw,source,source_ref,mailbox,currency,amount_orig)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO txns(ts,account,account_type,direction,amount,merchant,category,kind,balance_after,raw,source,source_ref,mailbox,currency,amount_orig,ref)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (rec["ts"], acct, rec["account_type"], rec["direction"], amount, rec.get("merchant"), cat, k,
-             rec.get("balance_after"), (rec.get("core") or "")[:400], source, source_ref, mailbox, cur, orig))
+             rec.get("balance_after"), (rec.get("core") or "")[:400], source, source_ref, mailbox, cur, orig, ref))
         if rec.get("balance_after") is not None:
             con.execute("INSERT OR REPLACE INTO account_balances VALUES(?,?,?,?,?)", (acct, rec["ts"], rec["balance_after"], "bank", source))
         return "txns" if r.rowcount else "dupes"
@@ -289,6 +304,17 @@ def bank_investments(con):
     return out
 
 
+def dedupe_by_ref(con):
+    """One network reference = one transaction. Copies of the same alert (banks sometimes deliver twice) are dropped,
+    keeping the most authoritative row: bank statement, then the alert with the exact time."""
+    rank = "CASE WHEN source LIKE '%statement%' THEN 0 WHEN source IN ('sms','gmail') THEN 1 ELSE 2 END"
+    rows = con.execute(f"""SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY account, ref, direction ORDER BY {rank}, id) rn
+                                          FROM txns WHERE ref IS NOT NULL) WHERE rn > 1""").fetchall()
+    con.executemany("DELETE FROM txns WHERE id=?", [(r["id"],) for r in rows])
+    con.commit()
+    return len(rows)
+
+
 def dedupe_statements(con):
     """A card/bank statement line that duplicates an SMS/email alert (same account, same amount, within 3 days) is
     removed; alerts carry the exact time and a cleaner merchant. Statement lines with no alert (deleted mail) stay."""
@@ -401,8 +427,21 @@ def infer_sip_trades(con):
         b = parsers.broker_name(merchant or "")
         return parsers.MF_PLATFORM.get(b, b) if b else fund_plat.get(asset) or cfg().get("default_platform", {}).get("Mutual Funds") or "Mutual funds"
     added, pool, explained = 0, [], set()
+    has_failed = con.execute("SELECT 1 FROM sqlite_master WHERE name='mf_failed'").fetchone()
+    failed = [dict(r) for r in con.execute("SELECT date, amount FROM mf_failed")] if has_failed else []
+    used = set()
+    def is_failed(day, amount):
+        """a debit 0-6 days before a failed-order report (or its refund 0-8 days after) belongs to that order: one-to-one"""
+        for k, f in enumerate(failed):
+            gap = (dt.date.fromisoformat(day) - dt.date.fromisoformat(f["date"])).days
+            if k not in used and abs(f["amount"] - amount) <= 1 and -6 <= gap <= 8:
+                used.add(k)
+                return True
+        return False
     for d in flows:
         day = d["ts"][:10]
+        if is_failed(day, d["amount"]):
+            continue
         if d["direction"] == "credit":
             # a redemption payout settles 0-6 days after the sale: match one-to-one to a recorded MF sale
             hit = con.execute(f"""SELECT id FROM trades WHERE asset_class='Mutual Funds' AND type='Sell' AND source<>'pending:mf'
