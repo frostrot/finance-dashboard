@@ -131,8 +131,10 @@ def card_alert(bank, subject, text, received):
 
 
 def card_statement(bank, subject, text, received):
-    l4 = re.search(r"(?:XX+|ending (?:with )?X*)(\d{2,4})\b", subject + " " + text)
+    l4 = re.search(r"(?:\bXX+|\bxx+|\*{2,}|ending (?:with |in )?[X*]*)\s?(\d{2,4})\b", subject + " " + text)
     pats = [
+        # generic labelled field, any bank: "Total Amount due: INR 1,234.00", "Total Amount Due : ₹ 99", "Total Due Rs 5"
+        r"(?i:Total (?:Amount )?Due|Total Amt\.? Due|Total Outstanding)\s*:?\s*(?:₹|Rs\.?|INR)\s?" + NUM + r"\s*(Dr|Cr)?",
         r"Total Amount Due\s*(?:₹|Rs\.?|INR)\s?" + NUM,                                    # ICICI
         r"Payment Due Date \(DD-MM-YYYY\)\s*" + NUM + r"\s*(Dr|Cr)?",                       # Axis table
         r"Total Amount Due Rewards Earned Payment Due Date [\d/-]+ ₹?\s?" + NUM,            # IDFC table (old)
@@ -204,7 +206,8 @@ def labelled_alert(bank, subject, text, received):
 
 
 def parse_alert(sender, subject, body, received):
-    bank = next((v for k, v in BANKS.items() if re.search(k, sender.lower())), None)
+    from ..mailclass import sender_text                    # "alerts@xyzbank.com" -> "xyz bank": glued names still match
+    bank = next((v for k, v in BANKS.items() if re.search(k, sender.lower()) or re.search(k, sender_text(sender))), None)
     if not bank:
         return []
     text = flat(body)
@@ -237,7 +240,8 @@ def parse_alert(sender, subject, body, received):
         out = labelled_alert(bank, subject, text, received)
         if out:
             return out
-    if re.search(r"statement", subject, re.I) and re.search(r"card", subject + text[:300], re.I):
+    if (re.search(r"statement|bill (?:is |has been )?generated", subject, re.I) or re.search(r"bill .{0,60}has been generated", text[:400], re.I)) \
+            and re.search(r"card", subject + text[:300], re.I):
         return card_statement(bank, subject, text, received)
     if re.search(r"card", subject, re.I) or re.search(r"credit card|card no\.? XX|card ending|Bank Card", text[:400], re.I):
         out = card_alert(bank, subject, text, received)

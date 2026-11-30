@@ -9,9 +9,10 @@ import json
 import re
 
 from ..core.db import ROOT, get_state, set_state
-from .gmail import KEYCHAIN_SERVICE, _hdr, mailboxes, secret
+from .gmail import KEYCHAIN_SERVICE, _hdr, candidate_uids, classify_uids, mailboxes, secret
 
-# Wider than the parser list: anything money-related worth keeping out of the inbox.
+# Fast path only: mail from these is finance without reading it. Anything else is judged by content (core.mailclass),
+# so a bank or fintech that is not listed here is still caught. Per-user additions: config gmail.extra_senders.
 FINANCE_DOMAINS = [
     "bank.in", "axisbankmail", "nse.co.in", "bseindia.in", "bseindia.com", "cdslstatement.com", "nsdl.com", "sbmbank.co.in",
     "quant.in", "motilaloswal.com", "icicipruamc.com", "axismf.com", "linkintime.co.in", "etradefinancial.com", "paytmbank.com",
@@ -46,7 +47,7 @@ BILLS = [
 ]
 
 SECURITY = re.compile(r"OTP|one[- ]time password|verification code|login|log-in|signed in|new device|password|authori[sz]e|security alert", re.I)
-STATEMENT = re.compile(r"statement|\bCAS\b|contract note|capital gain|holding|portfolio summary|annual|e-?statement|form 16|26AS|AIS", re.I)
+STATEMENT = re.compile(r"statement|bill (?:is |has been )?generated|\bCAS\b|contract note|capital gain|holding|portfolio summary|annual|e-?statement|form 16|26AS|AIS", re.I)
 TRANSACTION = re.compile(r"debit|credit|transaction|spent|payment|paid|received|refund|allot|order|executed|SIP|redemption|"
                          r"switch|demat|contribution|notification from axis|alert|deposit|withdraw|purchase|premium|EMI|bill", re.I)
 
@@ -77,23 +78,26 @@ def organize_box(con, box):
     M.select('"[Gmail]/All Mail"')              # read-write: we only add/remove labels
     k = f"organize_last_uid:{user}"
     last = int(get_state(con, k, 0) or 0)
-    q = 'from:(' + " OR ".join(FINANCE_DOMAINS) + ')'
-    typ, data = M.uid("SEARCH", None, f"UID {last + 1}:*", "X-GM-RAW", f'"{q}"')
-    uids = sorted(int(u) for u in data[0].split() if int(u) > last)
+    stats = label_uids(con, M, user, candidate_uids(M, last), cursor=k)
+    stats.update(_bills(con, M, user))
+    M.logout()
+    return stats
+
+
+def label_uids(con, M, user, uids, cursor=None):
+    """Classify `uids` by content (core.mailclass), label the money-related ones and archive them."""
     stats = {"labelled": 0, "archived": 0, "kept_in_inbox": 0}
     now = dt.datetime.now(dt.timezone.utc)
     pending_security = json.loads(get_state(con, f"organize_security:{user}", "[]"))
     for chunk in (uids[i:i + 200] for i in range(0, len(uids), 200)):
-        typ, msgs = M.uid("FETCH", ",".join(map(str, chunk)), "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT DATE)])")
+        hits = classify_uids(M, chunk)
         groups = {}
-        for item in msgs:
-            if not isinstance(item, tuple):
-                continue
-            uid = int(re.search(rb"UID (\d+)", item[0]).group(1))
-            msg = email.message_from_bytes(item[1])
-            kind = classify(_hdr(msg.get("Subject")))
+        for uid, (sender, subject, date) in hits.items():
+            if any(d in sender for d, _ in BILLS):
+                continue                         # bills/receipts senders get their own label in _bills()
+            kind = classify(subject)
             try:
-                age = now - email.utils.parsedate_to_datetime(msg.get("Date"))
+                age = now - email.utils.parsedate_to_datetime(date)
             except Exception:
                 age = dt.timedelta(days=99)
             archive = kind != "Security" or age > dt.timedelta(days=2)
@@ -108,7 +112,8 @@ def organize_box(con, box):
             if archive:
                 M.uid("STORE", s, "-X-GM-LABELS", "(\\Inbox)")
                 stats["archived"] += len(ids)
-        set_state(con, k, max(chunk))
+        if cursor:
+            set_state(con, cursor, max(chunk))
         con.commit()
     # archive OTP/login mails once they are 2 days old
     if pending_security:
@@ -130,7 +135,12 @@ def organize_box(con, box):
         pending_security = still
     set_state(con, f"organize_security:{user}", json.dumps(pending_security))
     con.commit()
-    # bills / insurance / receipts from non-bank senders
+    return stats
+
+
+def _bills(con, M, user):
+    """Bills, insurance, receipts from non-bank senders (BILLS rules)."""
+    stats = {}
     kb = f"organize_bills_uid:{user}"
     lastb = int(get_state(con, kb, 0) or 0)
     qb = "from:(" + " OR ".join(d for d, _ in BILLS) + ")"
@@ -154,8 +164,27 @@ def organize_box(con, box):
             stats["bills"] = stats.get("bills", 0) + len(hit)
         set_state(con, kb, max(chunk))
         con.commit()
-    M.logout()
     return stats
+
+
+def rescan(con, days):
+    """Label money-related mail from the last `days` that was missed (cursor untouched). Never deletes anything."""
+    since = dt.date.today() - dt.timedelta(days=int(days))
+    out = {}
+    for box in mailboxes():
+        if not box.get("organize", box.get("label") == "me"):
+            continue
+        pw = secret(KEYCHAIN_SERVICE, box["user"])
+        if not pw:
+            out[box["label"]] = "no app password"
+            continue
+        M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=120)
+        M.login(box["user"], pw)
+        M.select('"[Gmail]/All Mail"')
+        typ, data = M.uid("SEARCH", "X-GM-RAW", f'"-label:Finance after:{since.strftime('%Y/%m/%d')}"')
+        out[box["label"]] = label_uids(con, M, box["user"], sorted(int(u) for u in data[0].split()))
+        M.logout()
+    return out
 
 
 def run(con):
