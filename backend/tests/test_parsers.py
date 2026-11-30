@@ -243,3 +243,22 @@ def test_coin_sip_registration_is_not_a_trade():
 def test_txn_ref(text, ref):
     from finboard.core.parsers import txn_ref
     assert txn_ref(text) == ref
+
+
+@pytest.mark.parametrize("subject,body,expect", [
+    ("INR 6000.00 was credited to your A/c.",
+     "30-11-2026 Dear Customer, Here's the summary of your transaction: Amount Credited: INR 6000.00 Account Number: XX1234 "
+     "Date & Time: 30-11-26, 19:17:17 IST Transaction Info: UPI/P2A/600000000007/JANE ROE/PUNB/UPI Feel free to connect",
+     ("Axis Bank xx1234", "credit", 6000.0, "2026-11-30T19:17:17", "600000000007")),
+    ("INR 35.00 was debited from your A/c.",
+     "Amount Debited: INR 35.00 Account Number: XX1234 Date & Time: 05-01-26, 10:00:00 IST Transaction Info: UPI/P2M/600000000008/SHOP NAME To block UPI",
+     ("Axis Bank xx1234", "debit", 35.0, "2026-01-05T10:00:00", "600000000008")),
+    ("INR 1000.5 spent on credit card no. XX5678",
+     "Here's the summary of your Axis Bank Credit Card Transaction: Transaction Amount: INR1000.5 Merchant Name: SHOP NAME "
+     "Axis Bank Credit Card No. XX5678 Date & Time: 05-01-2026, 10:09:38 IST Available Limit*: INR 100000",
+     ("Axis CC xx5678", "debit", 1000.5, "2026-01-05T10:09:38", None)),
+])
+def test_labelled_table_alerts(subject, body, expect):
+    from finboard.core.parsers import txn_ref
+    r = parse_alert("alerts@axis.bank.in", subject, body, NOW)[0]
+    assert (r["account"], r["direction"], r["amount"], r["ts"], txn_ref(r["raw"])) == expect

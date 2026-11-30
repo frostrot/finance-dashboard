@@ -165,6 +165,44 @@ SMS_NOISE = re.compile(r"fund transfer limit|e-?mandate|NACH debit towards .* (?
                        r"mandate|registered successfully|e-?mandate|auto ?debit .* scheduled", re.I)
 
 
+# ---------------------------------------------------------------- labelled-field (table) alerts, any bank
+# "Amount Credited: INR 6000.00  Account Number: XX1234  Date & Time: 30-11-26, 19:17:17 IST  Transaction Info: UPI/P2A/..."
+# "Transaction Amount: INR5986.1  Merchant Name: SHOP  Axis Bank Credit Card No. XX1234  Date & Time: 30-11-2026, 10:09:38 IST"
+_LBL_AMT = re.compile(r"\b(?:Transaction\s+)?Amount\s*(Credited|Debited|Spent|Paid|Received|Refunded)?\s*:\s*(?:INR|Rs\.?|₹)\s?" + NUM, re.I)
+_LBL_NEXT = r"(?=\s+(?:[A-Z][A-Za-z&*/.' ]{2,30}\s*:|Feel free|Call us|If this|Always open|Regards|To block|Not you)|\s*$)"
+
+
+def labelled_alert(bank, subject, text, received):
+    m = _LBL_AMT.search(text)
+    if not m:
+        return []
+    amt = money(m.group(2))
+    card = re.search(r"Credit Card(?: No\.?| Number)?\s*:?\s*(?:XX|x+|\*+)\s?(\d{4})", text, re.I)
+    acct = re.search(r"(?:Account Number|Account No\.?|A/c(?: No\.?)?)\s*:\s*(?:XX|x+|\*+)?\s?(\d{3,})", text, re.I)
+    word = f"{m.group(1) or ''} {subject}".lower()
+    if re.search(r"credit(?:ed)?\b|received|refund", m.group(1) or "", re.I) or (not m.group(1) and re.search(r"credited|received|refund", word) and not card):
+        direction = "credit"
+    elif m.group(1) or card or re.search(r"debited|spent|paid", word):
+        direction = "debit"
+    else:
+        return []
+    when_m = re.search(r"Date\s*(?:&|and)?\s*Time\s*:\s*(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})[, ]+(\d{2}:\d{2}:\d{2})", text, re.I)
+    day = parse_date(when_m.group(1), received.date(), 400) if when_m else None
+    ts = dt.datetime.combine(day or received.date(), dt.time(*map(int, when_m.group(2).split(":"))) if when_m else received.time())
+    info = re.search(r"(?:Transaction Info|Merchant Name|Remarks|Description|Narration)\s*:\s*(.+?)" + _LBL_NEXT, text)
+    seg = text[m.start(): m.start() + 600]
+    if card:
+        return [{"kind": "txn", "ts": ts.isoformat(), "account": f"{bank} CC xx{card.group(1)}", "account_type": "card",
+                 "direction": direction, "amount": amt, "currency": "INR",
+                 "merchant": (info.group(1).strip() if info else "Card transaction")[:60], "core": seg, "raw": seg}]
+    if not acct:
+        return []
+    return [{"kind": "txn", "ts": ts.isoformat(), "account": f"{bank} Bank xx{acct.group(1)[-4:]}", "account_type": "bank",
+             "direction": direction, "amount": amt, "currency": "INR",
+             "merchant": counterparty(info.group(1)) if info else None, "info": info.group(1) if info else None,
+             "core": trim_core(seg), "raw": seg}]
+
+
 def parse_alert(sender, subject, body, received):
     bank = next((v for k, v in BANKS.items() if re.search(k, sender.lower())), None)
     if not bank:
@@ -195,6 +233,10 @@ def parse_alert(sender, subject, body, received):
                      "merchant": m.group(2).strip()[:60], "core": f"NEFT to {m.group(2)}", "raw": text[:400], "confirmation": True}]
         if SMS_NOISE.search(text):
             return [{"kind": "noise"}]
+    if _LBL_AMT.search(text):                               # table layout: fields are labelled, read them by label
+        out = labelled_alert(bank, subject, text, received)
+        if out:
+            return out
     if re.search(r"statement", subject, re.I) and re.search(r"card", subject + text[:300], re.I):
         return card_statement(bank, subject, text, received)
     if re.search(r"card", subject, re.I) or re.search(r"credit card|card no\.? XX|card ending|Bank Card", text[:400], re.I):
