@@ -7,6 +7,7 @@ jobs:
   inbox     parse files dropped in data/inbox (CAS/statements)
   history   backfill full price history                     (launchd: daily)
   snapshot  record today's net worth
+  reparse   re-run current parsers over past mail: python -m finboard reparse "from:wazirx.com"
   tick      live + mail + inbox + snapshot  (what the scheduler runs)
   nightly   history + tick
 """
@@ -45,6 +46,9 @@ def job(name):
         elif name == "inbox":
             from .sources import inbox
             detail = inbox.run(con)
+        elif name == "reparse":
+            from .sources import gmail
+            detail = gmail.reparse(con, sys.argv[2] if len(sys.argv) > 2 else sys.exit("usage: python -m finboard reparse '<gmail query>'"))
         elif name == "sms":
             from .sources import sms
             detail = sms.run(con)

@@ -1,4 +1,6 @@
 """Portfolio maths: FIFO lots, holdings, XIRR, real historical net worth, capital-gains estimate."""
+from ..core import parsers
+from ..core.parsers import broker_name
 from ..core.config import load_config
 import bisect
 import datetime as dt
@@ -26,9 +28,20 @@ def xirr(flows):
     def npv(r):
         return sum(a / (1 + r) ** t for t, a in ts)
 
-    lo, hi = -0.9999, 10.0
-    if npv(lo) * npv(hi) > 0:
+    # NPV can change sign more than once (mixed buy/sell histories): find every bracket on a grid and solve the one
+    # closest to a realistic return, instead of giving up when the outer ends share a sign
+    grid = [-0.99, -0.9, -0.75, -0.5, -0.3, -0.2, -0.1, 0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 5, 10]
+    vals = []
+    for g in grid:
+        try:
+            vals.append(npv(g))
+        except (OverflowError, ZeroDivisionError):
+            vals.append(None)
+    brackets = [(grid[i], grid[i + 1]) for i in range(len(grid) - 1)
+                if vals[i] is not None and vals[i + 1] is not None and vals[i] * vals[i + 1] <= 0]
+    if not brackets:
         return None
+    lo, hi = min(brackets, key=lambda b: abs((b[0] + b[1]) / 2 - 0.1))
     for _ in range(200):
         mid = (lo + hi) / 2
         if npv(lo) * npv(mid) <= 0:
@@ -46,7 +59,7 @@ def tax_rule(asset, cls):
     n = asset.lower()
     if cls == "Crypto":
         return (None, 0.30, 0.30, False)            # VDA: flat 30%, no LT concept
-    if cls in ("PPF", "NPS"):
+    if cls in ("PPF", "NPS", "EPF"):
         return (None, 0.0, 0.0, False)              # EEE / locked till retirement
     if cls == "P2P Lending":
         return (None, "slab", "slab", False)        # interest taxed at slab
@@ -188,10 +201,9 @@ def compute(con=None):
     plat_trade.update({k: v for k, v in plat_cfg.items() if not k.startswith("_")})      # explicit config beats trade history
     rec = con.execute("SELECT v FROM state WHERE k='reconciliation'").fetchone()
     for r in (json.loads(rec["v"])["rows"] if rec else []):          # the depository statement says where it is held
-        if "ZERODHA" in r["source"].upper():
-            plat_trade[r["asset"]] = "Zerodha"
-        elif "demat" in r["source"].lower():
-            plat_trade[r["asset"]] = "Zerodha Coin"
+        b = r.get("broker") or broker_name(r["source"])
+        if b:
+            plat_trade[r["asset"]] = parsers.MF_PLATFORM.get(b, b) if r["source"].lower().endswith("demat") else b
 
     holdings = []
     ppf_trades = [t for t in trades if t["asset_class"] == "PPF"]
@@ -217,6 +229,30 @@ def compute(con=None):
             if abs(net) < 1:
                 continue
             value, cost, px, pdate, units = net, net, None, today.isoformat(), 1
+        elif cls == "EPF":         # latest authoritative balance (passbook closing or SMS update) + interest since + estimates + accrual
+            cost = sum(l.cost for l in ls)
+            # the active member ID = the one with the most recent contribution (closed IDs report 0 after transfer)
+            act = con.execute("""SELECT member FROM (SELECT member, date FROM epf_passbook WHERE kind='contribution'
+                                 UNION ALL SELECT member, date FROM epf WHERE member<>'(all)' AND contribution IS NOT NULL)
+                                 ORDER BY date DESC LIMIT 1""").fetchone() if con.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='epf_passbook'").fetchone() else \
+                con.execute("SELECT member FROM epf WHERE member<>'(all)' ORDER BY date DESC LIMIT 1").fetchone()
+            last = con.execute("SELECT date, balance FROM epf WHERE member=? AND balance IS NOT NULL ORDER BY date DESC LIMIT 1",
+                               (act["member"] if act else "",)).fetchone()
+            value, pdate = (last["balance"], last["date"]) if last else (cost, today.isoformat())
+            if last:
+                value += con.execute("SELECT COALESCE(SUM(interest),0) FROM epf WHERE member='(all)' AND date>?", (last["date"],)).fetchone()[0] \
+                    if not con.execute("SELECT 1 FROM epf WHERE month='passbook-closing' AND date=?", (last["date"],)).fetchone() else 0
+                value += sum(t["amount"] for t in trades if t["asset"] == a and t["date"] > last["date"] and ":est:" in (t["source_ref"] or ""))
+                rate = c.get("epf_rate", 0.0825)
+                fy0 = dt.date(today.year if today.month >= 4 else today.year - 1, 4, 1)
+                opening = con.execute("SELECT balance FROM epf WHERE month='passbook-opening' AND date=? ORDER BY balance DESC LIMIT 1",
+                                      ((fy0 - dt.timedelta(days=1)).isoformat(),)).fetchone()
+                opening = opening["balance"] if opening else (con.execute("SELECT balance FROM epf WHERE member='(all)' ORDER BY date DESC LIMIT 1").fetchone() or {"balance": 0})["balance"]
+                value += opening * rate * (today - fy0).days / 365
+                value += sum(t["amount"] * rate * max(0, (today - D(t["date"])).days) / 365
+                             for t in trades if t["asset"] == a and t["type"] == "Buy" and t["date"] >= fy0.isoformat())
+            px, units = None, 1
         elif cls == "NPS":
             val = con.execute("SELECT v FROM state WHERE k='nps_valuation'").fetchone()
             cost = sum(l.cost for l in ls)
@@ -251,7 +287,7 @@ def compute(con=None):
             "gain_pct": (value - cost) / cost if cost else None,
             "xirr": xirr(tf), "st_gain": st_gain, "lt_gain": lt_gain,
             "held_days": (today - first_buy).days,
-            "stale": pdate is not None and (today - D(pdate)).days > 5 and cls not in ("PPF", "Unlisted", "NPS", "P2P Lending"),
+            "stale": pdate is not None and (today - D(pdate)).days > 5 and cls not in ("PPF", "Unlisted", "NPS", "EPF", "P2P Lending"),
         })
 
     # day change

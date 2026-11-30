@@ -23,6 +23,7 @@ SENDERS = [
     (r"NSESMS", "noise@nse"),
     (r"MOAMCL", "noreply@motilaloswal.com"),
     (r"PTNNPS", "cra-alerts@nsdl.co.in"),
+    (r"EPFOHO|EPFIND", "epfo@epfindia.gov.in"),
     (r"ICICIT|ICICIB|ICICI", "alerts@icicibank.com"),
     (r"IDFCFB|IDFCBK|IDFC", "noreply@idfcfirstbank.com"),
     (r"CDSL", "services@cdslindia.co.in"),
@@ -35,7 +36,18 @@ SENDERS = [
     (r"LIQUI", "noreply@liquiloans.com"),
     (r"INDMNY|INDMON", "transactions@indmoney.com"),
     (r"CDXIND|COINDX", "support@coindcx.com"),
+    # other banks (DLT headers); the parsers pick the bank from the sender, so a plausible address is enough
+    (r"HDFCBK|HDFCBN|HDFC", "alerts@hdfcbank.net"), (r"SBIINB|SBIPSG|ATMSBI|CBSSBI|SBIUPI|SBICRD|SBICARD|SBMSMS", "alerts@sbi.co.in"),
+    (r"KOTAKB|KOTAK|KMBL", "alerts@kotak.com"), (r"YESBNK|YESBK", "alerts@yesbank.in"), (r"INDUSB|INDUSIND", "alerts@indusind.com"),
+    (r"BOBTXN|BOBSMS|BARODA", "alerts@bankofbaroda.com"), (r"PNBSMS|PNBBNK", "alerts@pnb.co.in"), (r"CANBNK|CANARA", "alerts@canarabank.com"),
+    (r"UNIONB|UBINBK", "alerts@unionbankofindia.com"), (r"FEDBNK|FEDERL", "alerts@federalbank.co.in"), (r"RBLBNK|RBLCRD", "alerts@rblbank.com"),
+    (r"AUBANK|AUSFBL", "alerts@aubank.in"), (r"SCBANK|STANCB", "alerts@sc.com"), (r"HSBCIN|HSBC", "alerts@hsbc.co.in"),
+    (r"CITIBK|CITI", "alerts@citi.com"), (r"AMEXIN|AMEX", "alerts@americanexpress.com"), (r"ONECRD|ONECARD", "alerts@onecard.com"),
+    (r"UPSTOX", "noreply@upstox.com"), (r"ANGELB|ANGEL", "noreply@angelone.in"), (r"DHANHQ|DHAN", "noreply@dhan.co"),
+    (r"PAYTMB|PYTMBK", "alerts@paytmbank.com"), (r"JUPITR|FEDJUP", "alerts@federalbank.co.in"),
 ]
+MONEYISH = re.compile(r"(?:INR|Rs\.?|₹)\s?[\d,]+.*\b(?:debited|credited|spent|sent|received|paid|withdrawn|deposited)\b|"
+                      r"\b(?:debited|credited|spent)\b.*(?:INR|Rs\.?|₹)\s?[\d,]+", re.I | re.S)
 
 
 def decode_attributed(blob):
@@ -74,9 +86,13 @@ def run(con):
     for rowid, text, ab, date, handle in rows:
         maxid = max(maxid, rowid)
         sender = next((s for pat, s in SENDERS if re.search(pat, handle or "", re.I)), None)
+        body = text or decode_attributed(ab)
+        if not sender and body and MONEYISH.search(body) and re.match(r"^[A-Z]{2}-|^[A-Z0-9]{6}(-[A-Z])?$", handle or ""):
+            # an unknown business sender writing about money: route it by the bank it names
+            bank = parsers.detect_bank(handle, body[:200])
+            sender = f"alerts@{bank.lower().replace(' ', '')}.unknown" if bank else f"unknown@{handle}"
         if not sender:
             continue
-        body = text or decode_attributed(ab)
         if not body or re.search(r"\bOTP\b|one time password|verification code", body, re.I):
             continue
         stats["scanned"] += 1
@@ -108,6 +124,10 @@ def run(con):
     tradebook.reapply_all(con)
     from ..core.ingest import infer_sip_trades
     infer_sip_trades(con)
+    from ..core.ingest import epf_trades
+    epf_trades(con)
+    from ..core.ingest import apply_confirmed_balances
+    apply_confirmed_balances(con)
     if stats.get("evidence"):
         from ..core import reconcile
         stats["reconcile"] = reconcile.run(con)

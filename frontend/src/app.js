@@ -37,7 +37,7 @@ const cls = v => v == null ? "" : v >= 0 ? "up" : "down";
 const num = (v, dp = 2) => v == null ? "—" : Number(v).toLocaleString("en-IN", { maximumFractionDigits: dp });
 
 // Asset class -> fixed categorical slot (colour follows the entity, never rank)
-const SLOT = { "Mutual Funds": 1, "Stocks": 2, "US Stocks": 3, "Crypto": 4, "Gold": 5, "PPF": 6, "Unlisted": 7, "Cash": 8, "NPS": 6, "P2P Lending": 7 };
+const SLOT = { "Mutual Funds": 1, "Stocks": 2, "US Stocks": 3, "Crypto": 4, "Gold": 5, "PPF": 6, "Unlisted": 7, "Cash": 8, "NPS": 6, "EPF": 6, "P2P Lending": 7 };
 const color = k => `var(--s${SLOT[k] || 7})`;
 const ORDER = Object.keys(SLOT);
 

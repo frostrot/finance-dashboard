@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS missed (
     source_ref TEXT PRIMARY KEY, account TEXT, date TEXT, direction TEXT, amount REAL, particulars TEXT
 );
 
+-- EPFO passbook updates (per member ID) and annual interest credits
+CREATE TABLE IF NOT EXISTS epf (
+    source_ref TEXT PRIMARY KEY, date TEXT, member TEXT, balance REAL, contribution REAL, month TEXT,
+    interest REAL, fy TEXT
+);
+
 -- NACH auto-debit confirmations: used to fill in auto-debits that never got an itemised debit alert
 CREATE TABLE IF NOT EXISTS nach (
     source_ref TEXT PRIMARY KEY, date TEXT, account TEXT, amount REAL, merchant TEXT, returned INTEGER DEFAULT 0

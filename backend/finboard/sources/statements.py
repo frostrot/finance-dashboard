@@ -30,6 +30,9 @@ def nse_trades(con, text, meta, fname):
     m = re.search(r"for (\d{1,2}-[A-Z]{3}-\d{4})", meta.get("body", "") or "")
     day = dt.datetime.strptime(m.group(1), "%d-%b-%Y").date() if m else rec.date()
     alias = SymbolMap(con).alias
+    from ..core.config import load_config
+    from ..core.parsers import broker_name
+    broker = broker_name(text[:3000], meta.get("body", "") or "") or load_config().get("default_platform", {}).get("Stocks") or "Broker"
     groups = defaultdict(lambda: [0, 0.0])
     for r in NSE_ROW.finditer(text):
         sym = alias.get(r.group("sym"), r.group("sym"))
@@ -46,7 +49,7 @@ def nse_trades(con, text, meta, fname):
             cls = (con.execute("SELECT asset_class FROM assets WHERE asset=?", (sym,)).fetchone() or {"asset_class": "Stocks"})["asset_class"]
             con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES(?,?,?,?)", (sym, cls, "yahoo", f"{sym}.NS"))
             con.execute("INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)", (day.isoformat(), cls, sym, typ, qty, vwap, val, "Zerodha", "nse", fname, "statement"))
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)", (day.isoformat(), cls, sym, typ, qty, vwap, val, broker, "nse", fname, "statement"))
             out["added"] += 1
         elif abs(lq - qty) < 1e-6:
             lval = sum(t["amount"] for t in led)
@@ -168,6 +171,9 @@ def handle(con, text, meta, fname):
     """Route an unlocked non-CAS PDF by its content (any bank). Returns a result dict, or None if unknown."""
     from ..core.parsers import detect_bank
     sub, snd = meta.get("subject", ""), meta.get("sender", "")
+    from . import epf_passbook
+    if epf_passbook.is_passbook(text):
+        return epf_passbook.store(con, epf_passbook.parse(text, fname), fname)
     if SUMMARY.search(sub) or SUMMARY.search(text[:3000]):
         return {"skipped": "bank relationship summary (balances come from alerts/statements)"}
     if "Trades executed" in sub or NSE_ROW.search(text):

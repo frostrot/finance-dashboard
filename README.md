@@ -118,18 +118,37 @@ minutes) and `com.finboard.nightly` (02:30). The first tick reads **all** past m
 
 ### 7. Make it exact (recommended, monthly)
 Alerts never cover everything: interest, dividends and small UPI payments often send no SMS or email. Ground truth
-comes from documents, which are picked up automatically when they arrive in Gmail or are saved to `~/Downloads`:
+comes from documents. **Just download them; no renaming and no command.** Anything saved under `~/Downloads` (or the
+`watch_folders` in config.json) is recognised by its content within 5 minutes, deduplicated by content hash, and
+merged with what's already known: newer and more authoritative data wins, overlapping documents count once. The
+same documents arriving by email are handled identically.
 - **Bank account statement** (subscribe to monthly e-statements by email): makes cash exact
 - **Consolidated Account Statement** from CDSL, NSDL or CAMS (monthly, by email): checks every holding
-- **Zerodha tradebook** (Console → Reports → Tradebook → CSV, saved to Downloads): exact MF and stock trades
+- **Zerodha tradebook** (Console → Reports → Tradebook → CSV): exact MF and stock trades
+- **EPF passbook** (EPFO member portal → Passbook, any year/format): every contribution, transfer and balance
 - After checking your banking app: `scripts/set-balance.sh <amount>` re-anchors the cash balance
 
 ---
+
+## Coverage (any bank, any broker)
+| Source | How it's recognised | If your institution's wording is new |
+|---|---|---|
+| Bank and card alerts (SMS and email) | sender (DLT header or domain) for 20+ banks, then generic Indian wordings ("debited/credited/spent/sent INR …, A/c XX1234") | it lands in **Pipeline → Unparsed**, never silently dropped; add a parser plus a synthetic test |
+| Unknown SMS senders | any business sender writing about money is routed by the bank named in the text | same |
+| Statements, CAS, passbooks, tradebooks | file **content**, from Gmail or any watch folder | unrecognised files are ignored; tax documents are skipped |
+| Brokers / platforms | read from the document (depository participant, contract note) or the debit's payee; otherwise `default_platform` | set `platforms` / `default_platform` in config.json |
+
+Your own facts are config, not code: which accounts are yours (`primary_accounts`, `self_patterns`), family and
+employer names (`category_rules`), an account you invest *from* (a rule with kind `investment`, so transfers
+count as saved, not spent), and known balances (`confirmed_balances`).
 
 ## Daily use
 - Dashboard: http://127.0.0.1:8765 (Overview, Investments, Cash flow, Pipeline)
 - **Pipeline** tab: job health, emails/SMS no parser understood, holdings vs depository statement
 - Manual run: `.venv/bin/python -m finboard tick` (jobs: `live mail sms organize inbox history snapshot tick nightly seed`)
+- After a parser fix, apply it to past mail: `.venv/bin/python -m finboard reparse "from:example-exchange.com"`
+- Email trails can be incomplete (deleted mails, withdrawals with no email). State known facts in `config.json`
+  `confirmed_balances` (e.g. "this old exchange account is empty") and the ledger is reconciled to them.
 - Logs: `logs/*.log`
 
 ## Troubleshooting

@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 
+from ..core.parsers import broker_name
 from ..core.db import ROOT, set_state
 from .gmail import secret
 from ..core.ingest import resolve_mf, seed_cutoff
@@ -95,10 +96,10 @@ def run(con):
     INBOX.mkdir(parents=True, exist_ok=True)
     DONE.mkdir(parents=True, exist_ok=True)
     FAILED.mkdir(parents=True, exist_ok=True)
-    from . import tradebook
-    stats_tb = {"downloads": tradebook.collect_downloads(con)}
+    from . import intake, tradebook
+    stats_tb = {"downloads": intake.collect(con)}                     # content-recognised files from watch folders
     for f in sorted(INBOX.glob("*.csv")):
-        if f.name.startswith("tradebook-"):
+        if intake.classify(f, []) == "tradebook":
             stats_tb[f.name] = tradebook.ingest_file(con, f)
     pws = _passwords()
     if pws:                                   # a password was added since: retry everything that failed before
@@ -106,7 +107,7 @@ def run(con):
             shutil.move(str(f), INBOX / f.name)
     pdfs = sorted(INBOX.glob("*.pdf"))
     if not pdfs:
-        return stats_tb if len(stats_tb) > 1 or stats_tb["downloads"] else "no files"
+        return stats_tb if len(stats_tb) > 1 or stats_tb["downloads"] else "no new files"
     stats = {"files": 0, "mf_txns": 0, "reconciled": 0, "failed": 0}
     cutoff = seed_cutoff(con)
     recon = []
@@ -162,10 +163,11 @@ def run(con):
                 for e in acc["equities"]:
                     recon.append({"asset": e.get("symbol") or e.get("name") or e["isin"], "isin": e["isin"], "name": e.get("name") or "",
                                   "source_units": float(e["num_shares"]), "source": f"{d['file_type']} {acc['name']}",
-                                  "asof": d["statement_period"]["to"]})
+                                  "asof": d["statement_period"]["to"], "broker": broker_name(acc.get("name") or "")})
                 for m in acc["mutual_funds"]:
                     recon.append({"asset": resolve_mf(con, m.get("name") or m["isin"], m.get("amfi")),
-                                  "source_units": float(m["balance"]), "source": f"{d['file_type']} demat", "asof": d["statement_period"]["to"]})
+                                  "source_units": float(m["balance"]), "source": f"{d['file_type']} demat", "asof": d["statement_period"]["to"],
+                                  "broker": broker_name(acc.get("name") or "")})
         shutil.move(str(f), DONE / f.name)
     for m in INBOX.glob("*.meta.json"):                     # metadata follows its PDF
         pdf = m.name[:-len(".meta.json")]
@@ -273,8 +275,9 @@ def reconcile_holdings(con, recon):
         rows[(r["asof"], r["asset"])] = r
     out = sorted(rows.values(), key=lambda r: (r["asof"], r["asset"]))
     latest = max(r["asof"] for r in out)
-    # stocks the ledger holds in the Zerodha demat that the depository no longer shows
-    zerodha = {r["asset"] for r in out if "ZERODHA" in r["source"].upper()}
+    # stocks the ledger holds in a broker demat that the depository no longer shows
+    zerodha = {r["asset"] for r in out if r.get("broker")}
+    broker_of = {r["asset"]: r["broker"] for r in out if r.get("broker")}
     in_latest = {r["asset"] for r in out if r["asof"] == latest}
     held = cache.get(latest) or replay([t for t in trades if t["date"] <= latest])[0]
     cls = {t["asset"]: t["asset_class"] for t in trades}
@@ -290,7 +293,7 @@ def reconcile_holdings(con, recon):
             continue
         px = price_on(con, r["asset"], "Stocks", latest) or 0
         con.execute("INSERT INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (latest, "Stocks", r["asset"], "Sell" if diff > 0 else "Buy", abs(diff), px, abs(diff) * px, "Zerodha", "cas-adjust",
+                    (latest, "Stocks", r["asset"], "Sell" if diff > 0 else "Buy", abs(diff), px, abs(diff) * px, broker_of.get(r["asset"]) or "Demat", "cas-adjust",
                      f"CDSL CAS {latest}: depository {r['source_units']:g} vs ledger {r['ledger_units']:g}; exit/entry date unknown, priced at statement-date close",
                      "statement"))
         r["ok"], r["note"] = True, "ledger corrected to depository"

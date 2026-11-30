@@ -17,16 +17,16 @@ def one(sender, body, subject="", when=NOW):
 
 @pytest.mark.parametrize("body,direction,amount,merchant", [
     # Axis 2019 email format
-    ("Your A/c 901234 is debited by Rs. 200 on 14Jan26. Avbl Bal: Rs. 36185.00. Info: UPI/P2A/123456789012/JOHN SMITH/Kotak Mah.", "debit", 200, "JOHN SMITH"),
+    ("Your A/c 901234 is debited by Rs. 200 on 14Jan26. Avbl Bal: Rs. 10000.00. Info: UPI/P2A/123456789012/JOHN SMITH/Kotak Mah.", "debit", 200, "JOHN SMITH"),
     # Axis 2022-24 email format
-    ("INR 914.05 has been debited from A/c no. XX1234 on 14-01-26 at 13:14:26 IST. Info- UPI/P2M/123456789012/slice/Axis Bank/UPI. For any concerns", "debit", 914.05, "slice"),
+    ("INR 120.50 has been debited from A/c no. XX1234 on 14-01-26 at 13:14:26 IST. Info- UPI/P2M/123456789012/slice/Axis Bank/UPI. For any concerns", "debit", 120.50, "slice"),
     # Axis multi-line SMS (2025+)
-    ("Debit INR 20000.00\nAxis Bank A/c XX1234\n14-01-26 08:50:46\nACH-DR-ZERODHA BROKING LTD\nWhatsApp BAL to 70000", "debit", 20000, "ZERODHA BROKING LTD"),
-    ("Credit INR 150000.00\nAxis Bank A/c XX1234\n14-01-26 18:36:47\nNEFT/HDFCH000000/ACME CORP\nWhatsApp BAL to 70000", "credit", 150000, "ACME CORP"),
+    ("Debit INR 20000.00\nAxis Bank A/c XX1234\n14-01-26 10:00:01\nACH-DR-ZERODHA BROKING LTD\nWhatsApp BAL to 70000", "debit", 20000, "ZERODHA BROKING LTD"),
+    ("Credit INR 90000.00\nAxis Bank A/c XX1234\n14-01-26 10:00:02\nNEFT/HDFCH000000/ACME CORP\nWhatsApp BAL to 70000", "credit", 90000, "ACME CORP"),
     # Axis 'Ref:' SMS (late 2026)
-    ("INR 40418.77 credited to Axis Bank A/c XX1234 on 14-01-26 at 10:33:31 IST. Ref: NEFT/HDFCH000000/BSE .View bal: https://x", "credit", 40418.77, "BSE"),
+    ("INR 12345.67 credited to Axis Bank A/c XX1234 on 14-01-26 at 10:00:03 IST. Ref: NEFT/HDFCH000000/BSE .View bal: https://x", "credit", 12345.67, "BSE"),
     # ICICI account SMS
-    ("ICICI Bank Acct XX123 debited for Rs 2,500.00 on 14-Jan-26; ZEPTO MARKETPLACE credited. UPI:533412345678.", "debit", 2500, "ZEPTO MARKETPLACE"),
+    ("ICICI Bank Acct XX123 debited for Rs 1,500.00 on 14-Jan-26; ZEPTO MARKETPLACE credited. UPI:500000000009.", "debit", 1500, "ZEPTO MARKETPLACE"),
 ])
 def test_bank_alerts(body, direction, amount, merchant):
     r = one(AXIS if "Axis" in body or "A/c" in body else ICICI, body)
@@ -35,9 +35,9 @@ def test_bank_alerts(body, direction, amount, merchant):
 
 
 @pytest.mark.parametrize("sender,body,last4,amount,cur", [
-    (AXIS, "Spent\nCard no. XX5678\nINR 330\n13-01-26 00:07:09\nSWIGGY LIMI\nAvl Lmt INR 61824.88", "5678", 330, "INR"),
-    (AXIS, "Spent INR 3460.9 using Axis Bank Credit Card no. XX5678 on 15-01-26 23:48:26 IST at GPAY UTILIT. Avl limit: INR 1", "5678", 3460.9, "INR"),
-    (ICICI, "Your ICICI Bank Credit Card XX5678 has been used for a transaction of OMR 41.61 on Jan 14, 2026 at 02:14:39. Info: DUTY FREE. The Available", "5678", 41.61, "OMR"),
+    (AXIS, "Spent\nCard no. XX5678\nINR 250\n13-01-26 10:00:04\nFOOD APP\nAvl Lmt INR 50000.00", "5678", 250, "INR"),
+    (AXIS, "Spent INR 1000.5 using Axis Bank Credit Card no. XX5678 on 15-01-26 10:00:05 IST at SHOP NAME. Avl limit: INR 1", "5678", 1000.5, "INR"),
+    (ICICI, "Your ICICI Bank Credit Card XX5678 has been used for a transaction of USD 40.00 on Jan 14, 2026 at 10:00:06. Info: DUTY FREE. The Available", "5678", 40.0, "USD"),
     (IDFC, "Transaction Successful! INR 27.00 spent on your IDFC FIRST Bank Credit Card ending XX5678 at MERCHANT on 14-JAN-2026 at 02:24 PM.", "5678", 27, "INR"),
 ])
 def test_card_spends(sender, body, last4, amount, cur):
@@ -47,51 +47,156 @@ def test_card_spends(sender, body, last4, amount, cur):
 
 
 def test_card_payment_and_cashback():
-    assert one(AXIS, "Payment of INR 16447.12 has been received towards your Axis Bank Credit Card XX5678 on 14-01-26")["merchant"] == "Card payment"
+    assert one(AXIS, "Payment of INR 5000.00 has been received towards your Axis Bank Credit Card XX5678 on 14-01-26")["merchant"] == "Card payment"
     assert one(AXIS, "INR 695 has been credited to your Axis Bank Flipkart Visa Credit Card XX5678 towards your last month spends")["merchant"] == "Cashback"
 
 
 def test_neft_confirmation_books_to_own_account():
-    r = one(AXIS, "Your NEFT txn with Ref. No. AXOMB000 for INR 30000.00 is credited to beneficiary Jane Roe, A/c no. XX4321 on 14-01-26 at 12:35:32 IST")
+    r = one(AXIS, "Your NEFT txn with Ref. No. AXOMB000 for INR 30000.00 is credited to beneficiary Jane Roe, A/c no. XX4321 on 14-01-26 at 10:00:07 IST")
     assert r["direction"] == "debit" and r["account"] == "Axis Bank xx9999"      # payer = primary account, not beneficiary's
 
 
 def test_nach_confirmation_is_recorded_separately():
-    r = one(AXIS, "NACH debit towards ZERODHA BROKING LTD for INR 41,250.00 with UMRN UTIB000 has been successfully processed in A/c no. XX1234 today")
-    assert r["kind"] == "nach" and r["amount"] == 41250 and not r["returned"]
+    r = one(AXIS, "NACH debit towards ZERODHA BROKING LTD for INR 5,000.00 with UMRN UTIB000 has been successfully processed in A/c no. XX1234 today")
+    assert r["kind"] == "nach" and r["amount"] == 5000 and not r["returned"]
 
 
 def test_card_statement_sms():
-    r = one(ICICI, "ICICI Bank Credit Card XX5678 Statement is sent to x@y. Total of Rs 36,053.58 or minimum of Rs 13,590.00 is due by 03-FEB-26.")
-    assert r["kind"] == "card_statement" and r["amount"] == 36053.58
+    r = one(ICICI, "ICICI Bank Credit Card XX5678 Statement is sent to x@y. Total of Rs 10,000.00 or minimum of Rs 2,000.00 is due by 03-FEB-26.")
+    assert r["kind"] == "card_statement" and r["amount"] == 10000.00
 
 
 def test_otp_is_noise():
-    assert one(ICICI, "123456 is One-Time Password for INR 525.26 transaction towards SHOP using ICICI Bank Credit Card XX5678.")["kind"] == "noise"
+    assert one(ICICI, "123456 is One-Time Password for INR 300.00 transaction towards SHOP using ICICI Bank Credit Card XX5678.")["kind"] == "noise"
 
 
 def test_cdsl_demat_movements():
     body = ("Following is/are the list of transactions for your Demat account ending with *12345678 Sr. No. Company Name ISIN Quantity "
-            "Debit / Credit Date and Time 1 ACME LIMITED EQUITY SHARES INE000A01010 10.000 Credit 14/01/2026 15:17:21")
+            "Debit / Credit Date and Time 1 ACME LIMITED EQUITY SHARES INE000A01010 10.000 Credit 14/01/2026 10:00:08")
     r = parse_invest("services@cdslindia.co.in", "Transactions In Your Demat Account", body, NOW)
     assert r[0]["isin"] == "INE000A01010" and r[0]["units"] == 10 and r[0]["direction"] == "credit"
 
 
 def test_coin_allotment_layouts():
     for body, units in [("Date Fund Folio no. Amount Units 2026-01-14 ACME FLEXI CAP FUND DIRECT PLAN GROWTH 123/45 Rs. 10.0 0.0920 ©", 0.092),
-                        ("Date Fund Folio no. Amount Stamp Duty NAV Units 2026-01-14 ACME FLEXI CAP FUND DIRECT PLAN - GROWTH 12345 Rs. 15124.24 Rs. 0.76 775.68 19.498 ©", 19.498)]:
+                        ("Date Fund Folio no. Amount Stamp Duty NAV Units 2026-01-14 ACME FLEXI CAP FUND DIRECT PLAN - GROWTH 12345 Rs. 5000.00 Rs. 0.25 256.40 19.500 ©", 19.500)]:
         r = parse_invest("noreply@coinmailer.zerodha.net", "Coin by Zerodha - Allotment Report", body, NOW)
         assert r and r[0]["units"] == units
 
 
 def test_nps_valuation_sms():
-    r = parse_invest("cra-alerts@nsdl.co.in", "", "Investment value in Tier I (PRANXX1234) as on 31.03.2026 is Rs 3,36,103.90 -Protean", NOW)
-    assert r[0]["kind"] == "nps_value" and r[0]["value"] == 336103.90
+    r = parse_invest("cra-alerts@nsdl.co.in", "", "Investment value in Tier I (PRANXX1234) as on 31.03.2026 is Rs 1,00,000.00 -Protean", NOW)
+    assert r[0]["kind"] == "nps_value" and r[0]["value"] == 100000.00
 
 
 def test_counterparty_and_categories():
     assert counterparty("NEFT/MB/AXMB0000000/Jane Doe/THE DE") == "Jane Doe"
-    assert counterparty("UPI/P2M/533412345678/Swiggy Limi/ICICI Ban") == "Swiggy Limi"
+    assert counterparty("UPI/P2M/500000000009/Swiggy Limi/ICICI Ban") == "Swiggy Limi"
     assert categorize("debit", "SWIGGY", "UPI/P2M/1/SWIGGY")[1] == "Food & Dining"
     assert categorize("debit", "CRED Club", "UPI/P2M/1/CRED Club")[0] == "card_payment"
     assert categorize("debit", "JANE DOE", "IMPS", self_patterns=["^JANE DOE"])[0] == "transfer"
+
+
+def test_exchange_pair_trade_records_both_legs():
+    body = ("Your Buy order for DOGE/USDT has been executed. Your Order Details Order Side Buy Order Type LIMIT "
+            "Volume 213.0 DOGE Average Price 0.1837038 USDT Trade value 39.1289 USDT")
+    legs = parse_invest("noreply@wazirx.com", "Your DOGE Buy order has been fully executed", body, NOW)
+    assert [(l["asset_hint"], l["type"]) for l in legs] == [("DOGE", "Buy"), ("USDT", "Sell")]
+    assert legs[1]["units"] == pytest.approx(39.1289)
+
+
+def test_epf_passbook_and_interest():
+    r = parse_invest("epfo@epfindia.gov.in", "", "Dear XXXXXXXX1234, your passbook balance against ABCDE**************1234 is "
+                     "Rs. 2,40,000/-. Contribution of Rs. 12,000/- for due month Jun-26 has been received.", NOW)[0]
+    assert (r["kind"], r["balance"], r["contribution"], r["month"]) == ("epf", 240000, 12000, "Jun-26")
+    r = parse_invest("epfo@epfindia.gov.in", "", "PF interest of 15000 for 2025-26 credited to your UAN 100000000000 "
+                     "(ABCDE000000000001234) The CB on 31MAR2026 is 200000 - EPFO", NOW)[0]
+    assert (r["kind"], r["interest"], r["closing_balance"]) == ("epf_interest", 15000, 200000)
+
+
+def test_epf_passbook():
+    from finboard.sources.epf_passbook import is_passbook, parse
+    text = """EPF Passbook [ Financial Year - 2026-2027 ]
+OB Int. Updated upto 31/03/2026 5,00,000 4,00,000 0
+Mar-2026 01-04-2026 CR Cont. for Due-Month 042026 2,00,000 0 24,000 24,000 0
+Apr-2026 01-05-2026 CR Cont. for Due-Month 052026 2,00,000 0 24,000 24,000 0
+Closing Balance as on 31/03/2027 5,48,000 4,48,000 0
+Printed On : 01-09-2026 10:00:00"""
+    assert is_passbook(text)
+    p = parse(text, "ABCDE00000000000001234_2026.pdf")
+    assert p["member"] == "ABCDE…1234"
+    assert [r["ee"] + r["er"] for r in p["rows"]] == [48000, 48000]
+    assert [(b["kind"], b["balance"]) for b in p["balances"]] == [("opening", 900000), ("closing", 996000)]
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("ईपीएफ पासबुक / EPF Passbook [ Financial Year - 2026-2027 ]", "epf_passbook"),
+    ("INDIAN INCOME TAX RETURN ITR-2 ... Opening balance ... Closing balance", "tax_return"),     # must not look like a bank statement
+    ("Statement of Account ... Opening Balance 1,000.00 ... Closing Balance 2,000.00", "bank_statement"),
+    ("Your credit card statement. Total Amount Due 5,000", "card_statement"),
+    ("Consolidated Account Statement for the period", "cas"),
+    ("Thesis chapter 3: results", None),
+])
+def test_document_recognition(text, kind):
+    from finboard.sources.intake import SIGNATURES
+    assert next((k for k, rx in SIGNATURES if rx.search(text)), None) == kind
+
+
+def test_passbook_layout_b():
+    from finboard.sources.epf_passbook import parse
+    text = """EPF Passbook [ Financial Year - 2026-2027 ]
+OB Int. Updated upto 31/03/2026 5,00,000 4,00,000 0
+Cont. for the Due-Month
+Apr-2026 01-04-2026 CR 2,00,000 0 24,000 24,000 0
+202604
+Closing Balance as on 31/03/2027 5,24,000 4,24,000 0
+Printed On : 01-11-2026 10:00:00"""
+    p = parse(text, "PDFView.pdf")
+    assert [(r["due_month"], r["ee"] + r["er"]) for r in p["rows"]] == [("042026", 48000)]
+
+
+def test_funding_account_rule_is_investment_not_spend():
+    from finboard.core.parsers import categorize
+    rules = [("investment", "To investment account", r"^JANE\b")]
+    assert categorize("debit", "JANE", "IMPS/P2A/123/JANE", rules) == ("investment", "To investment account")
+
+
+# ---- banks/cards beyond the original three: typical wordings (synthetic), so a new user's alerts are not dropped
+@pytest.mark.parametrize("sender,text,direction,amount,acct", [
+    ("alerts@hdfcbank.net", "Rs.500.00 debited from a/c **1234 on 05-01-26 to VPA jane@okbank (UPI Ref No 600000000001). Not you? Call 1800",
+     "debit", 500.0, "HDFC Bank xx1234"),
+    ("alerts@sbi.co.in", "Dear Customer, Your A/C XXXXX1234 Debited INR 750.00 on 05/01/26 -Transferred to ACME STORES. Avl Bal INR 10,000.00-SBI",
+     "debit", 750.0, "SBI Bank xx1234"),
+    ("alerts@kotak.com", "Sent Rs.250.00 from Kotak Bank AC X1234 to jane@okbank on 05-01-26.UPI Ref 600000000002. Not you, kotak.com/fraud",
+     "debit", 250.0, "Kotak Bank xx1234"),
+    ("alerts@hdfcbank.net", "Rs.80000.00 credited to a/c XXXXXX1234 on 01-01-26 by a/c linked to VPA payroll@okbank (UPI Ref No 600000000003).",
+     "credit", 80000.0, "HDFC Bank xx1234"),
+])
+def test_other_bank_alerts(sender, text, direction, amount, acct):
+    r = parse_alert(sender, "", text, NOW)[0]
+    assert (r["direction"], r["amount"], r["account"]) == (direction, amount, acct)
+
+
+@pytest.mark.parametrize("sender,text,amount,card,merchant", [
+    ("alerts@hdfcbank.net", "Rs.1200.00 spent on HDFC Bank Card x1234 at AMAZON on 2026-01-05:10:11:12. Not you? Call 1800", 1200.0, "HDFC CC xx1234", "AMAZON"),
+    ("alerts@sbi.co.in", "Rs.499.00 spent on your SBI Credit Card ending 1234 at SWIGGY on 05/01/26. Trxn not done by you? call 1860", 499.0, "SBI CC xx1234", "SWIGGY"),
+    ("alerts@kotak.com", "INR 300.00 spent on Kotak Credit Card x1234 on 05-Jan-2026 at ZOMATO. Avl limit INR 50,000", 300.0, "Kotak CC xx1234", "ZOMATO"),
+])
+def test_other_card_alerts(sender, text, amount, card, merchant):
+    r = parse_alert(sender, "", text, NOW)[0]
+    assert (r["account"], r["amount"], r["merchant"]) == (card, amount, merchant)
+
+
+def test_unknown_sms_sender_is_routed_by_content():
+    from finboard.sources.sms import MONEYISH, SENDERS
+    import re as _re
+    assert MONEYISH.search("Rs.500.00 debited from a/c **1234 on 05-01-26")
+    assert any(_re.search(p, "VM-HDFCBK-S") for p, _ in SENDERS)
+
+
+def test_broker_detection():
+    from finboard.core.parsers import broker_name, MF_PLATFORM
+    assert broker_name("CDSL ZERODHA BROKING LIMITED") == "Zerodha"
+    assert broker_name("NSDL NEXTBILLION TECHNOLOGY PVT LTD") == "Groww"
+    assert broker_name("UPSTOX SECURITIES") == "Upstox" and broker_name("random dp") is None
+    assert MF_PLATFORM.get("Groww", "Groww") == "Groww"

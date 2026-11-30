@@ -22,6 +22,10 @@
     "unlisted": [],
     "rename": {}
   },
+  "watch_folders": [
+    "~/Downloads"
+  ],
+  "_watch_folders_comment": "folders scanned every 5 min (3 levels deep) for documents you download. Files are recognised by CONTENT (EPF passbook, CAS, bank/card statement, broker tradebook...), copied into data/inbox and processed. Originals are never moved; unrelated files are ignored; tax documents are recognised and skipped.",
   "mf_scheme_codes": {
     "_comment": "fund name in your trade log -> AMFI scheme code (search https://api.mfapi.in/mf/search?q=...). Funds found in emails/statements are resolved automatically."
   },
@@ -58,6 +62,7 @@
     "Gold": "Zerodha"
   },
   "ppf_rate": 0.071,
+  "epf_rate": 0.0825,
   "gold_grams_per_unit": 1,
   "target_allocation": {
     "Mutual Funds": 0.55,
@@ -86,6 +91,11 @@
       "pattern": "EMPLOYER NAME|^SAL-"
     },
     {
+      "kind": "investment",
+      "category": "To investment account",
+      "pattern": "^NAME ON AN ACCOUNT YOU INVEST FROM"
+    },
+    {
       "kind": "spend",
       "category": "Family support",
       "pattern": "^FAMILY MEMBER NAME"
@@ -100,6 +110,8 @@
       "platform": "LiquiLoans"
     }
   ],
+  "confirmed_balances": [],
+  "_confirmed_balances_comment": "facts you assert about a platform; the ledger is reconciled to them with a labelled adjustment. e.g. {\"platform\": \"OldExchange\", \"asset\": \"*\", \"units\": 0, \"as_of\": \"2021-06-01\", \"note\": \"account closed\"} or {\"platform\": \"Binance\", \"asset\": \"BTC\", \"units\": 0.05, \"as_of\": \"2026-01-31\"}",
   "accounts": {
     "names": {},
     "_comment": "optional: last-4 digits -> one account name (e.g. two cards sharing one statement)"

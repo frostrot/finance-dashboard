@@ -100,6 +100,14 @@ def store(con, rec, source, source_ref, mailbox=None):
     c = cfg()
     if kind == "noise":
         return "noise"
+    if kind == "epf":
+        r = con.execute("INSERT OR IGNORE INTO epf(source_ref,date,member,balance,contribution,month) VALUES(?,?,?,?,?,?)",
+                        (source_ref, rec["date"], rec["member"], rec["balance"], rec["contribution"], rec["month"]))
+        return "epf" if r.rowcount else "dupes"
+    if kind == "epf_interest":
+        r = con.execute("INSERT OR IGNORE INTO epf(source_ref,date,member,balance,interest,fy) VALUES(?,?,?,?,?,?)",
+                        (source_ref, rec["date"], "(all)", rec["closing_balance"], rec["interest"], rec["fy"]))   # date = when credited
+        return "epf" if r.rowcount else "dupes"
     if kind == "mandate":
         cur = json.loads((con.execute("SELECT v FROM state WHERE k='mandates'").fetchone() or {"v": "[]"})["v"])
         if not any(x["merchant"] == rec["merchant"] for x in cur):
@@ -201,8 +209,16 @@ def store(con, rec, source, source_ref, mailbox=None):
             amount = amount * rate if amount else None
         if amount is None and price:
             amount = price * rec["units"]
+        if price is None and amount and rec["units"]:
+            price = amount / rec["units"]
+        if price is None and not amount:          # mail gave no price: value at that day's market price, never at 0
+            from .reconcile import price_on
+            sym = cfg().get("yahoo_overrides", {}).get(asset, f"{asset}-INR") if cls == "Crypto" else None
+            price = price_on(con, asset, cls, rec["date"], sym)
+            amount = price * rec["units"] if price else 0
         dup = con.execute("""SELECT 1 FROM trades WHERE asset=? AND type=? AND ABS(julianday(date)-julianday(?))<=4
-                             AND ABS(units-?) < 0.01""", (asset, rec["type"], rec["date"], rec["units"])).fetchone()
+                             AND ABS(units-?) < 0.01 AND COALESCE(source_ref,'')<>?""",
+                          (asset, rec["type"], rec["date"], rec["units"], source_ref)).fetchone()
         if dup:
             return "dupes"
         r = con.execute("INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
@@ -232,11 +248,15 @@ def recategorize(con):
     """Re-apply categorisation to every transaction, so rule edits in config.json apply to history too."""
     c = cfg()
     extra = [(r["kind"], r.get("category"), r["pattern"]) for r in c.get("category_rules", [])]
-    rows = con.execute("SELECT id, direction, merchant, raw, kind, category FROM txns").fetchall()
+    rows = con.execute("SELECT id, account, direction, merchant, raw, kind, category FROM txns").fetchall()
     n = 0
     for r in rows:
         core = parsers.trim_core(r["raw"])
         k, cat = parsers.categorize(r["direction"], r["merchant"], core, extra, c.get("self_patterns", []))
+        if k == "income" and r["direction"] == "credit" and re.search(r"\bCC\b|card", r["account"] or "", re.I):
+            # a credit card never receives income: a non-payment credit is a refund or an EMI conversion
+            # (the purchase is reversed and re-billed as monthly principal instalments, so it must net out)
+            k, cat = "refund", "Refunds"
         if k in ("income", "spend", "transfer") and inv_match(con, r["id"], r["direction"]):
             k, cat = ("redemption", "Investment redemptions") if r["direction"] == "credit" else ("investment", "Investments")
         if (k, cat) != (r["kind"], r["category"]):
@@ -312,7 +332,10 @@ def dedupe_statements(con):
     return len(rows) + fixes
 
 
-AUTO = "(merchant LIKE '%ZERODHA%' OR merchant LIKE '%CLEARING%' OR merchant LIKE '%ICCL%' OR raw LIKE '%ACH-DR%' OR raw LIKE '%ACH DR%')"
+# who collects SIP / auto-debit money: clearing corporations, exchanges' MF platforms, RTAs and the brokers' own collection accounts
+MF_COLLECTORS = r"ZERODHA|CLEARING|ICCL|INDIAN CLEARING|NSE ?CLEARING|NSCCL|BSE|NSE MF|MFSS|STAR ?MF|GROWW|NEXTBILLION|UPSTOX|RKSV|KUVERA|" \
+                r"PAYTM ?MONEY|INDMONEY|ET ?MONEY|DHAN|ANGEL|CAMS|KFIN|BILLDESK.*MF|MUTUAL ?FUND|\bMF\b|\bAMC\b"
+AUTO = f"(merchant REGEXP '(?i){MF_COLLECTORS}' OR raw LIKE '%ACH-DR%' OR raw LIKE '%ACH DR%' OR raw LIKE '%NACH%' OR raw LIKE '%ECS%')"
 
 
 def reconcile_nach(con):
@@ -368,10 +391,15 @@ def infer_sip_trades(con):
         recent = (dt.date.today() - dt.date.fromisoformat(max(dates))).days <= 180
         if len(dates) >= 3 and held > 0.001 and recent:          # only SIPs that are still running
             funds[asset] = {"amount": amt, "last": max(dates)}
-    since = con.execute("SELECT MAX(date) FROM trades WHERE asset_class='Mutual Funds' AND source LIKE 'seed_xlsx%'").fetchone()[0]
-    flows = con.execute("""SELECT id, ts, amount, direction, merchant FROM txns WHERE kind IN ('investment','redemption')
-                           AND substr(ts,1,10) > ? AND (merchant LIKE '%ZERODHA%' OR merchant LIKE '%CLEARING%' OR merchant LIKE '%ICCL%' OR merchant LIKE 'BSE%')
-                           ORDER BY ts""", (since,)).fetchall()
+    # bank flows after an imported history (if any) are explained one-to-one by recorded purchases, else inferred
+    since = con.execute("SELECT MAX(date) FROM trades WHERE asset_class='Mutual Funds' AND source LIKE 'seed_xlsx%'").fetchone()[0] or "0000"
+    flows = con.execute(f"""SELECT id, ts, amount, direction, merchant FROM txns WHERE kind IN ('investment','redemption')
+                           AND substr(ts,1,10) > ? AND merchant REGEXP '(?i){MF_COLLECTORS}' ORDER BY ts""", (since,)).fetchall()
+    fund_plat = {r["asset"]: r["platform"] for r in con.execute(
+        "SELECT asset, platform FROM trades WHERE asset_class='Mutual Funds' AND platform IS NOT NULL AND platform<>'' ORDER BY date")}
+    def plat(merchant, asset=None):
+        b = parsers.broker_name(merchant or "")
+        return parsers.MF_PLATFORM.get(b, b) if b else fund_plat.get(asset) or cfg().get("default_platform", {}).get("Mutual Funds") or "Mutual funds"
     added, pool, explained = 0, [], set()
     for d in flows:
         day = d["ts"][:10]
@@ -384,7 +412,7 @@ def infer_sip_trades(con):
             if hit:
                 explained.add(hit["id"])
             elif d["amount"] >= 1000:
-                pool.append((day, -d["amount"], d["id"]))
+                pool.append((day, -d["amount"], d["id"], d["merchant"]))
             continue
         hit = con.execute(f"""SELECT id FROM trades WHERE asset_class='Mutual Funds' AND type IN ('SIP','Buy') AND ABS(amount - ?) <= 3
                               AND ABS(julianday(date) - julianday(?)) <= 3 AND source NOT IN ('inferred:sip','pending:mf')
@@ -401,14 +429,93 @@ def infer_sip_trades(con):
             if nav:
                 con.execute("INSERT INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
                             " VALUES(?,?,?,?,?,?,?,?,?,?,?)", (alloc, "Mutual Funds", a, "SIP", round(d["amount"] * 0.99995 / nav, 3), nav,
-                                                                 d["amount"], "Zerodha Coin", "inferred:sip", f"txn:{d['id']}", "bank"))
+                                                                 d["amount"], plat(d["merchant"], a), "inferred:sip", f"txn:{d['id']}", "bank"))
                 added += 1
                 continue
-        pool.append((day, d["amount"], d["id"]))
+        pool.append((day, d["amount"], d["id"], d["merchant"]))
     con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES('MF flows awaiting statement','Mutual Funds','cost',NULL)")
-    for day, amt, tid in pool:
+    for day, amt, tid, mer in pool:
         con.execute("INSERT INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (day, "Mutual Funds", "MF flows awaiting statement", "Buy" if amt > 0 else "Sell", abs(amt), 1.0, abs(amt),
-                     "Zerodha Coin", "pending:mf", f"txn:{tid}", "bank"))
+                     plat(mer), "pending:mf", f"txn:{tid}", "bank"))
     con.commit()
-    return {"sip_inferred": added, "unattributed": len(pool), "net_pending": round(sum(a for _, a, _ in pool), 2)}
+    return {"sip_inferred": added, "unattributed": len(pool), "net_pending": round(sum(p[1] for p in pool), 2)}
+
+
+def apply_confirmed_balances(con):
+    """config.json "confirmed_balances": facts you assert about a platform, e.g.
+         {"platform": "WazirX", "asset": "*", "units": 0, "as_of": "2021-06-01", "note": "account emptied"}
+    The ledger for that platform is reconciled to the fact with one labelled adjustment per asset (source 'assert'),
+    so an incomplete trail of trade emails can neither invent nor erase holdings. Re-applied every run."""
+    from .reconcile import price_on
+    con.execute("DELETE FROM trades WHERE source='assert'")
+    c = cfg()
+    plat_cfg, plat_def = c.get("platforms", {}), c.get("default_platform", {})
+    eff = lambda t: t["platform"] or plat_cfg.get(t["asset"]) or plat_def.get(t["asset_class"])
+    out = []
+    for fact in c.get("confirmed_balances", []):
+        P, as_of = fact["platform"], fact["as_of"]
+        rows = [dict(r) for r in con.execute("SELECT asset, asset_class, type, units, platform FROM trades WHERE date<=?", (as_of,))]
+        rows = [r for r in rows if eff(r) == P]
+        assets = {r["asset"] for r in rows} if fact.get("asset", "*") == "*" else {fact["asset"]}
+        for a in sorted(assets):
+            held = sum(-r["units"] if r["type"] == "Sell" else (0 if r["type"] == "Interest" else r["units"]) for r in rows if r["asset"] == a)
+            target = 0.0 if fact.get("asset", "*") == "*" else float(fact.get("units", 0))
+            diff = round(target - held, 8)
+            if abs(diff) < 1e-9:
+                continue
+            cls = next((r["asset_class"] for r in rows if r["asset"] == a), "Crypto")
+            sym = c.get("yahoo_overrides", {}).get(a, f"{a}-INR") if cls == "Crypto" else None
+            px = price_on(con, a, cls, as_of, sym) or 0
+            con.execute("INSERT INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (as_of, cls, a, "Buy" if diff > 0 else "Sell", abs(diff), px, abs(diff) * px, P, "assert",
+                         f"confirmed balance: {fact.get('note', '')}"[:200], "config"))
+            out.append((P, a, diff))
+    con.commit()
+    return out
+
+
+def epf_trades(con, active_days=365):
+    """Rebuild the EPF ledger (idempotent). EPF is ONE asset per UAN: money follows you across employers.
+    Sources, best first: passbook PDFs (every contribution) > EPFO SMS (months after the last passbook) >
+    estimates (one contribution per salary month after the last real data). Transfers between member IDs are moves,
+    not withdrawals; a claim with no later member ID is a withdrawal."""
+    con.execute("DELETE FROM trades WHERE source='epf'")
+    con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES('EPF','EPF','epf','')")
+    con.execute("DELETE FROM assets WHERE asset LIKE 'EPF (%'")
+    has_pb = con.execute("SELECT name FROM sqlite_master WHERE name='epf_passbook'").fetchone()
+    pb = [dict(r) for r in con.execute("SELECT * FROM epf_passbook ORDER BY date")] if has_pb else []
+    add = lambda d, typ, amt, ref, mb: con.execute(
+        "INSERT INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (d, "EPF", "EPF", typ, amt, 1.0, amt, "EPFO", "epf", ref, mb))
+    covered = set()
+    for r in pb:
+        if r["kind"] == "contribution" and r["ee"] + r["er"] > 0:
+            add(r["date"], "Buy", r["ee"] + r["er"], f"epf:pb:{r['member']}:{r['due_month']}", "passbook")
+            covered.add(r["due_month"])
+        elif r["kind"] == "claim":
+            later = any(x["member"] != r["member"] and x["kind"] == "contribution" and x["date"] > r["date"] for x in pb)
+            if not later:                                   # money left EPF: a real withdrawal
+                add(r["date"], "Sell", r["ee"] + r["er"], f"epf:pb:{r['member']}:claim:{r['date']}", "passbook")
+    sms = [dict(r) for r in con.execute("SELECT date, member, balance, contribution, month FROM epf WHERE member<>'(all)' AND month NOT LIKE 'passbook%' ORDER BY date")]
+    mon = lambda m: dt.datetime.strptime(m, "%b-%y").strftime("%m%Y")
+    if not pb and sms:                                      # SMS only: opening lot at the first reported balance
+        first = sms[0]
+        add(first["date"], "Buy", first["balance"], "epf:sms:opening", "sms")
+        covered.add(mon(first["month"]))
+    for r in sms:
+        if r["contribution"] and mon(r["month"]) not in covered:
+            add(r["date"], "Buy", r["contribution"], f"epf:sms:{r['month']}", "sms")
+            covered.add(mon(r["month"]))
+    last_real = max([r["date"] for r in pb if r["kind"] == "contribution"] + [r["date"] for r in sms] or ["0000"])
+    last_amt = next((r["ee"] + r["er"] for r in reversed(pb) if r["kind"] == "contribution"), None) or (sms[-1]["contribution"] if sms else None)
+    if last_amt:
+        for (mth,) in con.execute("""SELECT DISTINCT substr(ts,1,7) FROM txns WHERE category='Salary' AND direction='credit'
+                                     AND substr(ts,1,10) > ? ORDER BY 1""", (last_real,)).fetchall():
+            y, m = map(int, mth.split("-"))
+            due = dt.date(y + (m == 12), m % 12 + 1, 15)          # credited the month after the salary month
+            if due <= dt.date.today():
+                add(due.isoformat(), "Buy", last_amt, f"epf:est:{mth}", "estimate")
+    con.commit()
+    return {"passbook_rows": len(pb), "sms_rows": len(sms)}

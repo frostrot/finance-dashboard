@@ -94,7 +94,12 @@ _AMT_DIR = [
     r"(?:is|has been|was)\s+(debited|credited)\s+(?:with|by|for)\s+(?:INR|Rs\.?)\s?" + NUM,
     r"\b(debited|credited)\s+(?:with|by|for)\s+(?:INR|Rs\.?)\s?" + NUM,
     r"^(Debit|Credit) INR " + NUM + r" Axis Bank A/c",                     # Axis SMS (2025+)
+    # generic wordings used by most other Indian banks
+    r"\b(debited|credited)\s+(?:with\s+|by\s+|for\s+)?(?:INR|Rs\.?|₹)\s?" + NUM,        # "A/C X1234 Debited INR 500.00"
+    r"\b(Sent|Received|Paid|Withdrawn|Deposited)\s+(?:INR|Rs\.?|₹)\s?" + NUM,           # "Sent Rs.500.00 from ... AC X1234"
+    r"(?:INR|Rs\.?|₹)\s?" + NUM + r"\s+(?:has been |was )?(sent|received|paid|withdrawn|deposited|transferred)\b",
 ]
+_DEBIT_WORDS = ("debited", "debit", "sent", "paid", "withdrawn", "transferred")
 _INFO = [
     r"Info\s?[:\-]\s?(.+?)(?:\.\s(?:Avl|Avbl|Available|For any|Call|To check|Please|Should|If|Chk)|\sUse your|\sIf you|\sCall\s|\sChk Bal|\.?\s*$)",
     r"\bIST (?:at|by|for) (.+?)(?:\.\s(?:Avl|Avbl|Available|For|Call|To check|Please|Should)|\sIf you|\.?\s*$)",
@@ -104,6 +109,8 @@ _INFO = [
     r"\d\d:\d\d:\d\d,? ((?:UPI|NEFT|IMPS|RTGS|ACH)[/-]\S+(?: \S+)*?)(?= Not you| Not You| WhatsApp| Avl| Call|\.|$)",
     r"\d\d-\d\d-\d\d \d\d:\d\d:\d\d (.+?)(?= WhatsApp| Not You| Avl|$)",      # Axis SMS (2025+)
     r"IST ((?:UPI|NEFT|IMPS|IFT|ACH|RTGS|MMT)[/-].+?)(?= - Axis| Not| Chk|\. |$)",
+    # generic: "... to VPA name@bank on ...", "-Transferred to MR X.", "from ACME LTD on 05-01-26"
+    r"\b(?:to|from)\s+(?:VPA\s+)?([\w.@&' -]{3,40}?)(?=\s+on\s+\d|\s*\(|\s+Ref|\s+UPI|\.\s|\.$|$)",
     r"Ref:\s?(.+?)\s?\.\s?View bal",
     r"debited from A/c no\.? XX\d+ on \+?(.+?) \d\d-\d\d-\d{4}",                 # debit card
 ]
@@ -126,12 +133,12 @@ def bank_alert(bank, subject, text, received):
     for i, p in enumerate(_AMT_DIR):
         m = re.search(p, text, re.I)
         if m:
-            a, d = (m.group(1), m.group(2)) if i == 0 else (m.group(2), m.group(1))
-            amt, direction = money(a), "debit" if d.lower() in ("debited", "debit") else "credit"
+            a, d = (m.group(1), m.group(2)) if (i == 0 or i == len(_AMT_DIR) - 1) else (m.group(2), m.group(1))
+            amt, direction = money(a), "debit" if d.lower() in _DEBIT_WORDS else "credit"
             break
     if amt is None:
         return []
-    acct = re.search(r"(?:a/c|acct)(?:ount)?(?: no\.?)?\s*(?:XX+)?(\d{3,})", text, re.I)
+    acct = re.search(r"(?:a/c|acct|\bac)(?:ount)?(?: no\.?)?\s*(?:[X*x]+|\.\.+)?\s?(\d{3,})", text, re.I)
     when = parse_date(text[m.start():], received.date()) or received.date()
     info = None
     for p in _INFO:
@@ -151,22 +158,29 @@ def bank_alert(bank, subject, text, received):
 
 # ---------------------------------------------------------------- credit cards
 _CARD_SPEND = [
-    # Axis SMS (late 2026): "Spent INR 3460.9 using Axis Bank Credit Card no. XX1234 on 15-10-26 23:48:26 IST at GPAY UTILIT."
+    # Axis SMS (late 2026): "Spent INR 1000.5 using Axis Bank Credit Card no. XX1234 on 01-01-26 10:00:00 IST at SHOP NAME."
     r"Spent (?P<cur>[A-Z]{3}) (?P<amt>[\d,.]+) using .*?Card no\.? XX(?P<l4>\d{4}) on (?P<d>\d\d-\d\d-\d\d) (?P<t>[\d:]{8}) IST at (?P<m>.+?)\.(?= Avl| |$)",
-    # ICICI SMS: "Rs 65,896.69 spent on ICICI Bank Card XX1234 on 07-Nov-25 at INVENT. Avl Lmt"
+    # ICICI SMS: "Rs 12,345.67 spent on ICICI Bank Card XX1234 on 01-Jan-26 at MERCHANT. Avl Lmt"
     r"(?P<cur>Rs\.?|INR|[A-Z]{3}) ?(?P<amt>[\d,.]+) spent on ICICI Bank Card XX(?P<l4>\d{4}) on (?P<d>\d\d-\w{3}-\d\d) at (?P<m>.+?)\. Avl",
-    # Axis SMS (2025+): "Spent Card no. XX1234 INR 330 13-05-25 00:07:09 SWIGGY LIMI Avl Lmt INR ..."
+    # Axis SMS (2025+): "Spent Card no. XX1234 INR 250 01-01-26 10:00:00 FOOD APP Avl Lmt INR ..."
     r"Spent Card no\.? XX(?P<l4>\d{4}) (?P<cur>[A-Z]{3}) (?P<amt>[\d,.]+) (?P<d>\d\d-\d\d-\d\d) (?P<t>[\d:]{8}) (?P<m>.+?)(?= Avl| SMS BLOCK|$)",
-    # Axis SMS: "Spent INR 500 Axis Bank Card no. XX1234 25-11-25 10:15:03 IST ZOMATO Avl Limit: INR 61824"
+    # Axis SMS: "Spent INR 500 Axis Bank Card no. XX1234 01-01-26 10:00:00 IST FOOD APP Avl Limit: INR 50000"
     r"Spent (?P<cur>[A-Z]{3}|Rs\.?) ?(?P<amt>[\d,.]+) Axis Bank Card no\.? XX(?P<l4>\d{4}) (?P<d>\d\d-\d\d-\d\d),? (?P<t>[\d:]{8})(?: IST)? (?P<m>.+?)(?= Avl| Not you|\.|$)",
-    # ICICI SMS: "INR 500.00 spent using ICICI Bank Card XX1234 on 25-Nov-25 on AMAZON. Avl Limit: INR ..."
+    # ICICI SMS: "INR 500.00 spent using ICICI Bank Card XX1234 on 01-Jan-26 on SHOP NAME. Avl Limit: INR ..."
     r"(?P<cur>[A-Z]{3}|Rs\.?) ?(?P<amt>[\d,.]+) spent using ICICI Bank Card XX(?P<l4>\d{4}) on (?P<d>\d\d-[A-Za-z]{3}-\d\d) on (?P<m>.+?)\. Avl",
-    # Axis: "using your (credit )?card no. XX1234 for INR 500.98 at ZOMATO on 23-09-2024 01:27:44"
+    # Axis: "using your (credit )?card no. XX1234 for INR 500.00 at SHOP NAME on 01-01-2026 10:00:00"
     r"[Cc]ard no\.? XX(?P<l4>\d{4}) for (?P<cur>[A-Z]{3}|Rs\.?) (?P<amt>[\d,.]+) at (?P<m>.+?) on (?P<d>[\d-]+)(?: (?P<t>[\d:]+))?",
-    # IDFC: "INR 27.00 spent on your IDFC FIRST Bank Credit Card ending XX1234 at MZSO on 07-DEC-2023 at 02:24 PM"
+    # IDFC: "INR 100.00 spent on your IDFC FIRST Bank Credit Card ending XX1234 at SHOP NAME on 01-JAN-2026 at 10:00 AM"
     r"(?P<cur>[A-Z]{3}|Rs\.?) (?P<amt>[\d,.]+) spent on your .*?Card ending (?:with )?XX(?P<l4>\d{4})\.? at (?P<m>.+?) on (?P<d>\d{1,2}[- ][A-Za-z]{3}[- ]\d{4})",
-    # ICICI: "Credit Card XX1234 has been used for a transaction of OMR 41.61 on Oct 27, 2025 at 02:14:39. Info: MUSCAT DUTY FREE."
+    # ICICI: "Credit Card XX1234 has been used for a transaction of USD 40.00 on Jan 01, 2026 at 10:00:00. Info: SHOP NAME."
     r"Card XX(?P<l4>\d{4}) has been used for a transaction of (?P<cur>[A-Z]{3}) (?P<amt>[\d,.]+) on (?P<d>[A-Za-z]{3} \d{1,2}, \d{4})(?: at (?P<t>[\d:]+))?\. Info: (?P<m>.+?)\. The",
+]
+_CARD_SPEND += [
+    # generic issuer wordings, amount first: "Rs.500.00 spent on HDFC Bank Card x1234 at AMAZON on 2026-01-05:10:00:00",
+    # "INR 500.00 spent on your SBI Credit Card ending 1234 at AMAZON on 05/01/26", "... used at MERCHANT on DATE"
+    r"(?P<cur>Rs\.?|INR|₹|[A-Z]{3}) ?(?P<amt>[\d,]+(?:\.\d+)?) (?:was |has been )?(?:spent|used|debited)(?: on| using| at| via| from)?(?: your)? .{0,40}?Card\s*(?:ending(?: with)?|no\.?|x+|X+|\*+)\s?[xX*]*(?P<l4>\d{4}) (?:at|on|towards) (?P<m>.+?) on (?P<d>[\w/:,-]+(?: \d{1,2},? \d{4})?)",
+    # card + date before merchant: "INR 500.00 spent on Kotak Credit Card x1234 on 05-Jan-2026 at AMAZON"
+    r"(?P<cur>Rs\.?|INR|₹|[A-Z]{3}) ?(?P<amt>[\d,]+(?:\.\d+)?) (?:was |has been )?(?:spent|used|debited)(?: on| using| at| via| from)?(?: your)? .{0,40}?Card\s*(?:ending(?: with)?|no\.?|x+|X+|\*+)\s?[xX*]*(?P<l4>\d{4}) on (?P<d>[\w/:-]+) at (?P<m>.+?)(?:\.\s|\. |\.$| Avl|$)",
 ]
 _CARD_PAY = [
     r"(?:Rs|INR)\.? ?(?P<amt>[\d,.]+) (?:has been )?credited to .*?Credit Card (?:no\.? )?XX(?P<l4>\d{4})(?: on (?P<d>[\w-]+))?",
@@ -232,6 +246,19 @@ BANKS = {r"icici": "ICICI", r"axis(?!mf)": "Axis", r"idfc": "IDFC First", r"hdfc
          r"\bpnb\b|punjab national": "PNB", r"canara": "Canara", r"union bank": "Union", r"federal": "Federal", r"\brbl\b": "RBL",
          r"\bau ?(small finance)?bank|aubank": "AU", r"\bsbm\b|sbmbank": "SBM", r"\bdcb\b": "DCB Niyo", r"standard chartered|\bsc\.com": "Standard Chartered",
          r"hsbc": "HSBC", r"citi": "Citi", r"american ?express|amex": "Amex", r"onecard|one card": "OneCard"}
+
+
+# brokers / depository participants, as they appear in demat statements and contract notes
+BROKERS = {r"zerodha": "Zerodha", r"groww|nextbillion": "Groww", r"upstox|rksv": "Upstox", r"angel": "Angel One", r"\bdhan\b|raise securities": "Dhan",
+           r"icici securities|icicidirect": "ICICIdirect", r"hdfc securities": "HDFC Securities", r"kotak securities": "Kotak Securities",
+           r"5 ?paisa": "5paisa", r"motilal": "Motilal Oswal", r"paytm money": "Paytm Money", r"indmoney|indstocks": "INDmoney",
+           r"sharekhan": "Sharekhan", r"axis securities|axisdirect": "Axis Direct", r"sbicap|sbi securities": "SBI Securities", r"fyers": "Fyers"}
+MF_PLATFORM = {"Zerodha": "Zerodha Coin"}            # a broker's MF product name, when it has its own
+
+
+def broker_name(*texts):
+    hay = " ".join(t for t in texts if t).lower()
+    return next((v for k, v in BROKERS.items() if re.search(k, hay)), None)
 
 
 def detect_bank(*texts):
@@ -301,7 +328,7 @@ def parse_alert(sender, subject, body, received):
 
 # ---------------------------------------------------------------- investments
 def cdsl_demat(subject, text, received):
-    """'1 YES BANK LIMITED#NEW EQUITY SHARES ... INE528G01035 710.000 Debit 02/09/2026 09:09:20' (one row per line item)."""
+    """'1 EXAMPLE LIMITED#NEW EQUITY SHARES ... INE000A01010 10.000 Debit 01/01/2026 10:00:00' (one row per line item)."""
     acct = re.search(r"Demat account ending with \*?(\d+)", text)
     out = []
     for m in re.finditer(r"(?:^|\s)\d{1,3} (?P<name>.+?) (?P<isin>INE[A-Z0-9]{9}) (?P<qty>[\d,]+(?:\.\d+)?) (?P<dir>Debit|Credit) (?P<d>\d\d/\d\d/\d{4})", text):
@@ -362,13 +389,22 @@ def coin_v3(text, received):
 
 
 def wazirx(subject, text, received):
+    """Exchange order mails. A pair trade (e.g. DOGE/USDT) moves TWO assets: the base is bought/sold and the quote
+    asset is spent/received. Both legs are recorded; INR value comes from the quote amount at that day's rate."""
     d = received.date().isoformat()
-    m = re.search(r"Your (Buy|Sell) order for (\w+)/(INR|USDT) has been executed.*?Volume ([\d.]+) \w+ Average Price ([\d.]+) (?:INR|USDT)(?: Trade value ([\d.]+))?", text)
+    m = re.search(r"Your (Buy|Sell) order for (\w+)/(\w+) has been executed.*?Volume ([\d.]+) \w+ Average Price ([\d.]+) \w+(?: Trade value ([\d.]+))?", text)
     if m:
+        side, base, quote = m.group(1), m.group(2).upper(), m.group(3).upper()
         units, px = money(m.group(4)), money(m.group(5))
-        return [{"kind": "trade", "date": d, "asset_class": "Crypto", "asset_hint": m.group(2).upper(), "type": m.group(1),
-                 "units": units, "price": px, "amount": money(m.group(6)) if m.group(6) else units * px,
-                 "currency": "USD" if m.group(3) == "USDT" else "INR", "platform": "WazirX"}]
+        value = money(m.group(6)) if m.group(6) else units * px
+        cur = "INR" if quote == "INR" else "USD" if quote in ("USDT", "USDC", "BUSD") else quote
+        out = [{"kind": "trade", "date": d, "asset_class": "Crypto", "asset_hint": base, "type": side, "units": units,
+                "price": px, "amount": value, "currency": cur, "platform": "WazirX"}]
+        if quote != "INR":           # the quote asset is an asset too: it was spent (buy) or received (sell)
+            out.append({"kind": "trade", "date": d, "asset_class": "Crypto", "asset_hint": quote,
+                        "type": "Sell" if side == "Buy" else "Buy", "units": value, "price": None, "amount": None,
+                        "currency": "INR", "platform": "WazirX", "leg_of": base})
+        return out
     m = re.search(r"Success! (Buy|Sell) of ([\d.]+) (\w+) complete", subject)
     if m:
         px = re.search(r"Matched Price ([\d.]+) INR", text)
@@ -383,7 +419,7 @@ def wazirx(subject, text, received):
 
 def kfin_cams(subject, text, received):
     out = []
-    # KFin (Axis MF etc.): "SIP investment in Axis Growth Opportunities Fund ... Plan : Regular ... SIP Amount (Rs) : 24998.75 SIP Date : 27/07/2022"
+    # KFin (Axis MF etc.): "SIP investment in Example Flexi Cap Fund ... Plan : Regular ... SIP Amount (Rs) : 5000.00 SIP Date : 01/01/2026"
     m = re.search(r"investment in (.+?) has been processed.*?Plan\s*:\s*(\w+).*?Amount \(Rs\)\s*:\s*([\d,.]+).*?Date\s*:\s*(\d\d/\d\d/\d{4})", text, re.I)
     if m:
         out.append({"kind": "mf", "date": dt.datetime.strptime(m.group(4), "%d/%m/%Y").date().isoformat(), "fund": m.group(1).strip(),
@@ -398,7 +434,7 @@ def kfin_cams(subject, text, received):
                  "nav": None, "type": "Sell", "platform": "KFintech (switch out)"},
                 {"kind": "mf", "date": f(m.group(7)), "fund": m.group(3).strip(), "plan": m.group(4), "amount": amt, "units": None,
                  "nav": None, "type": "Buy", "platform": "KFintech (switch in)"}]
-    # KFin lump sum: "Scheme : Axis Mid Cap Fund Plan : Regular ... Amount (Rs) : 99895.01 Transaction date : 11/08/2022"
+    # KFin lump sum: "Scheme : Example Mid Cap Fund Plan : Regular ... Amount (Rs) : 10000.00 Transaction date : 01/01/2026"
     m = re.search(r"Scheme\s*:\s*(.+?)\s+Plan\s*:\s*(\w+).*?Amount \(Rs\)\s*:\s*([\d,.]+)\s+Transaction date\s*:\s*(\d\d/\d\d/\d{4})", text, re.I)
     if m:
         return [{"kind": "mf", "date": dt.datetime.strptime(m.group(4), "%d/%m/%Y").date().isoformat(), "fund": m.group(1).strip(),
@@ -415,24 +451,40 @@ def kfin_cams(subject, text, received):
 
 
 def nps(text, received):
-    # official valuation (quarterly SMS): "Investment value in Tier I (PRAN XX1234) as on 31.03.2026 is Rs 3,36,103.90"
+    # official valuation (quarterly SMS): "Investment value in Tier I (PRAN XX1234) as on 31.03.2026 is Rs 1,00,000.00"
     m = re.search(r"Investment value in Tier I \(PRAN ?XX(\d+)\) as on (\d\d\.\d\d\.\d{2,4}) is Rs\.? ?([\d,.]+)", text)
     if m:
         d = m.group(2)
         d = dt.datetime.strptime(d, "%d.%m.%Y" if len(d) == 10 else "%d.%m.%y").date().isoformat()
         return [{"kind": "nps_value", "pran": m.group(1), "date": d, "value": money(m.group(3))}]
-    # contribution SMS: "PRAN XX1234: Units for (JAN-2025) contribution of Rs.12,047.46 credited with NAV of 10/02/25"
+    # contribution SMS: "PRAN XX1234: Units for (JAN-2026) contribution of Rs.5,000.00 credited with NAV of 10/02/26"
     m = re.search(r"PRAN XX(\d+): Units for (?:\((\w{3}-\d{4})\)|(\w+)) contribution of Rs\.? ?([\d,.]+) credited with NAV of (\d\d/\d\d/\d\d)", text)
     if m:
         return [{"kind": "nps", "pran": m.group(1), "amount": money(m.group(4)),
                  "date": dt.datetime.strptime(m.group(5), "%d/%m/%y").date().isoformat(), "note": m.group(2) or m.group(3)}]
-    # email: "credited for TIER1 in your PRAN XX1234 against Rs. 500.00 as Voluntary contribution on 27/06/2022"
+    # email: "credited for TIER1 in your PRAN XX1234 against Rs. 500.00 as Voluntary contribution on 01/01/2026"
     m = re.search(r"PRAN XX(\d+) against Rs\.? ?([\d,.]+) (?:as (\w+)(?: contribution)?|for ([A-Z]{3}-\d{4})) on (\d\d/\d\d/\d{4})", text)
     if not m:
         return []
     return [{"kind": "nps", "pran": m.group(1), "amount": money(m.group(2)),
              "date": dt.datetime.strptime(m.group(5), "%d/%m/%Y").date().isoformat(),
              "note": m.group(3) or m.group(4)}]
+
+
+def epf(text, received):
+    """EPFO SMS. Passbook update: balance per member ID (one ID per employer) + the month's contribution.
+    Interest: annual credit + closing balance."""
+    m = re.search(r"passbook balance against (\S+) is Rs\.? ?([\d,]+)/?-?\.? Contribution of Rs\.? ?([\d,]+)/?-? for due month (\w{3}-\d{2})", text)
+    if m:
+        member = re.sub(r"[^A-Za-z0-9*]", "", m.group(1))
+        return [{"kind": "epf", "member": member[:5] + "…" + member[-4:], "date": received.date().isoformat(),
+                 "balance": money(m.group(2)), "contribution": money(m.group(3)), "month": m.group(4)}]
+    m = re.search(r"PF interest of ([\d,]+) for (\d{4}-\d{2}) credited.*?CB on (\d{2}[A-Z]{3}\d{4}) is ([\d,]+)", text, re.I)
+    if m:
+        cb_date = dt.datetime.strptime(m.group(3).title(), "%d%b%Y").date().isoformat()
+        return [{"kind": "epf_interest", "date": received.date().isoformat(), "interest": money(m.group(1)), "fy": m.group(2),
+                 "closing_balance": money(m.group(4)), "closing_date": cb_date}]
+    return [{"kind": "noise"}] if re.search(r"OTP|password|linked by establishment|claim|youtube|eKYC|database", text, re.I) else []
 
 
 PLATFORMS = {"groww": "Groww", "zerodha": "Zerodha", "indmoney": "INDmoney", "etrade": "E-Trade",
@@ -474,6 +526,8 @@ def parse_invest(sender, subject, body, received):
         return coin_v3(text, received)
     if ("kfintech" in s or "camsonline" in s) and re.search(r"confirm|transaction is successful|allot|switch", subject, re.I):
         return kfin_cams(subject, text, received)
+    if "epfindia" in s or "epfo" in s:
+        return epf(text, received)
     if "cra-alerts@nsdl" in s:
         return nps(text, received)
     if re.search(r"utimf|motilaloswal|amc", s):
@@ -529,7 +583,7 @@ def categorize(direction, merchant, core, extra_rules=(), self_patterns=()):
             if kind == "card_payment":
                 return "card_payment", "Card Payments"
             if kind == "investment":
-                return ("investment", "Investments") if direction == "debit" else ("redemption", "Investment redemptions")
+                return ("investment", cat or "Investments") if direction == "debit" else ("redemption", "Investment redemptions")
             if kind == "spend" and direction == "credit":
                 return "refund", "Refunds"
             return kind, cat

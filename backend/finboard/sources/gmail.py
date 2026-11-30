@@ -94,6 +94,10 @@ def run(con):
     tradebook.reapply_all(con)
     from ..core.ingest import infer_sip_trades
     infer_sip_trades(con)
+    from ..core.ingest import epf_trades
+    epf_trades(con)
+    from ..core.ingest import apply_confirmed_balances
+    apply_confirmed_balances(con)
     out["recategorized"] = recategorize(con)
     from ..core.ingest import bank_investments
     out["bank_investments"] = bank_investments(con)
@@ -116,7 +120,9 @@ def sync_mailbox(con, box):
     last = int(get_state(con, k_uid, 0) or 0)
     if get_state(con, k_v) != uidv:
         last = 0
-    q = f'{{from:({" OR ".join(DOMAINS)}) label:Finance}}'      # OR: known senders, plus anything you file under Finance
+    from .organize import FINANCE_DOMAINS
+    doms = list(dict.fromkeys(DOMAINS + FINANCE_DOMAINS))
+    q = f'{{from:({" OR ".join(doms)}) label:Finance}}'         # OR: known senders, plus anything you file under Finance
     if last == 0 and lookback:
         q += " after:" + (dt.date.today() - dt.timedelta(days=lookback)).strftime("%Y/%m/%d")
     if last == 0:
@@ -145,7 +151,8 @@ def sync_mailbox(con, box):
             stats["seen"] += 1
             recs = []
             try:
-                if any(s in sender for s in CAS_SENDERS) and pdfs and PDF_SUBJECT.search(subject):
+                if pdfs and PDF_SUBJECT.search(subject) and (any(s in sender for s in CAS_SENDERS) or parsers.detect_bank(sender)
+                                                            or parsers.broker_name(sender)):
                     from .inbox import save_pdf
                     for fn, data_ in pdfs:
                         save_pdf(fn, data_, sender=sender, subject=subject, received=received, body=parsers.flat(body)[:800])
@@ -197,3 +204,38 @@ MONEY = re.compile(r"debit|credit|transaction|spent|payment|paid|received|refund
 def is_transactional(sender, subject):
     """Only queue as 'not understood' mails that look like they carry money movement."""
     return bool(MONEY.search(subject)) and not NOISE.search(subject) and not MARKETING.search(sender)
+
+
+def reparse(con, query):
+    """Re-run the current parsers over past mail matching a Gmail search (e.g. "from:wazirx.com"), in every mailbox.
+    Rows previously derived from those messages are deleted first, so this is safe to repeat after a parser fix."""
+    stats = {"messages": 0, "replaced_rows": 0, "new_rows": 0}
+    for box in mailboxes():
+        pw = secret(KEYCHAIN_SERVICE, box["user"])
+        if not pw:
+            continue
+        M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=120)
+        M.login(box["user"], pw)
+        M.select('"[Gmail]/All Mail"', readonly=True)
+        typ, data = M.uid("SEARCH", "X-GM-RAW", '"%s"' % query.replace('"', '\\"'))
+        for uid in data[0].split():
+            typ, m = M.uid("FETCH", uid, "(BODY.PEEK[])")
+            msg = email.message_from_bytes(m[0][1])
+            mid = msg.get("Message-ID") or f"{box['user']}:uid:{int(uid)}"
+            for tbl in ("trades", "txns", "evidence"):
+                stats["replaced_rows"] += con.execute(f"DELETE FROM {tbl} WHERE source_ref=?", (mid,)).rowcount
+            try:
+                received = email.utils.parsedate_to_datetime(msg.get("Date")).astimezone().replace(tzinfo=None)
+            except Exception:
+                received = dt.datetime.now()
+            body, _ = _body(msg)
+            sender, subject = _hdr(msg.get("From")).lower(), _hdr(msg.get("Subject"))
+            for r in parsers.parse_alert(sender, subject, body, received) or parsers.parse_invest(sender, subject, body, received):
+                if store(con, r, source="gmail", source_ref=mid, mailbox=box["label"]) in ("trades", "txns", "evidence"):
+                    stats["new_rows"] += 1
+            stats["messages"] += 1
+        M.logout()
+    con.commit()
+    from ..core.ingest import apply_confirmed_balances
+    stats["confirmed_balance_adjustments"] = apply_confirmed_balances(con)
+    return stats

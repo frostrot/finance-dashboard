@@ -20,6 +20,12 @@ Follow README.md "Setup". Key commands:
 - The SMS reader needs Full Disk Access for the venv Python. Your own shell usually lacks it, so test SMS changes
   through the launchd job (`launchctl kickstart -k gui/$(id -u)/com.finboard.tick`) or with synthetic tests.
 
+- **Code is for everyone; config is for one person.** Never fit code to one user's data (their bank, broker,
+  employer, family names, amounts, account numbers, dates). Institution knowledge is fine only as a *format*
+  (a parser for "how HDFC words an alert", a broker name map). Everything about the person (which accounts are
+  theirs, who family is, where they invest from, known balances) goes in `config.json` rules. Every fix must also
+  work for a user with different banks, brokers and no seed sheet; add a synthetic test in another bank's wording.
+
 ## Conventions
 - Parsers return lists of dicts with a `kind`; unrecognised money-like messages go to `unparsed`, never silently dropped.
 - Derived data must be idempotent: recompute from stored source rows each run (see docs/ARCHITECTURE.md).

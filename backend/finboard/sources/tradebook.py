@@ -17,24 +17,6 @@ from ..core.db import ROOT
 
 INBOX = ROOT / "data" / "inbox"
 DONE = ROOT / "data" / "processed"
-WATCH = [Path.home() / "Downloads"]
-PATTERNS = ("tradebook-*.csv",)
-
-
-def collect_downloads(con):
-    """Copy new tradebook exports from ~/Downloads into the inbox (originals are left alone)."""
-    seen = set(json.loads((con.execute("SELECT v FROM state WHERE k='downloads_seen'").fetchone() or {"v": "[]"})["v"]))
-    n = 0
-    for d in WATCH:
-        for pat in PATTERNS:
-            for f in d.glob(pat):
-                key = f"{f.name}:{int(f.stat().st_mtime)}:{f.stat().st_size}"
-                if key not in seen:
-                    shutil.copy2(f, INBOX / f.name)
-                    seen.add(key)
-                    n += 1
-    con.execute("INSERT OR REPLACE INTO state(k,v) VALUES('downloads_seen',?)", (json.dumps(sorted(seen)),))
-    return n
 
 
 # ---------------------------------------------------------------- ISIN -> asset
