@@ -10,6 +10,7 @@ jobs:
   resolve   derive the ledger from stored facts (statements, tradebooks, matching); idempotent
   reparse   re-run current parsers over captured mail, no download: python -m finboard reparse "from:wazirx.com"
   replay    re-run current parsers over ALL captured mail and SMS
+  rescan    re-classify the last N days of Gmail, label + capture what was missed: python -m finboard rescan 90
   tick      live + mail + sms + organize + inbox + resolve + snapshot  (what the scheduler runs)
   nightly   history + tick
 """
@@ -57,6 +58,10 @@ def job(name):
         elif name == "organize":
             from .sources import organize
             detail = organize.run(con)
+        elif name == "rescan":
+            from .sources import gmail, organize
+            days = int(sys.argv[2]) if len(sys.argv) > 2 else 30
+            detail = {"organize": organize.rescan(con, days), "mail": gmail.rescan(con, days)}
         elif name == "resolve":
             from .pipeline import resolve
             detail = resolve(con)

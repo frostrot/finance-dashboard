@@ -21,8 +21,6 @@ DOMAINS = ["bank.in", "axisbankmail", "nse.co.in", "bseindia.in", "bseindia.com"
            "groww.in", "zerodha.com", "zerodha.net", "camsonline.com", "kfintech.com", "nsdl.co.in",
            "cdslindia.co.in", "cdslindia.com", "indmoney.com", "etrade.com", "morganstanley.com",
            "precize.in", "coindcx.com", "wazirx.com", "binance.com", "vestedfinance.com"]
-CAS_SENDERS = ("camsonline", "kfintech", "nsdl", "cdslindia", "cdslstatement", "nse.co.in", "bank.in", "axisbank",
-               "icicibank", "idfcfirstbank", "sbmbank", "kotak", "etradefinancial")
 PDF_SUBJECT = re.compile(r"statement|\bCAS\b|trades executed|contract note|holding|NPS|e-?statement|account summary", re.I)
 
 
@@ -89,18 +87,65 @@ def run(con):
     return out
 
 
-def _query(con, M, user, last):
-    lookback = cfg()["gmail"].get("lookback_days_first_run")       # null = everything ever
+def hints():
+    """(known domains, config extra_senders, config ignore_senders) for core.mailclass."""
     from .organize import FINANCE_DOMAINS
-    doms = list(dict.fromkeys(DOMAINS + FINANCE_DOMAINS))
-    q = f'{{from:({" OR ".join(doms)}) label:Finance}}'         # OR: known senders, plus anything you file under Finance
-    if last == 0 and lookback:
-        q += " after:" + (dt.date.today() - dt.timedelta(days=lookback)).strftime("%Y/%m/%d")
-    if last == 0:
-        typ, data = M.uid("SEARCH", "X-GM-RAW", f'"{q}"')
+    g = cfg().get("gmail", {})
+    return list(dict.fromkeys(DOMAINS + FINANCE_DOMAINS)), g.get("extra_senders") or [], g.get("ignore_senders") or []
+
+
+# Server-side prefilter for big historical scans only (first run, rescan). Content words, not senders: the local
+# classifier makes the decision. Incremental runs look at every new message.
+_WIDE_WORDS = ['"credit card"', '"debit card"', '"amount due"', '"payment due"', "debited", "credited", '"a/c"', "statement",
+               "INR", '"Rs"', "folio", "demat", '"contract note"', "transaction", "allotment", "premium", "EMI", "bill",
+               "NEFT", "IMPS", "UPI", "NACH", "SIP", "dividend", "label:Finance"]
+
+
+def candidate_uids(M, last=0, since=None):
+    """UIDs worth classifying. Incremental (last>0, no since): every new message. Historical: wide content prefilter."""
+    if last and not since:
+        typ, data = M.uid("SEARCH", None, f"UID {last + 1}:*")
     else:
-        typ, data = M.uid("SEARCH", None, f"UID {last + 1}:*", "X-GM-RAW", f'"{q}"')
+        known, extra, _ = hints()
+        q = "{" + " ".join(_WIDE_WORDS + [f"from:{d}" for d in known + extra]) + "}"
+        if since:
+            q += " after:" + since.strftime("%Y/%m/%d")
+        typ, data = gm_search(M, q)
     return sorted(int(u) for u in data[0].split() if int(u) > last)
+
+
+def gm_search(M, query):
+    """Gmail search syntax over IMAP, sent as a literal so quotes and non-ASCII in the query are safe."""
+    M.literal = query.encode()
+    return M.uid("SEARCH", "CHARSET", "UTF-8", "X-GM-RAW")
+
+
+def classify_uids(M, uids, max_body=3_000_000):
+    """{uid: (sender, subject, date header)} for the money-related messages among `uids`.
+    Sender + subject decide first; the body is downloaded only for undecided messages with a money-ish hint."""
+    from ..core import mailclass
+    known, extra, ignore = hints()
+    out = {}
+    for chunk in (uids[i:i + 200] for i in range(0, len(uids), 200)):
+        typ, msgs = M.uid("FETCH", ",".join(map(str, chunk)), "(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+        need_body = {}
+        for item in msgs:
+            if not isinstance(item, tuple):
+                continue
+            uid = int(re.search(rb"UID (\d+)", item[0]).group(1))
+            size = int((re.search(rb"RFC822\.SIZE (\d+)", item[0]) or [0, b"0"])[1])
+            h = email.message_from_bytes(item[1])
+            row = (_hdr(h.get("From")).lower(), _hdr(h.get("Subject")), h.get("Date"))
+            verdict = mailclass.decided_by_header(row[0], row[1], known, extra, ignore)
+            if verdict == "yes":
+                out[uid] = row
+            elif verdict == "body" and size <= max_body:
+                need_body[uid] = row
+        for uid, msg in _fetch(M, sorted(need_body)):
+            body, _ = _body(msg)
+            if mailclass.is_finance(need_body[uid][0], need_body[uid][1], body, known, extra, ignore):
+                out[uid] = need_body[uid]
+    return out
 
 
 def _fetch(M, uids):
@@ -127,7 +172,6 @@ def sync_mailbox(con, box):
     pw = secret(KEYCHAIN_SERVICE, user)
     if not pw:
         return "no app password in Keychain"
-    from ..pipeline import capture, process
     M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=120)
     M.login(user, pw)
     M.select('"[Gmail]/All Mail"', readonly=True)       # readonly: never marks mail as read
@@ -136,20 +180,32 @@ def sync_mailbox(con, box):
     last = int(get_state(con, k_uid, 0) or 0)
     if get_state(con, k_v) != uidv:
         last = 0
-    if not get_state(con, f"raw_backfilled:{user}") and last:       # one-time: capture mail processed before capture existed
-        for uid, msg in _fetch(M, _query(con, M, user, 0)):
-            mid, received, sender, subject, body, _ = _fields(msg, user, uid)
-            if uid <= last:
-                capture(con, mid, "email", received, sender, subject, body, label)
-        set_state(con, f"raw_backfilled:{user}", dt.datetime.now().isoformat(timespec="seconds"))
-        con.commit()
+    since = None
+    if last == 0 and cfg()["gmail"].get("lookback_days_first_run"):          # null = everything ever
+        since = dt.date.today() - dt.timedelta(days=cfg()["gmail"]["lookback_days_first_run"])
+    uids = candidate_uids(M, 0, since) if since else candidate_uids(M, last)
+    stats = _ingest(con, M, user, label, sorted(classify_uids(M, uids)))
+    # every UID up to here has been classified (kept or deliberately skipped), so the cursor moves past all of them
+    if uids:
+        set_state(con, k_uid, max(uids))
+    set_state(con, k_v, uidv)
+    con.commit()
+    # anything labelled Finance by you, a Gmail filter or the organizer that is not captured yet (cheap: headers only)
+    swept = sweep_labelled(con, M, user, label)
+    if swept.get("seen"):
+        stats["label_sweep"] = swept
+    M.logout()
+    return stats
+
+
+def _ingest(con, M, user, label, uids):
+    """Download, capture and process the given UIDs. Capture is keyed by Message-ID, so repeats are free."""
+    from ..pipeline import capture, process
     stats = {"seen": 0}
-    maxuid = last
-    for uid, msg in _fetch(M, _query(con, M, user, last)):
+    for uid, msg in _fetch(M, uids):
         mid, received, sender, subject, body, pdfs = _fields(msg, user, uid)
         stats["seen"] += 1
-        if pdfs and PDF_SUBJECT.search(subject) and (any(s in sender for s in CAS_SENDERS) or parsers.detect_bank(sender)
-                                                    or parsers.broker_name(sender)):
+        if pdfs and PDF_SUBJECT.search(subject):
             from .inbox import save_pdf                  # documents go to the inbox, recognised there by content
             for fn, data_ in pdfs:
                 save_pdf(fn, data_, sender=sender, subject=subject, received=received, body=parsers.flat(body)[:800])
@@ -157,15 +213,44 @@ def sync_mailbox(con, box):
         if capture(con, mid, "email", received, sender, subject, body, label):
             for k, v in process(con, mid, "email", received, sender, subject, body, label).items():
                 stats[k] = stats.get(k, 0) + v
-        maxuid = max(maxuid, uid)
         if stats["seen"] % 50 == 0:
-            set_state(con, k_uid, maxuid)
             con.commit()
-    set_state(con, k_uid, maxuid)
-    set_state(con, k_v, uidv)
     con.commit()
-    M.logout()
     return stats
+
+
+def sweep_labelled(con, M, user, label, days=14):
+    since = (dt.date.today() - dt.timedelta(days=days)).strftime("%Y/%m/%d")
+    typ, data = M.uid("SEARCH", "X-GM-RAW", f'"label:Finance after:{since}"')
+    uids = [int(u) for u in data[0].split()]
+    missing = []
+    for chunk in (uids[i:i + 200] for i in range(0, len(uids), 200)):
+        typ, msgs = M.uid("FETCH", ",".join(map(str, chunk)), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        for item in msgs:
+            if isinstance(item, tuple):
+                uid = int(re.search(rb"UID (\d+)", item[0]).group(1))
+                mid = email.message_from_bytes(item[1]).get("Message-ID") or f"{user}:uid:{uid}"
+                if not con.execute("SELECT 1 FROM raw_messages WHERE ref=?", (mid,)).fetchone():
+                    missing.append(uid)
+    return _ingest(con, M, user, label, missing) if missing else {}
+
+
+def rescan(con, days):
+    """Re-classify the last `days` of mail in every mailbox: capture what was missed (cursor untouched)."""
+    since = dt.date.today() - dt.timedelta(days=int(days))
+    out = {}
+    for box in mailboxes():
+        pw = secret(KEYCHAIN_SERVICE, box["user"])
+        if not pw:
+            out[box["label"]] = "no app password in Keychain"
+            continue
+        M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=120)
+        M.login(box["user"], pw)
+        M.select('"[Gmail]/All Mail"', readonly=True)
+        hits = classify_uids(M, candidate_uids(M, 0, since))
+        out[box["label"]] = _ingest(con, M, box["user"], box["label"], sorted(hits))
+        M.logout()
+    return out
 
 
 NOISE = re.compile(r"OTP|one time password|password|login|newsletter|offer|webinar|kyc|e-voting|voting|annual report|"
