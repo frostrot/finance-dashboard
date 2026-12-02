@@ -186,3 +186,69 @@ def split_events(con, iid):
         con.execute("INSERT OR REPLACE INTO split_event(instrument_id, date, checked) VALUES(?, '', ?)", (iid, now))
         con.executemany("INSERT OR IGNORE INTO split_event(instrument_id, date, checked) VALUES(?,?,?)", [(iid, d, now) for d in dates])
     return [D(r[0]) for r in con.execute("SELECT date FROM split_event WHERE instrument_id=? AND date GLOB '[0-9]*'", (iid,))]
+
+
+def calibrate_feeds(con, tol=0.04, min_gap=0.05, min_fills=2):
+    """Feed-to-fill calibration (networth_jumps). For each market-priced instrument, fills (Buy/Sell at a real price)
+    are compared with the feed price of that day. Consecutive fills whose fill/feed ratio agrees (within `tol`, wider
+    for large factors) form a stretch. A stretch of >= `min_fills` fills whose ratio is off by >= `min_gap` means the
+    feed misses a corporate action (bonus, rights, demerger) for that period: the feed is scaled by the stretch's
+    median ratio over the holding period that contains the stretch (from the day the position opened to the day it
+    went flat), never past a neighbouring stretch or a known split. A single odd fill is never used."""
+    import math
+    import statistics
+    before = con.execute("SELECT COUNT(*), TOTAL(factor * length(date_from || date_to)) FROM price_factor").fetchone()[:]
+    con.execute("DELETE FROM price_factor")
+    n = 0
+    for (iid,) in con.execute("""SELECT DISTINCT t.instrument_id FROM trade t JOIN instrument i ON i.id = t.instrument_id
+                                 WHERE i.asset_class IN ('Stocks','US Stocks','Unlisted','Gold')""").fetchall():
+        trades = con.execute("SELECT date, type, units, price, origin FROM trade WHERE instrument_id=? ORDER BY date, id", (iid,)).fetchall()
+        fills = []
+        for t in trades:
+            if t["type"] not in ("Buy", "Sell", "SIP") or not t["price"] or t["origin"] in ("assert", "cas_adjust", "inferred", "pending"):
+                continue
+            feed = con.execute("""SELECT price FROM price WHERE instrument_id=? AND date<=? AND date>=date(?, '-5 day')
+                                  ORDER BY date DESC LIMIT 1""", (iid, t["date"], t["date"])).fetchone()
+            if feed and feed[0] > 0:
+                fills.append((t["date"], t["price"] / feed[0]))
+        groups = []
+        for d, r in fills:
+            if groups:
+                m = statistics.median(x for _, x in groups[-1])
+                if abs(r / m - 1) <= tol + 0.05 * min(1.0, abs(math.log(m))):
+                    groups[-1].append((d, r))
+                    continue
+            groups.append([(d, r)])
+        # holding periods: [open date, flat date]
+        periods, held, start = [], 0.0, None
+        for t in trades:
+            u = -t["units"] if t["type"] == "Sell" else (0 if t["type"] == "Interest" else t["units"])
+            if held <= 1e-9 and held + u > 1e-9:
+                start = t["date"]
+            held += u
+            if start and held <= 1e-9:
+                periods.append((start, t["date"]))
+                start = None
+        if start:
+            periods.append((start, "9999-12-31"))
+        splits = [r[0] for r in con.execute("SELECT date FROM split_event WHERE instrument_id=? AND date GLOB '[0-9]*' ORDER BY date", (iid,))]
+        for k, g in enumerate(groups):
+            m = statistics.median(x for _, x in g)
+            if len(g) < min_fills or abs(m - 1) < min_gap:
+                continue
+            lo = min((p[0] for p in periods if p[0] <= g[0][0] <= p[1]), default=g[0][0])
+            hi = max((p[1] for p in periods if p[0] <= g[-1][0] <= p[1]), default=g[-1][0])
+            if k:
+                lo = max(lo, (D(groups[k - 1][-1][0]) + dt.timedelta(days=1)).isoformat())
+            if k + 1 < len(groups):
+                hi = min(hi, (D(groups[k + 1][0][0]) - dt.timedelta(days=1)).isoformat())
+            prev = [s for s in splits if s <= g[0][0]]
+            nxt = next((s for s in splits if s > g[-1][0]), None)
+            if prev and prev[-1] > lo:
+                lo = prev[-1]
+            if nxt and nxt <= hi:
+                hi = (D(nxt) - dt.timedelta(days=1)).isoformat()
+            con.execute("INSERT OR REPLACE INTO price_factor VALUES(?,?,?,?,?)", (iid, lo, hi, round(m, 6), len(g)))
+            n += 1
+    after = con.execute("SELECT COUNT(*), TOTAL(factor * length(date_from || date_to)) FROM price_factor").fetchone()[:]
+    return {"stretches": n, "changed": before != after}

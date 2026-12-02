@@ -5,8 +5,9 @@ one bill carry the same due date, so they become one cycle with all of them as p
   - A notice without a due date falls back to its statement date (printed, else the date it arrived). It joins the
     cycle of the same card whose due date falls 10..35 days after that, or an undated cycle within 10 days, and
     otherwise starts its own.
-  - statement_date = the printed statement date if any notice has one, else the earliest arrival among the
-    cycle's statement notices. Reminders never set it.
+  - statement_date = the printed statement date if any notice has one, else the card's usual statement day on or
+    before the earliest statement notice's arrival (or due date minus the card's usual gap), else that arrival date.
+    Reminders never set it.
   - total / minimum / limit come from the latest statement notice. A reminder only fills gaps: its total (which may
     already show a partial payment) never overrides a statement's.
 """
@@ -15,6 +16,38 @@ import datetime as dt
 from . import ids
 
 D = dt.date.fromisoformat
+
+
+def _habits(cycles):
+    """Per card, from cycles whose statement date is printed: the usual statement day of month and the usual gap
+    from statement to due date (issuers keep both fixed)."""
+    from collections import Counter
+    out = {}
+    for c in cycles:
+        for x in c["notices"]:
+            if x["statement_date"]:
+                h = out.setdefault(c["account_id"], {"day": Counter(), "gap": Counter()})
+                h["day"][int(x["statement_date"][8:10])] += 1
+                if x["due_date"]:
+                    h["gap"][(D(x["due_date"]) - D(x["statement_date"])).days] += 1
+    return {k: {"day": v["day"].most_common(1)[0][0] if v["day"] else None,
+                "gap": v["gap"].most_common(1)[0][0] if v["gap"] else None} for k, v in out.items()}
+
+
+def _estimate(h, received, due):
+    """Statement date when none is printed: the card's usual statement day on or before the day the notice arrived
+    (at most 7 days earlier), else due date minus the card's usual gap, else the arrival date."""
+    r = D(received)
+    if h and h["day"]:
+        for back in range(0, 8):
+            d = r - dt.timedelta(days=back)
+            if d.day == h["day"]:
+                return d.isoformat()
+    if h and h["gap"] and due:
+        d = D(due) - dt.timedelta(days=h["gap"])
+        if dt.timedelta(0) <= r - d <= dt.timedelta(days=10):
+            return d.isoformat()
+    return received
 
 
 def build(con):
@@ -50,12 +83,13 @@ def build(con):
             cycles.append(home)
         home["notices"].append(n)
     akey = {r[0]: r[1] for r in con.execute("SELECT id, key FROM account")}
+    habit = _habits(cycles)
     for c in cycles:
         ns = c["notices"]
         stm = sorted([x for x in ns if x["notice"] == "statement"], key=lambda x: (x["received"], x["id"]))
         rem = sorted([x for x in ns if x["notice"] == "reminder"], key=lambda x: (x["received"], x["id"]))
         printed = sorted({x["statement_date"] for x in ns if x["statement_date"]})
-        sdate = printed[0] if printed else (stm[0]["received"] if stm else None)
+        sdate = printed[0] if printed else (_estimate(habit.get(c["account_id"]), stm[0]["received"], c["due"]) if stm else None)
         vals = {}
         for col in ("total_due_p", "min_due_p", "credit_limit_p"):
             v = next((x[col] for x in reversed(stm) if x[col] is not None), None)

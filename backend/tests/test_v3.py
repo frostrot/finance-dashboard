@@ -236,7 +236,8 @@ def test_statement_and_reminders_are_one_card_cycle(con):
     notice(con, "5678", "2026-04-13", "statement", due="2026-05-01", total=7000, stmt="2026-04-12")
     pipeline.resolve(con)
     rows = con.execute("SELECT statement_date, due_date, total_due_p, min_due_p, notices FROM v_card_cycles ORDER BY due_date").fetchall()
-    assert [tuple(r) for r in rows] == [("2026-03-13", "2026-04-01", 500000, 25000, 4), ("2026-04-12", "2026-05-01", 700000, None, 1)]
+    # no printed date in March: the card's usual statement day (12th, from April) on or before the mail's arrival
+    assert [tuple(r) for r in rows] == [("2026-03-12", "2026-04-01", 500000, 25000, 4), ("2026-04-12", "2026-05-01", 700000, None, 1)]
     assert con.execute("SELECT COUNT(*) FROM card_cycle_source").fetchone()[0] == 5
 
 
@@ -410,3 +411,18 @@ def test_fuel_surcharge_line_merges_without_a_shared_name(con):
     card_pdf(con, "stmt.pdf", [("2026-05-02", "SOME OUTLET", 2023.60, False)])        # 2000 + 1% + 18% GST on it
     pipeline.resolve(con)
     assert [tuple(r) for r in con.execute("SELECT origin, amount_p FROM txn")] == [("alert", 202360)]
+
+
+def test_feed_is_calibrated_to_fills_when_it_misses_a_corporate_action(con):
+    from finboard.v3 import entities as E
+    documents.save(con, "seed_sheet", "seed", {"rows": [
+        {"row": 2, "date": "2026-01-05", "asset_class": "Stocks", "asset": "ACME", "type": "Buy", "units": 10, "price": 500, "amount": 5000},
+        {"row": 3, "date": "2026-02-05", "asset_class": "Stocks", "asset": "ACME", "type": "Sell", "units": 10, "price": 520, "amount": 5200},
+        {"row": 4, "date": "2026-04-01", "asset_class": "Stocks", "asset": "ACME", "type": "Buy", "units": 1, "price": 99, "amount": 99}]})
+    iid = E.instrument(con, "ACME", "Stocks")
+    for d, p in (("2026-01-05", 100.0), ("2026-02-05", 104.0), ("2026-03-01", 101.0), ("2026-04-01", 100.0)):
+        con.execute("INSERT INTO price(instrument_id, date, price) VALUES(?,?,?)", (iid, d, p))   # feed misses a 5:1 bonus
+    pipeline.resolve(con)
+    px = {r[0]: r[1] for r in con.execute("SELECT date, price FROM v_prices WHERE instrument='ACME'")}
+    assert px["2026-01-05"] == 500 and px["2026-02-05"] == 520      # scaled over the holding period of the stretch
+    assert px["2026-03-01"] == 101 and px["2026-04-01"] == 100      # not after it; a single fill never calibrates

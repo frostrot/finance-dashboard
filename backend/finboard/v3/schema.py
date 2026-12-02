@@ -345,6 +345,12 @@ CREATE TABLE IF NOT EXISTS price (
     PRIMARY KEY (instrument_id, date)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS fx (pair TEXT NOT NULL, date TEXT NOT NULL, rate REAL NOT NULL, PRIMARY KEY (pair, date)) WITHOUT ROWID;
+-- feed-to-fill calibration (derived by resolve): where every fill in a stretch differs from the feed by the same factor
+-- (a corporate action the feed does not undo: bonus, rights, demerger), the feed is scaled by it inside that stretch
+CREATE TABLE IF NOT EXISTS price_factor (
+    instrument_id INTEGER NOT NULL REFERENCES instrument(id), date_from TEXT NOT NULL, date_to TEXT NOT NULL,
+    factor REAL NOT NULL, fills INTEGER NOT NULL, PRIMARY KEY (instrument_id, date_from)
+);
 CREATE TABLE IF NOT EXISTS split_event (
     instrument_id INTEGER NOT NULL REFERENCES instrument(id), date TEXT NOT NULL, checked TEXT,
     PRIMARY KEY (instrument_id, date)
@@ -414,7 +420,11 @@ FROM trade t JOIN instrument i ON i.id = t.instrument_id LEFT JOIN account a ON 
 
 DROP VIEW IF EXISTS v_prices;
 CREATE VIEW v_prices AS
-SELECT p.instrument_id, i.key instrument_key, i.name instrument, p.date, p.price FROM price p JOIN instrument i ON i.id = p.instrument_id;
+SELECT p.instrument_id, i.key instrument_key, i.name instrument, p.date,
+       p.price * COALESCE((SELECT f.factor FROM price_factor f WHERE f.instrument_id = p.instrument_id
+                           AND p.date BETWEEN f.date_from AND f.date_to), 1.0) price,
+       p.price feed_price
+FROM price p JOIN instrument i ON i.id = p.instrument_id;
 
 DROP VIEW IF EXISTS v_holdings;
 CREATE VIEW v_holdings AS

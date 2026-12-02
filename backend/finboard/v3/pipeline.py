@@ -154,7 +154,10 @@ def resolve(con):
             step("bank_rules", lambda: invest.bank_rules(con))
             step("platforms", lambda: invest.platform_fallback(con))
             step("links", lambda: links.build(con))
+            step("price_factors", lambda: __import__("finboard.v3.market", fromlist=["x"]).calibrate_feeds(con))
             out["sync"], since, changed = sync.apply(con)
+            if out["price_factors"]["changed"]:         # valuations move with the calibration: recompute the series
+                changed, since = changed or 1, None
         finally:
             sync.drop(con)
         out["changed_since"] = since
