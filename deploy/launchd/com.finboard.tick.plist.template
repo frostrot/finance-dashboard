@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Rendered by scripts/install-services.sh: {{ROOT}} = repo path, {{PYTHON}} = repo .venv python, {{MODULE}} = finboard (v2) or finboard.v3, {{DB}} = database file. -->
+<!-- Rendered by scripts/install-services.sh: {{ROOT}} = repo path, {{PYTHON}} = repo .venv python, {{DB}} = database file. -->
 <plist version="1.0"><dict>
   <key>Label</key><string>com.finboard.tick</string>
   <key>WorkingDirectory</key><string>{{ROOT}}</string>
-  <key>ProgramArguments</key><array><string>{{PYTHON}}</string><string>-m</string><string>{{MODULE}}</string><string>tick</string></array>
+  <key>ProgramArguments</key><array><string>{{PYTHON}}</string><string>-m</string><string>finboard</string><string>tick</string></array>
   <key>StandardOutPath</key><string>{{ROOT}}/logs/tick.log</string>
   <key>StandardErrorPath</key><string>{{ROOT}}/logs/tick.log</string>
   <key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string><key>FINBOARD_HOME</key><string>{{ROOT}}</string><key>FINBOARD_DB</key><string>{{DB}}</string></dict>
