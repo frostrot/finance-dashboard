@@ -4,7 +4,7 @@ import datetime as dt
 import re
 
 from .common import NUM, clean, counterparty, cur_code, flat, money, parse_date, trim_core
-from .institutions import BANKS, _primary
+from .institutions import BANKS, _primary, detect_bank
 
 # ---------------------------------------------------------------- bank account alerts (field extraction)
 _AMT_DIR = [
@@ -130,6 +130,50 @@ def card_alert(bank, subject, text, received):
     return []
 
 
+# ---------------------------------------------------------------- statement terms, any issuer (labelled fields)
+_CUR = r"(?:₹|Rs\.?|INR)\s?"
+_D = r"(\d{1,2}[-/ ](?:\d{1,2}|[A-Za-z]{3,9})[-/ ,]+\d{2,4}|[A-Za-z]{3,9} \d{1,2},? \d{4})"
+
+
+def statement_terms(text, received):
+    """Due date, minimum due, credit limit and statement date from a card statement mail/SMS, by label, any bank."""
+    def amt(label):
+        m = re.search(r"(?:" + label + r")\s*(?:is|:|-)?\s*" + r"(?:" + _CUR + r")?" + NUM, text, re.I)
+        return money(m.group(1)) if m else None
+
+    def day(label):
+        m = re.search(r"(?:" + label + r")\s*(?:\(DD-MM-YYYY\))?\s*(?:is|:|-|by|on)?\s*" + _D, text, re.I)
+        d = parse_date(m.group(1), received.date(), 120) if m else None
+        return d.isoformat() if d else None
+    # table layout: a header row of labels, then one row of values
+    # "Total Amount Due INR  Minimum Amount Due (INR)  Payment Due Date (DD-MM-YYYY)  5,000.05 Dr  156 Dr  30/11/2026"
+    tbl = re.search(r"Total Amount Due[^\d]{0,40}?Minimum Amount Due[^\d]{0,40}?Payment Due Date[^\d]{0,20}?"
+                    r"(?:\(DD-MM-YYYY\))?\s*" + NUM + r"\s*(?:Dr|Cr)?\s*" + NUM + r"\s*(?:Dr|Cr)?\s*(\d{1,2}[-/]\d{1,2}[-/]\d{4})",
+                    text, re.I)
+    if tbl:
+        d = parse_date(tbl.group(3), received.date(), 120)
+        return {k: v for k, v in {"min_due": money(tbl.group(2)), "due_date": d.isoformat() if d else None,
+                                  "credit_limit": amt(r"(?:Total )?Credit Limit"),
+                                  "statement_date": day(r"Statement Date|Bill(?:ing)? Date")}.items() if v is not None}
+    return {k: v for k, v in {
+        "due_date": day(r"(?:Payment )?Due (?:Date|by)|Pay(?:ment)? by|due on"),
+        "min_due": amt(r"Min(?:imum)?\.? (?:Amount |Amt\.? )?Due"),
+        "credit_limit": amt(r"(?:Total )?Credit Limit"),
+        "statement_date": day(r"Statement Date|Bill(?:ing)? Date|(?:Bill|Statement) generated on"),
+    }.items() if v is not None}
+
+
+_REMINDER = re.compile(r"bill (?:is )?due by|is due (?:on|by)|due (?:in|tomorrow|today)|reminder|overdue|pay (?:your bill )?(?:now|by)", re.I)
+_ISSUED = re.compile(r"statement|e-?statement|bill (?:is |has been )?generated|is here|bill for .{0,40}generated", re.I)
+
+
+def notice_kind(subject, text):
+    """'statement' when the message issues the bill, 'reminder' when it only reminds about one already issued.
+    Both carry the same cycle (card + due date); storage merges them into one cycle keyed on the due date."""
+    head = f"{subject} {text[:400]}"
+    return "reminder" if _REMINDER.search(head) and not _ISSUED.search(head) else "statement"
+
+
 def card_statement(bank, subject, text, received):
     l4 = re.search(r"(?:\bXX+|\bxx+|\*{2,}|ending (?:with |in )?[X*]*)\s?(\d{2,4})\b", subject + " " + text)
     pats = [
@@ -147,7 +191,8 @@ def card_statement(bank, subject, text, received):
             if m.lastindex and m.lastindex >= 2 and m.group(2) == "Cr":
                 amt = -amt
             return [{"kind": "card_statement", "bank": bank, "last4": l4.group(1) if l4 else "????",
-                     "amount": amt, "ts": received.isoformat()}]
+                     "amount": amt, "ts": received.isoformat(), "notice": notice_kind(subject, text),
+                     **statement_terms(text, received)}]
     return []
 
 
@@ -205,18 +250,42 @@ def labelled_alert(bank, subject, text, received):
              "core": trim_core(seg), "raw": seg}]
 
 
+# ---------------------------------------------------------------- card bill paid through any app (CRED, PhonePe, issuer app ...)
+# "Your credit card payment was successful ... Axis Bank •••• 1234 ... amount paid ₹7,774.05 ... UTR No.: ABC123..."
+# Often the only same-day record of a card payment (many issuers send nothing until the next statement).
+_PAID = re.compile(r"(?:credit )?card (?:bill )?payment (?:of .{0,40})?(?:was |is |has been )?(?:successful|received|completed)|"
+                   r"payment (?:of .{0,40})?towards (?:your )?.{0,40}credit card.{0,20}?(?:was |is |has been )?(?:successful|received)", re.I)
+_PAID_CARD = re.compile(r"(.{0,40}?)\s?(?:•+|\*{2,}|X{2,}|x{2,}|ending (?:with |in )?)\s?-?(\d{4})\b")
+
+
+def card_bill_paid(sender, subject, text, received):
+    if not _PAID.search(subject + " " + text[:300]):
+        return []
+    amt = re.search(r"(?:amount paid|paid|payment of|amount)\s*:?\s*(?:₹|Rs\.?|INR)\s?" + NUM, text, re.I)
+    card = next((m for m in _PAID_CARD.finditer(text) if detect_bank(m.group(1))), None)
+    if not (amt and card):
+        return []
+    bank = detect_bank(card.group(1))
+    utr = re.search(r"\b(?:UTR|RRN|Reference|Ref)(?: No\.?| Number)?\s*:?\s*([A-Z0-9]{10,})", text, re.I)
+    app = re.sub(r"\s*<.*", "", sender).strip().title() or "app"
+    return [{"kind": "txn", "ts": received.isoformat(), "account": f"{bank} CC xx{card.group(2)}", "account_type": "card",
+             "direction": "credit", "amount": money(amt.group(1)), "currency": "INR",
+             "merchant": f"Card payment via {app}"[:60], "ref": utr.group(1) if utr else None,
+             "core": f"Card payment via {app}", "raw": text[:400]}]
+
+
 def parse_alert(sender, subject, body, received):
     from ..mailclass import sender_text                    # "alerts@xyzbank.com" -> "xyz bank": glued names still match
     bank = next((v for k, v in BANKS.items() if re.search(k, sender.lower()) or re.search(k, sender_text(sender))), None)
     if not bank:
-        return []
+        return card_bill_paid(sender, subject or "", flat(body), received) if subject else []
     text = flat(body)
     if not subject:                                   # SMS
         for p in _SMS_STATEMENT:
             m = re.search(p, text, re.I)
             if m:
                 return [{"kind": "card_statement", "bank": bank, "last4": m.group("l4"), "amount": money(m.group("amt")),
-                         "ts": received.isoformat()}]
+                         "ts": received.isoformat(), "notice": notice_kind("", text), **statement_terms(text, received)}]
         m = re.search(r"AutoPay activation successful\. Txn amt: INR ([\d,.]+) Merchant: (.+?) Axis Bank Card no\.?:? XX(\d{4})", text, re.I)
         if m:
             return [{"kind": "mandate", "merchant": m.group(2).strip(), "amount": money(m.group(1)), "card": m.group(3),

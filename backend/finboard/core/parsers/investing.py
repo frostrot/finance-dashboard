@@ -54,7 +54,35 @@ def amc_sms(text, received):
                      "type": "Buy", "platform": "AMC SMS", "plan": "Direct" if "direct" in m.group("f").lower() else None}]
     if re.search(r"received your subscription|Units will be allotted", text, re.I):
         return [{"kind": "noise"}]
-    return []
+    return mf_fields(text, received)
+
+
+# ---------------------------------------------------------------- any fund house, field by field
+# "Purchase transaction in Folio No. 123 in Scheme : EXAMPLE Index Fund-Dir Gr for date 28-Feb-2025 for amount of INR
+#  14,999.25 at NAV of 15.09 is processed for number of units 993.973"
+# "Your purchase request Dt 11/04/2025 for Rs. 15124.24 in scheme EXAMPLE Fund - Direct Plan is processed @ NAV of
+#  Rs. 617.87 and 24.478 units are allotted in Folio: XXXX556"
+MF_TXN = re.compile(r"\A(?=.*\bfolio\b)(?=.*(?:\bNAV\b|\bunits?\b))(?=.*\bscheme\b)", re.I | re.S)
+_MF_FUND = r"\bscheme\s*:?\s*(.+?)(?=\s+(?:for|is processed|under|at NAV|has been)\b|\s*@|,|\.\s|$)"
+_MF_AMT = r"(?:amount of|for|of)\s+(?:INR|Rs\.?|₹)\s?" + NUM
+_MF_NAV = r"\bNAV of\s*(?:INR|Rs\.?|₹)?\s?" + NUM
+_MF_UNITS = r"(?:number of units|units? of)\s*" + NUM + r"|" + NUM + r"\s*units?\b"
+_MF_DATE = r"(?:\bDt\.?|\bdated|\bfor date|\bon)\s*(\d{1,2}[/-](?:\d{1,2}|[A-Za-z]{3})[/-]\d{2,4})"
+
+
+def mf_fields(text, received):
+    if not MF_TXN.search(text):
+        return []
+    fund, amt, date = re.search(_MF_FUND, text, re.I), re.search(_MF_AMT, text, re.I), re.search(_MF_DATE, text, re.I)
+    if not (fund and amt):
+        return []
+    nav, units = re.search(_MF_NAV, text, re.I), re.search(_MF_UNITS, text, re.I)
+    day = parse_date(date.group(1), received.date(), 400) if date else received.date()
+    f = fund.group(1).strip(" .-")
+    return [{"kind": "mf", "date": (day or received.date()).isoformat(), "fund": f, "amount": money(amt.group(1)),
+             "units": money(units.group(1) or units.group(2)) if units else None, "nav": money(nav.group(1)) if nav else None,
+             "type": "Sell" if re.search(r"redemption|redeem", text, re.I) else "Buy", "platform": "AMC SMS",
+             "plan": "Direct" if re.search(r"direct|\bdir\b", f, re.I) else None}]
 
 
 def coin_v3(text, received):
@@ -224,8 +252,10 @@ def parse_invest(sender, subject, body, received):
         return epf(text, received)
     if "cra-alerts@nsdl" in s:
         return nps(text, received)
-    if re.search(r"utimf|motilaloswal|amc", s):
-        return amc_sms(text, received)
+    if re.search(r"utimf|motilaloswal|amc|mutual ?fund|\bmf", s) or MF_TXN.search(text):
+        return amc_sms(text, received)          # any fund house: known wordings first, then field extraction
+    if re.search(r"\bTrade Confirmation\b.*\bClient Code\b", text, re.I):
+        return [{"kind": "noise"}]              # exchange value summary: no instrument; trades come from contract notes
     if "wazirx" in s:
         return wazirx(subject, text, received)
     plat = next((v for k, v in PLATFORMS.items() if k in s), None)

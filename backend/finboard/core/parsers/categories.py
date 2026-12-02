@@ -26,8 +26,11 @@ RULES = [
 ]
 
 
-def categorize(direction, merchant, core, extra_rules=(), self_patterns=()):
+def categorize(direction, merchant, core, extra_rules=(), self_patterns=(), account_type=None):
+    """(kind, category). account_type ('bank'/'card'/...) enforces the kind matrix: on a card account a debit is a
+    purchase, never a card payment, even when it was paid "via" a payments app (UPI on credit card, CRED Pay)."""
     hay = f"{merchant or ''} | {core or ''}"
+    on_card_debit = account_type == "card" and direction == "debit"
     for p in self_patterns:
         if re.search(p, merchant or "", re.I):
             return "transfer", "Own accounts"
@@ -36,6 +39,8 @@ def categorize(direction, merchant, core, extra_rules=(), self_patterns=()):
             if kind in ("income", "refund") and direction == "debit":
                 continue
             if kind == "card_payment":
+                if on_card_debit:
+                    continue                    # "Paid via CRED" on the card itself is a purchase: keep looking
                 return "card_payment", "Card Payments"
             if kind == "investment":
                 return ("investment", cat or "Investments") if direction == "debit" else ("redemption", "Investment redemptions")

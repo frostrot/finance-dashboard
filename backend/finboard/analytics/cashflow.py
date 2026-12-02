@@ -1,247 +1,182 @@
-"""Earning / spending / saving analytics from bank + card transactions."""
-from ..core.config import load_config
+"""Monthly cash flow: income, spending, savings, investing, and how complete each month's data is.
+
+Definitions (docs/DATA_PLAN.md section 4). All sums are integer paise; rupees are produced at the end.
+  income        = sum of credits with kind 'income'
+  gross_spend   = sum of debits with kind 'spend'
+  refunds       = sum of credits with kind 'refund'
+  received_back = money from people netted against spending (settings people_credits = "net_against_spend")
+  family_in     = inbound transfers from family accounts: reported, neither income nor netted
+  spend         = gross_spend - refunds - received_back       (net spend; what the month cost)
+  essential     = gross spend in the essential groups (refunds are not attributed to a group)
+  savings       = income - spend
+  savings_rate  = savings / income                            (None when the month has no real income: income below
+                                                              MIN_INCOME_SHARE of the median income of months with income)
+  invested      = Buy + SIP amounts from the trade ledger, excluding payroll classes (EPF by default)
+  redeemed      = Sell amounts from the trade ledger, excluding payroll classes
+  net_invested  = invested - redeemed
+  payroll_invested = Buy amounts in payroll classes (deducted from salary, never seen as bank income)
+  unallocated   = savings - net_invested                      (what stayed as cash, or came out of it if negative)
+Kinds card_payment, transfer, investment (bank side) and redemption never enter income or spend; internal movements
+(v_ledger.internal) are relabelled transfer by frame.load.
+
+Month status (RULINGS C7), from per-account coverage (v_month_coverage):
+  partial   the current month
+  missing   no account has a row
+  gaps      a regular source account (see completeness) has no row and no statement covering it; `gaps` lists them
+  complete  otherwise
+Only complete months feed averages, burn and comparisons-vs-average.
+"""
 import datetime as dt
-import json
-import re
-import statistics
 from collections import defaultdict
 
-from ..core.db import ROOT, connect
+from . import store
+from .periods import month_keys
+
+MIN_INCOME_SHARE = 0.25          # a month earning under a quarter of the usual has no meaningful savings rate
+
+FIELDS = ("income", "gross_spend", "refunds", "received_back", "family_in", "essential", "invested", "redeemed",
+          "payroll_invested")
 
 
-def cfg():
-    return load_config()
-
-
-def month(ts):
-    return ts[:7]
-
-
-def accounts(con):
-    """Bank: latest balance seen in an alert. Card: last statement due + spends since - payments since."""
-    out = []
-    for r in con.execute("""SELECT b.account, b.balance, b.ts FROM account_balances b
-                            JOIN (SELECT account, MAX(ts) ts FROM account_balances WHERE account_type='bank' GROUP BY account) m
-                            ON b.account=m.account AND b.ts=m.ts"""):
-        # newer alerts often omit the balance: roll the last known balance forward with every transaction since
-        flow = con.execute("""SELECT COUNT(*) n, COALESCE(SUM(CASE WHEN direction='credit' THEN amount ELSE -amount END),0) net,
-                              MAX(ts) last FROM txns WHERE account=? AND ts>?""", (r["account"], r["ts"])).fetchone()
-        last = max(r["ts"], flow["last"] or r["ts"])
-        # how well does roll-forward reproduce known balances? (alerts don't cover every debit)
-        anchors = con.execute("SELECT ts, balance FROM account_balances WHERE account=? AND source NOT IN ('statement','bank_statement') ORDER BY ts", (r["account"],)).fetchall()
-        errs = []
-        for a, b in zip(anchors, anchors[1:]):
-            if (dt.date.fromisoformat(b["ts"][:10]) - dt.date.fromisoformat(a["ts"][:10])).days < 20:
-                continue
-            n = con.execute("""SELECT COALESCE(SUM(CASE WHEN direction='credit' THEN amount ELSE -amount END),0) FROM txns
-                               WHERE account=? AND ts>? AND ts<=?""", (r["account"], a["ts"], b["ts"])).fetchone()[0]
-            errs.append(abs(a["balance"] + n - b["balance"]))
-        out.append({"account": r["account"], "account_type": "bank", "balance": r["balance"] + flow["net"], "ts": last,
-                    "statement_to": (json.loads(con.execute("SELECT v FROM state WHERE k=?", (f"bank_statement:{r['account']}",)).fetchone()["v"])["to"]
-                                     if con.execute("SELECT 1 FROM state WHERE k=?", (f"bank_statement:{r['account']}",)).fetchone() else None),
-                    "anchor": {"ts": r["ts"], "balance": r["balance"], "txns_since": flow["n"],
-                               "error": errs[-1] if errs else None},
-                    "stale": (dt.date.today() - dt.date.fromisoformat(last[:10])).days > 30})
-    cards = {r["account"] for r in con.execute("SELECT DISTINCT account FROM txns WHERE account_type='card'")}
-    stmts = {r["account"]: (r["ts"], r["balance"]) for r in con.execute(
-        """SELECT b.account, b.ts, b.balance FROM account_balances b
-           JOIN (SELECT account, MAX(ts) ts FROM account_balances WHERE account_type='card_statement' GROUP BY account) m
-           ON b.account=m.account AND b.ts=m.ts""")}
-    for c in cards | set(stmts):
-        # no statement seen yet: approximate the open cycle with the last 30 days
-        since, due = stmts.get(c, ((dt.date.today() - dt.timedelta(days=30)).isoformat(), 0.0))
-        r = con.execute("""SELECT COALESCE(SUM(CASE WHEN direction='debit' THEN amount ELSE -amount END),0) n,
-                                  COALESCE(SUM(CASE WHEN direction='debit' THEN amount ELSE 0 END),0) spent,
-                                  COALESCE(SUM(CASE WHEN direction='credit' THEN amount ELSE 0 END),0) paid
-                           FROM txns WHERE account=? AND ts>?""", (c, since)).fetchone()
-        billed = max(0.0, due - r["paid"])                       # what the issuer/CRED shows as due
-        unbilled = max(0.0, r["spent"] - max(0.0, r["paid"] - due))
-        last = con.execute("SELECT MAX(ts) t FROM txns WHERE account=?", (c,)).fetchone()["t"]
-        ts = max(x for x in (last, since) if x)
-        stale = (dt.date.today() - dt.date.fromisoformat(ts[:10])).days > 60
-        out.append({"account": c, "account_type": "card", "balance": max(0.0, due + r["n"]), "ts": ts,
-                    "statement_due": due if c in stmts else None, "billed": billed, "unbilled": unbilled,
-                    "statement_date": since[:10] if c in stmts else None, "stale": stale})
+def investing_by_month(con, settings, start=None, include_family=False):
+    payroll = set(settings.get("payroll_classes") or [])
+    out = defaultdict(lambda: {"invested": 0, "redeemed": 0, "payroll_invested": 0})
+    for t in store.trades(con, include_family=include_family):
+        if start and t["date"] < str(start)[:10]:
+            continue
+        m = out[t["date"][:7]]
+        if t["asset_class"] in payroll:
+            if t["type"] in ("Buy", "SIP"):
+                m["payroll_invested"] += t["amount_p"]
+        elif t["type"] in ("Buy", "SIP"):
+            m["invested"] += t["amount_p"]
+        elif t["type"] == "Sell":
+            m["redeemed"] += t["amount_p"]
     return out
 
 
-def compute(con=None, months_back=None):
-    con = con or connect()
-    c = cfg()
-    today = dt.date.today()
-    first = con.execute("SELECT MIN(ts) t FROM txns").fetchone()["t"]
-    start = (first[:7] + "-01") if first and not months_back else \
-        (today.replace(day=1) - dt.timedelta(days=31 * (months_back or 18))).replace(day=1).isoformat()
-    tx = [dict(r) for r in con.execute("SELECT * FROM txns WHERE ts>=? ORDER BY ts", (start,))]
+def completeness(con, keys, today, include_family=False):
+    """month -> {"status", "gaps": [{key, label}]} from per-account coverage (v_month_coverage).
 
-    monthly = defaultdict(lambda: {"income": 0.0, "spend": 0.0, "invest_cash": 0.0, "refunds": 0.0})
-    cat_month = defaultdict(lambda: defaultdict(float))
-    acct_month = defaultdict(lambda: defaultdict(float))
-    merchants = defaultdict(lambda: {"total": 0.0, "count": 0})
-    for t in tx:
-        m = month(t["ts"])
-        k = t["kind"]
-        if k == "income":
-            monthly[m]["income"] += t["amount"]
-        elif k == "spend":
-            monthly[m]["spend"] += t["amount"]
-            cat_month[m][t["category"]] += t["amount"]
-            acct_month[m][t["account"]] += t["amount"]
-        elif k == "refund":
-            monthly[m]["refunds"] += t["amount"]
-            monthly[m]["spend"] -= t["amount"]
-        elif k == "investment" and t["direction"] == "debit":
-            monthly[m]["invest_cash"] += t["amount"]
-
-    # investments from the trade ledger (authoritative, includes SIPs debited by NACH that never alert)
-    inv = defaultdict(float)
-    for r in con.execute("""SELECT substr(date,1,7) m, SUM(CASE WHEN type IN ('Buy','SIP') THEN amount
-                            WHEN type='Sell' THEN -amount ELSE 0 END) n FROM trades WHERE date>=? GROUP BY m""", (start,)):
-        inv[r["m"]] = r["n"]
-
-    series = []
-    m = dt.date.fromisoformat(start)
-    while m <= today:
-        k = m.strftime("%Y-%m")
-        x = monthly[k]
-        sav = x["income"] - x["spend"]
-        rate = sav / x["income"] if x["income"] >= 20000 else None        # months without a real paycheck: undefined
-        series.append({"month": k, "income": x["income"], "spend": x["spend"], "savings": sav,
-                       "savings_rate": max(-1.0, rate) if rate is not None else None, "invested": inv.get(k, 0.0)})
-        m = (m.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
-
-    counts = {r["m"]: r["n"] for r in con.execute("SELECT substr(ts,1,7) m, COUNT(*) n FROM txns GROUP BY m")}
-    dense = [x["month"] for x in series if counts.get(x["month"], 0) >= 15]
+    An account is expected to report in every month from its first month up to the current month when it is a
+    regular source: rows in >= 60 % of the months of its span, over a span of >= 6 months. Sporadic accounts (a wallet
+    used twice a year) never create gaps; a regular source that goes silent, also at the end of the ledger, does.
+    A month covered by a statement is not a gap."""
+    allowed = store.included_account_keys(con, include_family)
+    acct = defaultdict(dict)
+    label, covered = {}, defaultdict(set)
+    for c in store.month_coverage(con):
+        if c["account_key"] not in allowed:
+            continue
+        acct[c["account_key"]][c["month"]] = c["rows"]
+        label[c["account_key"]] = c["account"]
+        if c["statement_covered"]:
+            covered[c["account_key"]].add(c["month"])
     cur = today.strftime("%Y-%m")
-    if counts.get(cur, 0) < 5 and dense:
-        cur = dense[-1]                       # no live alerts this month: show the latest month that has data
-    ci = next((i for i, x in enumerate(series) if x["month"] == cur), len(series) - 1)
-    m3 = [x["month"] for x in series[max(0, ci - 2):ci + 1]]                # top merchants: 3 months ending at cur
-    for t in tx:
-        if t["kind"] == "spend" and month(t["ts"]) in m3:
-            mm = merchants[(t["merchant"] or "Unknown").upper()[:40]]
-            mm["total"] += t["amount"]
-            mm["count"] += 1
-    prev3 = [x["month"] for x in series[max(0, ci - 3):ci]]
-    budget = c.get("monthly_budget", {})
-    cats = set(cat_month[cur]) | set(budget) | {k for p in prev3 for k in cat_month[p]}
-    categories = []
-    for k in cats:
-        avg = sum(cat_month[p][k] for p in prev3) / max(1, len(prev3))
-        categories.append({"category": k, "this_month": cat_month[cur][k], "avg_3m": avg, "budget": budget.get(k)})
-    categories.sort(key=lambda x: -(x["this_month"] or x["avg_3m"]))
+    rows_by = defaultdict(int)
+    gaps = defaultdict(list)
+    for k, months in acct.items():
+        for m, n in months.items():
+            rows_by[m] += n
+        span = sorted(months)
+        regular = len(span) >= 6 and sum(1 for m in span if months[m] > 0) >= 0.6 * len(span)
+        if not regular:
+            continue
+        for m in keys:
+            if span[0] <= m < cur and not months.get(m) and m not in covered[k]:
+                gaps[m].append({"key": k, "label": label[k]})
+    out = {}
+    for k in keys:
+        st = "partial" if k == cur else "missing" if rows_by.get(k, 0) == 0 else "gaps" if gaps.get(k) else "complete"
+        out[k] = {"status": st, "gaps": gaps.get(k, [])}
+    return out
 
-    # projected month-end spend: pace so far
-    dim = ((today.replace(day=28) + dt.timedelta(days=4)).replace(day=1) - dt.timedelta(days=1)).day
-    spent = monthly[cur]["spend"]
-    projected = spent / today.day * dim if (today.day and cur == today.strftime("%Y-%m")) else spent
 
-    # recurring = a real billing rhythm, not "seen a few times": >=3 charges at regular monthly/quarterly/yearly intervals,
-    # stable amount, still active, and not food/fuel/groceries/people/investments (those repeat but aren't commitments)
-    skip_cats = {"Food & Dining", "Fuel", "Groceries", "Paid to people", "Family support", "Wallets & UPI apps", "Cash", "Other income"}
-    STOP = {"PAY", "WWW", "COM", "CAS", "THE", "PVT", "LTD", "INDIA", "SERVICE", "SERVICES", "PRIVATE", "LIMITED", "TECHNOLOGI"}
+def monthly(con, rows, settings, start, end, today=None, include_family=False):
+    """One row per calendar month in [start, end] from enriched ledger rows (frame.load) and the trade ledger."""
+    today = today or dt.date.today()
+    essential = set(settings.get("essential_groups") or [])
+    keys = month_keys(start, end)
+    acc = {k: dict.fromkeys(FIELDS, 0) | {"txn_count": 0} for k in keys}
+    for t in rows:
+        m = acc.get(t["month"])
+        if m is None:
+            continue
+        m["txn_count"] += 1
+        k, a = t["kind"], t["amount_p"]
+        if k == "income" and t["direction"] == "credit":
+            m["income"] += a
+        elif k == "spend" and t["direction"] == "debit":
+            m["gross_spend"] += a
+            if t["group"] in essential:
+                m["essential"] += a
+        elif k == "refund" and t["direction"] == "credit":
+            m["refunds"] += a
+        elif k == "received_back" and t["direction"] == "credit":
+            m["received_back"] += a
+        elif k == "family_in" and t["direction"] == "credit":
+            m["family_in"] += a
+    inv = investing_by_month(con, settings, start, include_family)
+    status = completeness(con, keys, today, include_family)
+    paid = sorted(acc[k]["income"] for k in keys if acc[k]["income"] > 0)
+    floor = paid[len(paid) // 2] * MIN_INCOME_SHARE if paid else 0
+    out = []
+    for k in keys:
+        m = acc[k]
+        m.update(inv.get(k, {}))
+        spend = m["gross_spend"] - m["refunds"] - m["received_back"]
+        sav = m["income"] - spend
+        net_inv = m["invested"] - m["redeemed"]
+        R = lambda p: p / 100
+        out.append({"month": k, "income": R(m["income"]), "gross_spend": R(m["gross_spend"]), "refunds": R(m["refunds"]),
+                    "received_back": R(m["received_back"]), "family_in": R(m["family_in"]),
+                    "spend": R(spend), "essential_spend": R(m["essential"]), "savings": R(sav),
+                    "savings_rate": sav / m["income"] if m["income"] > 0 and m["income"] >= floor else None,
+                    "invested": R(m["invested"]), "redeemed": R(m["redeemed"]), "net_invested": R(net_inv),
+                    "payroll_invested": R(m["payroll_invested"]), "unallocated": R(sav - net_inv),
+                    "txn_count": m["txn_count"], "status": status[k]["status"], "gaps": status[k]["gaps"]})
+    return out
 
-    def mkey(m):
-        toks = [t for t in re.findall(r"[A-Z]{3,}", (m or "").upper()) if t not in STOP]
-        return toks[0] if toks else None
 
-    by_m = defaultdict(list)
-    for t in con.execute("SELECT ts, amount, merchant, category FROM txns WHERE kind='spend' AND amount>=20 ORDER BY ts"):
-        k = mkey(t["merchant"])
-        if k and t["category"] not in skip_cats:
-            by_m[k].append(dict(t))
-    recurring = []
-    for mname, all_ts in by_m.items():
-        # one merchant can carry several bills (CRED pays broadband AND a phone recharge): split by amount first
-        clusters = []
-        for t in sorted(all_ts, key=lambda x: x["amount"]):
-            for cl in clusters:
-                if abs(t["amount"] - statistics.median(x["amount"] for x in cl)) <= 0.15 * statistics.median(x["amount"] for x in cl):
-                    cl.append(t)
-                    break
-            else:
-                clusters.append([t])
-        known = re.search(r"NETFLIX|SPOTIFY|APPLE|YOUTUBE|PRIME|HOTSTAR|EXCITEL|JIO|AIRTEL|GOOGLE|ICLOUD|CULT|LINKEDIN|MICROSOFT|ADOBE|NOTION|OPENAI|CLAUDE", mname)
-        for ts_ in clusters:
-            ts_.sort(key=lambda x: x["ts"])
-            if len(ts_) < (2 if known else 3):
-                continue
-            days = [dt.date.fromisoformat(t["ts"][:10]) for t in ts_]
-            gaps = [(b - a).days for a, b in zip(days, days[1:]) if (b - a).days > 3]
-            if not gaps or len(gaps) < (1 if known else 2):
-                continue
-            recent = gaps[-4:]
-            g = statistics.median(recent)
-            period = "monthly" if 25 <= g <= 35 else "quarterly" if 75 <= g <= 100 else "yearly" if 340 <= g <= 390 else None
-            if not period or sum(1 for x in recent if abs(x - g) <= max(7, 0.2 * g)) < 0.75 * len(recent):
-                continue
-            if (today - days[-1]).days > g * 1.6:
-                continue
-            med = statistics.median(t["amount"] for t in ts_[-4:])
-            per_year = {"monthly": 12, "quarterly": 4, "yearly": 1}[period]
-            recurring.append({"merchant": ts_[-1]["merchant"][:40], "amount": ts_[-1]["amount"], "months": len(ts_), "period": period,
-                              "last": days[-1].isoformat(), "next": (days[-1] + dt.timedelta(days=round(g))).isoformat(),
-                              "annual": med * per_year, "category": ts_[-1]["category"]})
-    for m in json.loads((con.execute("SELECT v FROM state WHERE k='mandates'").fetchone() or {"v": "[]"})["v"]):
-        if not any(mkey(r["merchant"]) == mkey(m["merchant"]) for r in recurring):
-            recurring.append({"merchant": m["merchant"][:40], "amount": m["amount"], "months": 0, "period": "autopay",
-                              "last": m["date"], "next": None, "annual": m["amount"] * 12, "category": "Subscription (mandate)"})
-    recurring.sort(key=lambda x: -x["annual"])
+def split(rows, by, start, end, top=8):
+    """Month x key matrix of gross spend for stacked charts. Keys beyond `top` fold into 'others'.
+    -> {"keys": [{key, label}], "rows": [{"month", "values": {key: rupees}}]}"""
+    from .frame import KEY, LABEL
+    keys = month_keys(start, end)
+    mat = defaultdict(lambda: defaultdict(int))
+    tot = defaultdict(int)
+    labels = {}
+    for t in rows:
+        if t["kind"] != "spend" or t["direction"] != "debit" or t["month"] not in keys:
+            continue
+        k = str(t[KEY[by]])
+        labels[k] = t[LABEL[by]]
+        mat[t["month"]][k] += t["amount_p"]
+        tot[k] += t["amount_p"]
+    ranked = [k for k, _ in sorted(tot.items(), key=lambda x: (-x[1], x[0]))]
+    keep, rest = ranked[:top], set(ranked[top:])
+    out = []
+    for m in keys:
+        v = {k: mat[m].get(k, 0) / 100 for k in keep}
+        if rest:
+            v["others"] = sum(p for k, p in mat[m].items() if k in rest) / 100
+        out.append({"month": m, "values": v})
+    return {"keys": [{"key": k, "label": labels[k]} for k in keep] + ([{"key": "others", "label": f"{len(rest)} others"}] if rest else []),
+            "rows": out}
 
-    # anomalies: single spend > 3x category median and > 5k, last 30 days
-    cat_vals = defaultdict(list)
-    for t in tx:
-        if t["kind"] == "spend":
-            cat_vals[t["category"]].append(t["amount"])
-    anomalies = []
-    for t in tx:
-        if t["kind"] == "spend" and t["ts"] >= (today - dt.timedelta(days=30)).isoformat():
-            vals = cat_vals[t["category"]]
-            if len(vals) >= 5 and t["amount"] > 5000 and t["amount"] > 3 * statistics.median(vals):
-                anomalies.append({"ts": t["ts"][:10], "merchant": t["merchant"], "amount": t["amount"], "category": t["category"], "account": t["account"]})
 
-    # anchor 12-month metrics on the last month with real coverage (>= 15 alerts), not on a stray late alert
-    counts = {r["m"]: r["n"] for r in con.execute("SELECT substr(ts,1,7) m, COUNT(*) n FROM txns GROUP BY m")}
-    for x in series:
-        x["txn_count"] = counts.get(x["month"], 0)
-    have = [i for i, x in enumerate(series) if x["txn_count"] >= 15]
-    end = (have[-1] + 1) if have else len(series)
-    accts = accounts(con)
-    cash = sum(a["balance"] for a in accts if a["account_type"] == "bank")
-    recent = [s for s in series[max(0, end - 4):end - 1] if s["spend"] > 0] if have else []
-    avg_spend = sum(s["spend"] for s in recent) / len(recent) if recent else 0
-    last_txn = con.execute("SELECT MAX(ts) t FROM txns").fetchone()["t"]
-    # rolling 12 months up to now (not calendar months ending at the last "dense" month), so every new alert counts;
-    # if alerts have stopped, end the window at the latest one instead of diluting it with empty days
-    w_end = today if not last_txn or (today - dt.date.fromisoformat(last_txn[:10])).days <= 30 \
-        else dt.date.fromisoformat(last_txn[:10])
-    w_start = w_end - dt.timedelta(days=365)
-    roll = con.execute("""SELECT COALESCE(SUM(CASE WHEN kind='income' THEN amount ELSE 0 END),0) inc,
-                                 COALESCE(SUM(CASE WHEN kind='spend' THEN amount WHEN kind='refund' THEN -amount ELSE 0 END),0) sp
-                          FROM txns WHERE ts>? AND ts<?""",
-                       (w_start.isoformat(), (w_end + dt.timedelta(days=1)).isoformat())).fetchone()
-    inc12, sp12 = roll["inc"], roll["sp"]
-    window = f"{(w_start + dt.timedelta(days=1)).isoformat()} to {w_end.isoformat()}" if first else None
-    cards = [a for a in accts if a["account_type"] == "card" and not a["stale"]]
-    banks = [a for a in accts if a["account_type"] == "bank"]
+def burn(series, n=6, field="spend"):
+    """Mean of `field` over the last n complete months in `series`. -> (value, months used)"""
+    good = [s[field] for s in series if s["status"] == "complete"][-n:]
+    return (sum(good) / len(good), len(good)) if good else (None, 0)
 
-    latest = [dict(r) for r in con.execute("SELECT ts,account,direction,amount,merchant,category,kind,currency,amount_orig FROM txns ORDER BY ts DESC LIMIT 25")]
-    return {
-        "series": series, "categories": categories, "accounts": accts,
-        "this_month": {"month": cur, "spend": spent, "income": monthly[cur]["income"], "projected_spend": projected,
-                       "budget_total": sum(budget.values()) if budget else None},
-        "by_account": [{"account": k, "spend": v} for k, v in sorted(acct_month[cur].items(), key=lambda x: -x[1])],
-        "top_merchants": sorted(({"merchant": k, **v} for k, v in merchants.items()), key=lambda x: -x["total"])[:12],
-        "recurring": recurring[:15], "anomalies": anomalies[:10], "latest": latest,
-        "cash": cash, "avg_monthly_spend": avg_spend,
-        "runway_months": cash / avg_spend if avg_spend else None,
-        "savings_rate_12m": (inc12 - sp12) / inc12 if inc12 else None,
-        "income_12m": inc12, "spend_12m": sp12, "window_12m": window, "last_txn": last_txn,
-        "live": {"cash_as_of": max((a["ts"] for a in banks if not a["stale"]), default=None),
-                 "cash_stale": sum(a["balance"] for a in banks if a["stale"]),
-                 "card_outstanding": sum(a["balance"] for a in cards),
-                 "card_billed": sum(a["billed"] for a in cards), "card_unbilled": sum(a["unbilled"] for a in cards),
-                 "card_as_of": max((a["ts"] for a in cards), default=None)},
-        "stale": bool(last_txn) and (today - dt.date.fromisoformat(last_txn[:10])).days > 30,
-        "txn_count": con.execute("SELECT COUNT(*) n FROM txns").fetchone()["n"],
-    }
+
+def window_totals(series):
+    sums = {f: round(sum(s[f] for s in series) * 100) for f in
+            ("income", "spend", "refunds", "received_back", "family_in", "invested", "redeemed", "net_invested",
+             "payroll_invested", "essential_spend", "unallocated")}
+    inc, sp = sums["income"], sums["spend"]
+    out = {k: v / 100 for k, v in sums.items()}
+    out.update({"savings": (inc - sp) / 100, "savings_rate": (inc - sp) / inc if inc > 0 else None,
+                "months": len(series), "complete_months": sum(1 for s in series if s["status"] == "complete")})
+    return out

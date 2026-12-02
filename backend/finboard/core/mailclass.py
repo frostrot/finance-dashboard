@@ -109,3 +109,36 @@ def decided_by_header(sender, subject, known=(), extra=(), ignore=()):
     if is_finance(sender, subject, "", known, extra, ignore):
         return "yes"
     return "body" if MAYBE.search(subject or "") or MAYBE.search(sender_text(sender)) else "no"
+
+
+# ---------------------------------------------------------------- SMS
+# DLT business headers: 'AX-AXISBK-S', 'JD-ICICIT', 'VM-HDFCBK-T', or a bare 6-character code. Phone numbers and
+# e-mail handles are people: their chats are never read for money content.
+_DLT = re.compile(r"^(?:[A-Z]{2}-)?([A-Z0-9]{3,9})(?:-[A-Z])?$", re.I)
+_SMS_OTP = re.compile(r"\bOTP\b|one[- ]time password|verification code|\bcode is\b|do not share", re.I)
+
+
+def sms_header(handle):
+    """'AX-AXISBK-S' -> 'AXISBK'; None for a person (phone number, e-mail address)."""
+    h = (handle or "").strip()
+    if not h or h.startswith("+") or "@" in h or re.fullmatch(r"\d{8,}", h):
+        return None
+    m = _DLT.match(h)
+    return m.group(1).upper() if m else None
+
+
+def is_finance_sms(handle, body):
+    """Business SMS about money, judged by content: an amount or masked account/card number plus finance wording,
+    or both an amount and a masked number. OTPs and offers without an account reference are not."""
+    if not sms_header(handle) or not body or _SMS_OTP.search(body):
+        return False
+    ident, amt, terms = bool(MASKED.search(body)), bool(AMOUNT.search(body)), bool(TERMS.search(body))
+    if PROMO.search(body) and not ident:
+        return False
+    return (terms and (ident or amt)) or (ident and amt)
+
+
+def sender_header_words(header):
+    """'DCBBNK' -> 'dcb bnk', 'ACMECRD' -> 'acme crd': split the institution name from a DLT bank/card suffix."""
+    h = (header or "").lower()
+    return re.sub(r"(bnk|bank|bk|crd|card|cards|fin|mf|amc|sec)$", r" \1", h)

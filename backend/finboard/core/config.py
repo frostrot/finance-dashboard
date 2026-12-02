@@ -13,3 +13,13 @@ def load_config():
     if not CONFIG.exists():
         raise SystemExit(f"{CONFIG} not found. Run scripts/setup.sh (it copies config.example.json).")
     return json.loads(CONFIG.read_text())
+
+
+def institution_tz():
+    """Time zone every captured timestamp is stored in (config "timezone"; Indian institutions' clock by default),
+    so dates and month boundaries don't move when the Mac travels."""
+    from zoneinfo import ZoneInfo
+    try:
+        return ZoneInfo(load_config().get("timezone") or "Asia/Kolkata")
+    except (SystemExit, Exception):
+        return ZoneInfo("Asia/Kolkata")

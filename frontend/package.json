@@ -1,0 +1,38 @@
+{
+  "name": "finboard-ui",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "description": "finboard dashboard UI (React + Vite + TypeScript). Built into dist/ and served by the local API server.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vitest run && node scripts/validate-mock.mjs && vite build && node scripts/check-dist.mjs",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "validate:mock": "node scripts/validate-mock.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/fraunces": "^5.3.0",
+    "@fontsource-variable/inter": "^5.3.0",
+    "d3-hierarchy": "^3.1.3",
+    "d3-scale": "^4.0.3",
+    "d3-shape": "^3.2.1",
+    "motion": "^12.43.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "wouter": "^3.13.0"
+  },
+  "devDependencies": {
+    "@types/d3-hierarchy": "^3.1.7",
+    "@types/d3-scale": "^4.0.9",
+    "@types/d3-shape": "^3.2.0",
+    "@types/node": "^22.20.7",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^5.2.0",
+    "typescript": "~5.9",
+    "vite": "^7.3.8",
+    "vitest": "^3.2.7"
+  }
+}

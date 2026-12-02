@@ -16,7 +16,16 @@ else
   .venv/bin/pip install -q -e "backend[dev]"
 fi
 
-# Browser automation (optional): needs Node 18+ and a Chromium browser (Brave/Chrome)
+# Dashboard UI: React + Vite (frontend/). The server serves frontend/dist when it exists, else the previous UI in
+# frontend/legacy. Until the new UI is cut over to the v3 API, setup installs its dependencies but does not build
+# dist, so a re-run never replaces the working UI. Cut-over: `cd frontend && npm run build`.
+if command -v npm >/dev/null; then
+  (cd frontend && npm ci --silent) || echo "UI dependency install failed: run 'cd frontend && npm ci'"
+else
+  echo "Node/npm not found: install Node 20+ (brew install node), then run 'cd frontend && npm ci && npm run build'"
+fi
+
+# Browser automation (optional): needs a Chromium browser (Brave/Chrome)
 if command -v npm >/dev/null; then (cd automation && npm ci --silent) || echo "npm install failed (automation is optional)"; fi
 
 mkdir -p data/{inbox,processed,failed,backups,seed,ref} logs

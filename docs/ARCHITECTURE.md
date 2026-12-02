@@ -48,10 +48,16 @@ Rules applied everywhere:
 - **Absence is not evidence.** A missing email never deletes a trade unless an authoritative document covers that window.
 
 ## Analytics
-- `portfolio.py`: FIFO lots, splits/bonuses, XIRR (bisection), realised gains by FY, tax-if-sold-today estimate,
-  historical net worth from actual past prices (split-adjustment undone, anchored to real fills)
-- `cashflow.py`: income/spend/savings by month, categories, budgets, subscriptions (amount-clustered cadence
-  detection), anomalies, card dues (billed vs unbilled), bank balance roll-forward with measured drift
+Metric definitions, hierarchies and the gap list: [DATA_PLAN.md](DATA_PLAN.md). API contract: [API.md](API.md).
+- `store.py`: the only reader of storage (schema v3 views); `REQUIRED` lists every view/column used (503 if missing)
+- `portfolio.py`: valuation engine: FIFO lots, splits/bonuses, XIRR, realised gains by FY, tax-if-sold-today,
+  EPF/NPS/PPF valuation, historical valuation from actual past prices (split-adjustment undone, anchored to fills)
+- `frame.py` (ledger rows with stable `{key,label}` dimensions, filters, facets), `cashflow.py` (monthly series,
+  per-account month completeness), `hierarchy.py` (trees with comparisons, integer-paise sums), `recurring.py`,
+  `investments.py` (net-worth tree, uniform XIRR, allocation, SIPs, contributions, tax), `accounts.py` (balances,
+  card cycles, liabilities), `summary.py` (headline metrics with formulas, attention, review queue)
+- `materialize.py`: writes `networth_daily` and `recurring_stream` inside resolve; `verify.py`: acceptance checks
+- `legacy_v2/`: TEMPORARY v2 analytics for `/api/all` and v2 jobs; deleted at cut-over
 
 ## Adding a data source
 1. Parse it into the existing record kinds (`txn`, `card_statement`, `mf`, `demat`, `trade`, `nps`, ...) in

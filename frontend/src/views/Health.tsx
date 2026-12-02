@@ -1,0 +1,134 @@
+import { useState } from "react";
+import { useData, type Snapshot } from "../api/DataContext";
+import { field, num, str } from "../api/types";
+import { Icon } from "../components/icons";
+import { Table } from "../components/Table";
+import { Card, Page, Pill, Section, Stat } from "../components/ui";
+import { monthShort, num as fnum, pct, timeAgo, when } from "../lib/format";
+import { freshness, healthStatus } from "../lib/health";
+
+const KIND: Record<string, string> = { exchange: "Exchange trade alert", tradebook: "Broker tradebook", cas_mf: "MF registrar statement", cas_demat: "Depository statement", bank_statement: "Bank statement", card_statement: "Card statement" };
+type Rec = Record<string, unknown>;
+const s = (r: unknown, k: string) => { const v = field(r, k); return v == null ? "—" : String(v); };
+const okOf = (r: unknown, k = "ok") => { const v = field(r, k); return v === true || v === 1; };
+
+export default function Health() {
+  const { data } = useData();
+  const d = data as Snapshot, sys = d.system;
+  const hs = healthStatus(sys);
+  const fr = freshness(d.version);
+  const [snip, setSnip] = useState<number | null>(null);
+  const checks = (field<Rec[]>(sys.verify, "checks") || []) as Rec[];
+  return (
+    <Page crumbs={[{ label: "Overview", to: "/" }, { label: "Data health" }]} eyebrow="Pipeline" title="Data health"
+      lede={hs.level === "ok" ? "Everything is syncing, every check passes and every message was understood." : "Syncing works; a few things could use a look. Nothing is ever dropped silently."}>
+      {sys.sms_cursor_reset && <div className="banner" role="alert"><Icon name="alert" /> The Messages database was reset or replaced on {when(sys.sms_cursor_reset)}; SMS were rescanned from the start. Check that no messages are missing.</div>}
+      <div className="grid g-stats">
+        {fr.feeds.map(f => (
+          <Stat key={f.key} label={`${f.label}${f.critical ? "" : " (not critical)"}`} value={f.last ? timeAgo(f.last) : "never"} toneOf={f.level === "ok" ? null : -1}
+            note={f.last ? `${f.level === "ok" ? "fresh" : f.level === "warn" ? "running late" : "stalled"} · ${when(f.last)}${f.key === "prices" && sys.latest_price_date ? ` · prices dated ${when(sys.latest_price_date)}` : ""}` : "never reported: counts as the oldest feed"} />
+        ))}
+        {(() => { const m = d.overview.metrics.find(x => x.id === "categorised_share"); return m ? <Stat label="Spend with a real category" value={pct(typeof m.value === "number" ? m.value : null, 0)} note="categorise the rest in one click" to="/review" /> : null; })()}
+        <Stat label="Not understood" value={String(sys.unparsed_count)} note="messages kept for a parser" onClick={() => document.getElementById("unparsed")?.scrollIntoView({ behavior: "smooth" })} />
+        <Stat label="Checks" value={sys.verify ? `${num(sys.verify, "passed") ?? 0} pass · ${num(sys.verify, "failed") ?? 0} fail` : "not run"} toneOf={hs.verifyFailed ? -1 : sys.verify ? 1 : null}
+          note={sys.verify ? "statements vs ledger" : "run: python -m finboard.v3 verify"} onClick={() => document.getElementById("verify")?.scrollIntoView({ behavior: "smooth" })} />
+      </div>
+
+      <Section title="Coverage by month" note="A month is complete only when every active account has data for it. Gaps name the silent accounts.">
+        <Card>
+          <div className="coverage" role="list" aria-label="Month coverage">
+            {sys.months.map(m => (
+              <div key={m.month} role="listitem" className={`cov cov-${m.status}`} title={`${m.month}: ${m.status}${m.gaps.length ? ` · no data from ${m.gaps.map(g => g.label || g.key).join(", ")}` : ""}${m.rows != null ? ` · ${m.rows} rows` : ""}`}>
+                <i /><span>{monthShort(m.month)}</span>
+              </div>
+            ))}
+          </div>
+          <div className="legend" style={{ marginTop: 12, marginBottom: 0 }}>
+            {["complete", "partial", "gaps", "missing"].map(k => <span key={k} className="lg"><i className={`cov-key cov-${k}`} />{k}</span>)}
+          </div>
+        </Card>
+      </Section>
+
+      <Section title="Checks against statements" id="verify" note="Independent truths: folio units vs CAS, demat vs depository, bank roll-forward vs statement closing, card billed vs statement.">
+        <div className="grid g-2">
+          <Card title="Verify">
+            {checks.length ? <div className="table-wrap"><Table rows={checks} label="Verify checks" cols={[
+              { key: "check", label: "Check", render: r => <span className="name">{s(r, "check") !== "—" ? s(r, "check") : s(r, "name")}</span> },
+              { key: "ok", label: "", render: r => <span className={`status ${okOf(r) ? "ok" : "bad"}`}><Icon name={okOf(r) ? "check" : "alert"} size={14} />{okOf(r) ? "pass" : "fail"}</span> },
+              { key: "detail", label: "Detail", wrap: true, render: r => <span className="muted">{s(r, "detail")}</span> },
+            ]} /></div> : <div className="empty">{sys.verify ? "No individual checks reported." : "Checks have not run yet."}</div>}
+          </Card>
+          <Card title="Links between sources" note="How much of each kind of internal movement is matched one-to-one">
+            <div className="table-wrap"><Table rows={sys.link_coverage as Rec[]} label="Link coverage" empty="Nothing to link yet." cols={[
+              { key: "kind", label: "Link", render: r => <span className="name">{s(r, "kind")}</span> },
+              { key: "linked", label: "Linked", num: true, render: r => `${s(r, "linked")} / ${s(r, "eligible")}` },
+              { key: "share", label: "", num: true, sortValue: r => (num(r, "linked") || 0) / (num(r, "eligible") || 1), render: r => { const e = num(r, "eligible") || 0, l = num(r, "linked") || 0; return <span className={e && l < e ? "down" : "up"}>{pct(e ? l / e : null, 0)}</span>; } },
+            ]} /></div>
+            {sys.kind_violations.length > 0 && <div className="banner" style={{ marginTop: 12, marginBottom: 0 }}><Icon name="alert" /> {sys.kind_violations.length} row{sys.kind_violations.length > 1 ? "s break" : " breaks"} the account-type / direction / kind rules (e.g. a card debit marked as a bill payment).</div>}
+          </Card>
+        </div>
+      </Section>
+
+      <Section title="Sync" note="Jobs run automatically by launchd.">
+        <Card title="Jobs">
+          <div className="table-wrap"><Table rows={sys.jobs as Rec[]} label="Jobs" cols={[
+            { key: "job", label: "Job", render: r => <span className="name">{s(r, "job")}</span> },
+            { key: "last_run", label: "Last run", render: r => <span className="muted">{str(r, "last_run") ? `${when(str(r, "last_run"))} · ${timeAgo(str(r, "last_run"))}` : "—"}</span> },
+            { key: "runs", label: "Runs", num: true, render: r => s(r, "runs") },
+            { key: "failures_24h", label: "Failures 24h", num: true, render: r => <span className={num(r, "failures_24h") ? "down" : "faint"}>{s(r, "failures_24h")}</span> },
+            { key: "last_ok", label: "Status", render: r => <span className={`status ${okOf(r, "last_ok") ? "ok" : "bad"}`}><Icon name={okOf(r, "last_ok") ? "check" : "alert"} size={14} />{okOf(r, "last_ok") ? "ok" : "failed"}</span> },
+          ]} /></div>
+          {(sys.jobs as Rec[]).filter(j => str(j, "detail")).map((j, i) => <div key={i} style={{ marginTop: 12 }}><div className="muted" style={{ fontSize: 13 }}><b style={{ color: "var(--ink)" }}>{s(j, "job")}</b> · last error</div><pre className="log">{str(j, "detail")}</pre></div>)}
+        </Card>
+      </Section>
+
+      <Section title="Holdings reconciliation" id="recon" note="Latest depository / registrar statement units vs ledger units. Stocks are auto-corrected; funds are flagged.">
+        <Card>
+          {sys.reconciliation.length ? <div className="table-wrap"><Table rows={sys.reconciliation as Rec[]} sortable sort="ok" dir={1} label="Holdings reconciliation" rowClass={r => (okOf(r) ? "" : "selected")} cols={[
+            { key: "asset", label: "Asset", render: r => <span className="name">{s(r, "asset")}</span> },
+            { key: "source", label: "Statement" },
+            { key: "asof", label: "As of", render: r => <span className="muted">{s(r, "asof")}</span> },
+            { key: "source_units", label: "Statement units", num: true, render: r => fnum(num(r, "source_units"), 3) },
+            { key: "ledger_units", label: "Ledger units", num: true, render: r => fnum(num(r, "ledger_units"), 3) },
+            { key: "ok", label: "", sortValue: r => (okOf(r) ? 1 : 0), render: r => <span className={`status ${okOf(r) ? "ok" : "bad"}`}><Icon name={okOf(r) ? "check" : "alert"} size={14} />{okOf(r) ? "match" : "mismatch"}</span> },
+          ]} /></div> : <div className="empty">No CAS statement processed yet. CAMS/KFintech/NSDL/CDSL statements emailed to you are picked up automatically.</div>}
+        </Card>
+      </Section>
+
+      <Section title="Coverage and documents" note="Did every captured message produce data? Which statements define the ledger?">
+        <div className="grid g-2">
+          <Card title="Coverage by sender" note="Senders with “not understood” need a parser.">
+            <div className="table-wrap"><Table rows={sys.coverage as Rec[]} sortable sort="not_understood" empty="Nothing captured yet." label="Coverage by sender" cols={[
+              { key: "sender", label: "Sender", render: r => <span className="name">{s(r, "channel") === "sms" ? "SMS · " : ""}{s(r, "sender")}</span> },
+              { key: "messages", label: "Messages", num: true, sortValue: r => num(r, "messages"), render: r => fnum(num(r, "messages"), 0) },
+              { key: "produced", label: "Produced data", num: true, sortValue: r => num(r, "produced"), render: r => fnum(num(r, "produced"), 0) },
+              { key: "not_understood", label: "Not understood", num: true, sortValue: r => num(r, "not_understood"), render: r => <span className={num(r, "not_understood") ? "down" : "faint"}>{s(r, "not_understood")}</span> },
+            ]} /></div>
+          </Card>
+          <Card title="Authoritative documents" note="Statements and exports that define the ledger for their date range">
+            <div className="table-wrap"><Table rows={sys.documents as Rec[]} empty="None yet. Request a CAMS + KFintech CAS (README, one-time setup)." label="Authoritative documents" cols={[
+              { key: "kind", label: "Document", render: r => <span className="name">{(KIND[s(r, "kind")] || s(r, "kind")) + ((num(r, "docs") || 0) > 1 ? ` ×${num(r, "docs")}` : "")}</span> },
+              { key: "date_from", label: "From", render: r => <span className="muted">{s(r, "date_from")}</span> },
+              { key: "date_to", label: "To", render: r => <span className="muted">{s(r, "date_to")}</span> },
+              { key: "n", label: "Rows", num: true, render: r => s(r, "n") },
+            ]} /></div>
+          </Card>
+        </div>
+      </Section>
+
+      <Section title="Not understood" id="unparsed" note="Matched a bank or app sender, but no parser recognised them. Click a row for the snippet.">
+        <Card>
+          <div className="table-wrap"><Table rows={(sys.unparsed as Rec[]).map((r, i) => ({ ...r, _i: i }))} empty="Everything parsed." label="Messages not understood"
+            onRow={r => setSnip(snip === r._i ? null : r._i)} rowClass={r => (r._i === snip ? "selected" : "")} cols={[
+              { key: "received", label: "Received", render: r => <span className="muted">{s(r, "received").slice(0, 16).replace("T", " ")}</span> },
+              { key: "sender", label: "From" },
+              { key: "subject", label: "Subject", wrap: true, render: r => <>{s(r, "subject")}{r._i === snip && str(r, "snippet") && <pre className="log">{str(r, "snippet")}</pre>}</> },
+            ]} /></div>
+          {sys.unparsed_count > sys.unparsed.length && <div className="card-foot"><span className="faint">Showing the latest {sys.unparsed.length} of {sys.unparsed_count}.</span></div>}
+        </Card>
+      </Section>
+
+      <div className="stat-note" style={{ marginTop: 32 }}>Ledger: {s(sys.ledger, "rows")} rows from {s(sys.ledger, "first").slice(0, 10)} to {s(sys.ledger, "last").slice(0, 10)} · version {s(d.version, "ledger_version")} · generated {when(sys.generated)} <Pill>{d.version.oldest_feed ? `oldest feed: ${d.version.oldest_feed}` : "no feeds"}</Pill></div>
+    </Page>
+  );
+}

@@ -1,116 +1,20 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Net Worth</title>
-<link rel="icon" href="data:,">
-<link rel="stylesheet" href="src/styles.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f6f3ec" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)">
+  <title>finboard</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23c4623a'/%3E%3Cpath d='M9 21l5-6 4 3 5-7' stroke='white' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <script>
+    // apply the saved theme before first paint (no flash)
+    try { var t = localStorage.getItem("theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
 </head>
 <body>
-<div class="wrap" id="app">
-  <header>
-    <h1>Net Worth</h1>
-    <div class="status"><span class="dot" id="dot"></span><span id="status">Loading…</span></div>
-    <nav role="tablist" id="tabs">
-      <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
-      <button role="tab" data-tab="invest" aria-selected="false">Investments</button>
-      <button role="tab" data-tab="cash" aria-selected="false">Cash flow</button>
-      <button role="tab" data-tab="health" aria-selected="false">Pipeline</button>
-    </nav>
-    <button class="theme" id="theme" title="Toggle theme">◐</button>
-  </header>
-
-  <!-- OVERVIEW -->
-  <section data-panel="overview">
-    <div class="hero">
-      <div class="card">
-        <div class="label">Net worth</div>
-        <div class="big" id="nw">—</div>
-        <div class="delta" id="nwday"></div>
-        <div class="sub" style="margin-top:10px" id="nwsplit"></div>
-      </div>
-      <div class="tiles" id="tiles"></div>
-    </div>
-    <div class="grid2">
-      <div class="card">
-        <div class="card-head">
-          <div><h2>Net worth over time</h2><p class="sub">Investments by asset class, valued at actual historical prices · line = capital invested</p></div>
-          <div class="filters" id="range"></div>
-        </div>
-        <div id="nwchart"></div>
-      </div>
-      <div class="card">
-        <h2>Allocation vs target</h2><p class="sub">Bar = actual share · tick = target (edit in config.json)</p>
-        <div class="rows" id="alloc"></div>
-      </div>
-    </div>
-    <div class="grid2e">
-      <div class="card"><h2>Insights</h2><p class="sub">Generated from your holdings, tax position and spending</p><div class="insights" id="insights"></div></div>
-      <div class="card"><h2>This month</h2><p class="sub">Cash flow so far</p><div id="monthsum"></div></div>
-    </div>
-  </section>
-
-  <!-- INVESTMENTS -->
-  <section data-panel="invest" hidden>
-    <div class="card" style="margin-bottom:16px">
-      <h2>Asset classes</h2><p class="sub">XIRR uses every dated cash flow, so it is the true annualised return</p>
-      <div class="tablewrap" id="classes"></div>
-    </div>
-    <div class="card" style="margin-bottom:16px">
-      <div class="card-head">
-        <div><h2>Holdings</h2><p class="sub">FIFO cost basis · click a column to sort</p></div>
-        <div class="filters" id="clsfilter"></div>
-      </div>
-      <div class="tablewrap" id="holdings"></div>
-    </div>
-    <div class="grid3">
-      <div class="card"><h2>By platform</h2><p class="sub">Current value held per app</p><div class="rows" id="platforms"></div></div>
-      <div class="card"><h2>Capital gains</h2><p class="sub">Realised, by financial year (FIFO)</p><div class="tablewrap" id="realized"></div></div>
-      <div class="card"><h2>Tax if sold today</h2><p class="sub">Estimate. Equity LTCG 12.5% above ₹1.25L, STCG 20%, crypto 30%, slab assumed 31.2%</p><div id="tax"></div></div>
-    </div>
-  </section>
-
-  <!-- CASH FLOW -->
-  <section data-panel="cash" hidden>
-    <div class="tiles" id="cftiles" style="margin-bottom:16px"></div>
-    <div id="cfempty" class="card empty" hidden></div>
-    <div id="cfbody">
-      <div class="grid2">
-        <div class="card"><h2>Income vs spending</h2><p class="sub">Monthly · card bill payments and transfers between your own accounts excluded</p><div id="iochart"></div></div>
-        <div class="card"><h2>Savings rate</h2><p class="sub">(income − spending) ÷ income</p><div id="srchart"></div></div>
-      </div>
-      <div class="grid2e">
-        <div class="card"><h2>Spending by category</h2><p class="sub">Latest month with data · tick = budget, or 3-month average where no budget is set</p><div class="rows" id="cats"></div></div>
-        <div class="card"><h2>Accounts</h2><p class="sub">Bank balance from latest alert · card outstanding = last statement + spends since</p><div class="tablewrap" id="accts"></div>
-          <h2 style="margin-top:18px">Spend by card / account</h2><p class="sub">This month</p><div class="rows" id="byacct"></div></div>
-      </div>
-      <div class="grid3">
-        <div class="card"><h2>Top merchants</h2><p class="sub">Last 3 months with data</p><div class="tablewrap" id="merchants"></div></div>
-        <div class="card"><h2>Subscriptions & bills</h2><p class="sub">Charged at a regular interval, stable amount, still active</p><div class="tablewrap" id="recurring"></div></div>
-        <div class="card"><h2>Unusual</h2><p class="sub">Spend more than 3× the usual for its category, last 30 days</p><div class="tablewrap" id="anomalies"></div></div>
-      </div>
-      <div class="card"><h2>Latest transactions</h2><p class="sub">From bank and card alerts</p><div class="tablewrap" id="latest"></div></div>
-    </div>
-  </section>
-
-  <!-- HEALTH -->
-  <section data-panel="health" hidden>
-    <div class="grid2e">
-      <div class="card"><h2>Jobs</h2><p class="sub">Run automatically by launchd</p><div class="tablewrap" id="runs"></div></div>
-      <div class="card"><h2>Data sources</h2><p class="sub">Where the trade ledger came from</p><div class="tablewrap" id="sources"></div></div>
-    </div>
-    <div class="card" style="margin-bottom:16px"><h2>Holdings reconciliation</h2><p class="sub">Latest CAS statement units vs ledger units</p><div class="tablewrap" id="recon"></div></div>
-    <div class="grid2e">
-      <div class="card"><h2>Coverage by sender</h2><p class="sub">Every captured email/SMS: did it produce data? Senders with "not understood" need a parser.</p><div class="tablewrap" id="coverage"></div></div>
-      <div class="card"><h2>Authoritative documents</h2><p class="sub">Statements and exports that define the ledger for their date range</p><div class="tablewrap" id="documents"></div></div>
-    </div>
-    <div class="card" style="margin-bottom:16px"><h2>Emails not understood</h2><p class="sub">Matched a bank or app sender but no parser recognised them. Nothing is dropped silently.</p><div class="tablewrap" id="unparsed"></div></div>
-    <div class="card"><h2>Recent failures</h2><div id="fails"></div></div>
-  </section>
-</div>
-
-<script src="src/config.js"></script>
-<script src="src/app.js"></script>
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
 </body>
 </html>

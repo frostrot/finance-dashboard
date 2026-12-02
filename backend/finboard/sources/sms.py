@@ -13,6 +13,7 @@ from ..core.ingest import store
 
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 APPLE_EPOCH = 978307200
+CONTENT_RESCAN = "v1"          # bump when the SMS classifier widens, to re-judge past messages once
 
 # DLT sender headers look like 'AX-AXISBK-S', 'JD-ICICIT', 'VM-IDFCFB'. Map to the email-sender keys the parsers know.
 SENDERS = [
@@ -46,8 +47,6 @@ SENDERS = [
     (r"UPSTOX", "noreply@upstox.com"), (r"ANGELB|ANGEL", "noreply@angelone.in"), (r"DHANHQ|DHAN", "noreply@dhan.co"),
     (r"PAYTMB|PYTMBK", "alerts@paytmbank.com"), (r"JUPITR|FEDJUP", "alerts@federalbank.co.in"),
 ]
-MONEYISH = re.compile(r"(?:INR|Rs\.?|₹)\s?[\d,]+.*\b(?:debited|credited|spent|sent|received|paid|withdrawn|deposited)\b|"
-                      r"\b(?:debited|credited|spent)\b.*(?:INR|Rs\.?|₹)\s?[\d,]+", re.I | re.S)
 
 
 def decode_attributed(blob):
@@ -70,20 +69,39 @@ def decode_attributed(blob):
 
 
 def _when(date):
+    """Messages date (ns or s since 2001, UTC) -> naive 'YYYY-MM-DDTHH:MM:SS' in the institution time zone."""
+    from ..core.config import institution_tz
     secs = date / 1e9 if date > 1e12 else date            # ns since 2001 on modern macOS
-    return dt.datetime.fromtimestamp(secs + APPLE_EPOCH)
+    return dt.datetime.fromtimestamp(secs + APPLE_EPOCH, tz=institution_tz()).replace(tzinfo=None, microsecond=0)
+
+
+def _ref(guid, rowid):
+    """Stable identity: the Messages GUID survives chat.db rebuilds and new Macs; ROWID does not (kept as fallback)."""
+    return f"sms:{guid}" if guid else f"sms:{rowid}"
+
+
+def _known(con, rowid, received, body):
+    """Already captured under a legacy ROWID ref or after a cursor reset? Always requires the same text: after a
+    chat.db rebuild ROWIDs restart, so a legacy 'sms:<rowid>' ref alone may belong to a different, older message."""
+    return bool(con.execute("SELECT 1 FROM raw_messages WHERE channel='sms' AND body=? AND (ref=? OR substr(received,1,19)=?)",
+                            (body, f"sms:{rowid}", received.isoformat(timespec="seconds"))).fetchone())
 
 
 def _sender(handle, text, ab):
-    """(parser sender key, body) for a business sender writing about money, else (None, None). Personal chats are skipped."""
+    """(parser sender key, body) for a business sender writing about money, else (None, None). Personal chats are skipped.
+    Whether an SMS counts is decided by its content (core.mailclass.is_finance_sms); SENDERS only says which
+    institution a known DLT header belongs to. Unknown headers are routed by the bank or broker they name."""
+    from ..core import mailclass
     body = text or decode_attributed(ab)
-    if not body or re.search(r"\bOTP\b|one time password|verification code", body, re.I):
+    if not body or not mailclass.is_finance_sms(handle, body):
         return None, None
     sender = next((s for pat, s in SENDERS if re.search(pat, handle or "", re.I)), None)
-    if not sender and MONEYISH.search(body) and re.match(r"^[A-Z]{2}-|^[A-Z0-9]{6}(-[A-Z])?$", handle or ""):
-        bank = parsers.detect_bank(handle, body[:200])   # unknown business sender: route by the bank it names
-        sender = f"alerts@{bank.lower().replace(' ', '')}.unknown" if bank else f"unknown@{handle}"
-    return (sender, body) if sender else (None, None)
+    if not sender:
+        hdr = mailclass.sender_header_words(mailclass.sms_header(handle))
+        inst = parsers.detect_bank(hdr, body[:300]) or parsers.broker_name(hdr, body[:300])
+        # display name carries the institution so every parser's sender match works ("Acme Bank <...>")
+        sender = f"{inst} <sms@{handle.lower()}.sms>" if inst else f"<sms@{handle.lower()}.sms>"
+    return sender, body
 
 
 def run(con):
@@ -95,29 +113,40 @@ def run(con):
     except sqlite3.Error as e:
         return f"no access ({e}): grant Full Disk Access to the Python binary, see README"
     last = int(get_state(con, "sms_last_rowid", 0) or 0)
-    rows = sc.execute("""SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id FROM message m
+    top = sc.execute("SELECT MAX(ROWID) FROM message").fetchone()[0] or 0
+    if last and top < last:
+        # chat.db was rebuilt (restore, new Mac, iCloud resync): ROWIDs restarted. Rescan everything; GUID refs and the
+        # content check in _known() keep it free of duplicates.
+        set_state(con, "sms_cursor_reset", f"{dt.datetime.now().isoformat(timespec='seconds')} cursor {last} > max {top}")
+        last = 0
+    rows = sc.execute("""SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id, m.guid FROM message m
                          JOIN handle h ON h.ROWID = m.handle_id
                          WHERE m.ROWID > ? AND m.is_from_me = 0 ORDER BY m.ROWID""", (last,)).fetchall()
     from ..pipeline import capture, process
     stats = {"scanned": 0}
-    if not get_state(con, "sms_raw_backfilled") and last:              # one-time: capture SMS processed before capture existed
-        for rowid, text, ab, date, handle in sc.execute("""SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id FROM message m
-                                 JOIN handle h ON h.ROWID = m.handle_id WHERE m.ROWID <= ? AND m.is_from_me = 0""", (last,)):
+    if last and get_state(con, "sms_content_rescan") != CONTENT_RESCAN:
+        # one-time per classifier version: re-judge every past SMS, so messages an older filter dropped are captured.
+        # capture() is keyed by rowid, so messages already stored are untouched.
+        for rowid, text, ab, date, handle, guid in sc.execute("""SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id, m.guid FROM message m
+                                 JOIN handle h ON h.ROWID = m.handle_id WHERE m.ROWID <= ? AND m.is_from_me = 0""", (last,)).fetchall():
             sender, body = _sender(handle, text, ab)
-            if sender:
-                capture(con, f"sms:{rowid}", "sms", _when(date), sender, "", body, "sms")
-        set_state(con, "sms_raw_backfilled", dt.datetime.now().isoformat(timespec="seconds"))
+            if sender and not _known(con, rowid, _when(date), body) and capture(con, _ref(guid, rowid), "sms", _when(date), sender, "", body, "sms"):
+                stats["rescanned"] = stats.get("rescanned", 0) + 1
+                for k, v in process(con, _ref(guid, rowid), "sms", _when(date), sender, "", body, "sms").items():
+                    stats[k] = stats.get(k, 0) + v
+        set_state(con, "sms_content_rescan", CONTENT_RESCAN)
         con.commit()
     maxid = last
-    for rowid, text, ab, date, handle in rows:
+    for rowid, text, ab, date, handle, guid in rows:
         maxid = max(maxid, rowid)
         sender, body = _sender(handle, text, ab)
         if not sender:
             continue
         stats["scanned"] += 1
         received = _when(date)
-        if capture(con, f"sms:{rowid}", "sms", received, sender, "", body, "sms"):
-            for k, v in process(con, f"sms:{rowid}", "sms", received, sender, "", body, "sms").items():
+        ref = _ref(guid, rowid)
+        if not _known(con, rowid, received, body) and capture(con, ref, "sms", received, sender, "", body, "sms"):
+            for k, v in process(con, ref, "sms", received, sender, "", body, "sms").items():
                 stats[k] = stats.get(k, 0) + v
         if stats["scanned"] % 500 == 0:
             set_state(con, "sms_last_rowid", maxid)

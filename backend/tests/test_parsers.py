@@ -188,10 +188,11 @@ def test_other_card_alerts(sender, text, amount, card, merchant):
 
 
 def test_unknown_sms_sender_is_routed_by_content():
-    from finboard.sources.sms import MONEYISH, SENDERS
+    from finboard.sources.sms import SENDERS, _sender
     import re as _re
-    assert MONEYISH.search("Rs.500.00 debited from a/c **1234 on 05-01-26")
     assert any(_re.search(p, "VM-HDFCBK-S") for p, _ in SENDERS)
+    sender, body = _sender("JD-ACMEBK-S", "Rs.500.00 debited from a/c **1234 on 05-01-26", None)
+    assert body and sender.endswith(".sms>")
 
 
 def test_broker_detection():
@@ -262,3 +263,29 @@ def test_labelled_table_alerts(subject, body, expect):
     from finboard.core.parsers import txn_ref
     r = parse_alert("alerts@axis.bank.in", subject, body, NOW)[0]
     assert (r["account"], r["direction"], r["amount"], r["ts"], txn_ref(r["raw"])) == expect
+
+
+@pytest.mark.parametrize("merchant,core", [
+    ("Paid via CRED", "UPICC/MOB/600000000001/JANE DOE/Paid via CRED"),      # UPI on credit card through a payments app
+    ("CRED", "Spent INR 450 on Credit Card XX1234 at CRED"),                    # card purchase paid via the app
+    ("Payzapp", "Card payment at MERCHANT via payzapp"),                         # another app's wording
+])
+def test_card_debit_is_never_card_payment(merchant, core):
+    k, _ = categorize("debit", merchant, core, account_type="card")
+    assert k != "card_payment"
+
+
+def test_card_payment_still_recognised_on_bank_debit_and_card_credit():
+    assert categorize("debit", "CRED Club", "UPI/P2M/600000000001/CRED Club", account_type="bank")[0] == "card_payment"
+    assert categorize("credit", "Card payment", "credit card payment received", account_type="card")[0] == "card_payment"
+
+
+def test_mf_content_router_is_linear_on_long_mails():
+    """MF_TXN must be anchored: unanchored .* lookaheads are quadratic and stalled replay on 35k-char registrar mails."""
+    import time
+    from finboard.core.parsers.investing import MF_TXN
+    long_mail = ("Dear investor, your statement for folio is attached. " * 50 + "word " * 8000)    # ~40k chars, no NAV/scheme
+    t = time.perf_counter()
+    assert not MF_TXN.search(long_mail)
+    assert time.perf_counter() - t < 0.05
+    assert MF_TXN.search("Units allotted in Folio 123 under scheme EXAMPLE FUND at NAV 10")

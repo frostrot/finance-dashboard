@@ -135,7 +135,7 @@ def store(con, rec, source, source_ref, mailbox=None):
             orig, amount = rec["amount"], round(rec["amount"] * rate, 2)
         extra = [(r["kind"], r.get("category"), r["pattern"]) for r in c.get("category_rules", [])]
         k, cat = parsers.categorize(rec["direction"], rec.get("merchant"), rec.get("core") or rec.get("info"),
-                                    extra, c.get("self_patterns", []))
+                                    extra, c.get("self_patterns", []), account_type=rec.get("account_type"))
         acct = c.get("accounts", {}).get("names", {}).get(rec["account"][-4:], rec["account"])
         ref = rec.get("ref") or parsers.txn_ref(rec.get("raw") or rec.get("core") or "")
         # same transaction reported by another channel (email vs SMS).
@@ -143,9 +143,10 @@ def store(con, rec, source, source_ref, mailbox=None):
         if ref and con.execute("SELECT 1 FROM txns WHERE account=? AND ref=? AND direction=?", (acct, ref, rec["direction"])).fetchone():
             return "dupes"
         # key 2 (only when a side has no reference): account + amount + direction within 3 min, or same day if a side
-        # has no time of day. Two rows with DIFFERENT references are never twins.
+        # has no time of day. Two rows with DIFFERENT references are never twins. A payment-app confirmation is
+        # provisional and never a twin: the issuer's own row is stored and resolve (dedupe_statements) drops the app's.
         twin = con.execute("""SELECT id FROM txns WHERE account=? AND amount=? AND direction=? AND source<>?
-                              AND (ref IS NULL OR ? IS NULL)
+                              AND (ref IS NULL OR ? IS NULL) AND COALESCE(merchant,'') NOT LIKE 'Card payment via %'
                               AND (ABS(julianday(ts)-julianday(?)) <= 0.0021 OR (substr(ts,1,10)=substr(?,1,10)
                                    AND (ts LIKE '%T00:00:00' OR ? LIKE '%T00:00:00')))""",
                            (acct, amount, rec["direction"], source, ref, rec["ts"], rec["ts"], rec["ts"])).fetchone()
@@ -263,11 +264,12 @@ def recategorize(con):
     """Re-apply categorisation to every transaction, so rule edits in config.json apply to history too."""
     c = cfg()
     extra = [(r["kind"], r.get("category"), r["pattern"]) for r in c.get("category_rules", [])]
-    rows = con.execute("SELECT id, account, direction, merchant, raw, kind, category FROM txns").fetchall()
+    rows = con.execute("SELECT id, account, account_type, direction, merchant, raw, kind, category FROM txns").fetchall()
     n = 0
     for r in rows:
         core = parsers.trim_core(r["raw"])
-        k, cat = parsers.categorize(r["direction"], r["merchant"], core, extra, c.get("self_patterns", []))
+        k, cat = parsers.categorize(r["direction"], r["merchant"], core, extra, c.get("self_patterns", []),
+                                    account_type=r["account_type"])
         if k == "income" and r["direction"] == "credit" and re.search(r"\bCC\b|card", r["account"] or "", re.I):
             # a credit card never receives income: a non-payment credit is a refund or an EMI conversion
             # (the purchase is reversed and re-billed as monthly principal instalments, so it must net out)
@@ -318,6 +320,13 @@ def dedupe_by_ref(con):
 def dedupe_statements(con):
     """A card/bank statement line that duplicates an SMS/email alert (same account, same amount, within 3 days) is
     removed; alerts carry the exact time and a cleaner merchant. Statement lines with no alert (deleted mail) stay."""
+    # a card payment confirmed by a payment app is provisional: once the issuer reports the same payment (alert or
+    # statement line, same card + amount within 3 days) the issuer's row is kept and the app's row goes
+    via = con.execute("""SELECT v.id FROM txns v WHERE v.merchant LIKE 'Card payment via %' AND v.direction='credit' AND EXISTS (
+                           SELECT 1 FROM txns b WHERE b.id<>v.id AND b.account=v.account AND b.direction='credit'
+                           AND b.amount=v.amount AND COALESCE(b.merchant,'') NOT LIKE 'Card payment via %'
+                           AND ABS(julianday(substr(b.ts,1,10)) - julianday(substr(v.ts,1,10))) <= 3)""").fetchall()
+    con.executemany("DELETE FROM txns WHERE id=?", [(r["id"],) for r in via])
     rows = con.execute("""SELECT s.id FROM txns s WHERE s.source='statement' AND EXISTS (
                             SELECT 1 FROM txns a WHERE a.source IN ('sms','gmail') AND a.account=s.account
                             AND a.amount=s.amount AND a.direction=s.direction

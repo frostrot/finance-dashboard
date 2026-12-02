@@ -8,8 +8,17 @@ Follow README.md "Setup". Key commands:
 - one pipeline cycle: `.venv/bin/python -m finboard tick`
 - API + UI (foreground): `.venv/bin/python -m finboard.api.server` → http://127.0.0.1:8765
 - services: `scripts/install-services.sh` (re-run after code changes to restart them)
-- UI check: `cd automation && node tools/console-errors.mjs http://127.0.0.1:8765/` (silent = clean) and
-  `node tools/screenshot.mjs http://127.0.0.1:8765/ /tmp/ui.png [tab] [dark]`
+- UI build: `cd frontend && npm ci && npm run build` (writes `frontend/dist`, which the server then serves instead of
+  `frontend/legacy`: a cut-over step; to verify without switching the live UI, build with `--outDir` elsewhere and use
+  `npx vite preview`). Dev: `npm run dev` → :5173, proxies /api to :8765. Tests: `npm test`.
+- UI typecheck: `cd frontend && npm run typecheck`
+- UI check: `cd automation && node tools/console-errors.mjs http://127.0.0.1:8765/` (visits every page; silent = clean) and
+  `node tools/screenshot.mjs http://127.0.0.1:8765/ /tmp/ui.png [tab|/route] [dark]` (`VIEWPORT=390x844` for phone).
+  Add `?data=mock` to the URL for synthetic data in screenshots.
+- UI design rules (tokens, motion, IA, components): docs/DESIGN.md. Views get data only via `frontend/src/api/`.
+- API types: the UI imports `frontend/src/api/types.gen.ts`, generated from `backend/finboard/api/schemas.py`
+  (`.venv/bin/python -m finboard.api.schemas > frontend/src/api/types.gen.ts`). After changing a response model,
+  regenerate, then `cd frontend && npm run typecheck && npm run validate:mock`.
 
 ## Hard rules
 - **Never commit personal data.** No real messages, account/card numbers, names, PANs or emails in code, tests or

@@ -1,102 +1,617 @@
-"""Local dashboard server: http://127.0.0.1:8765  (bound to localhost only)."""
-from ..core.config import load_config
+"""Local dashboard API and SPA host: http://127.0.0.1:8765 (bound to localhost only).
+
+The contract is documented in docs/API.md. Every endpoint is a GET returning JSON; errors are
+{"error": "..."} with HTTP 400 (bad parameter) or 404 (unknown resource). Money is INR (rupees, float).
+"""
 import datetime as dt
-import json
-from .. import pipeline
 import threading
 import time
 
 from flask import Flask, jsonify, request, send_from_directory
 
-from ..analytics import cashflow
-
-from ..analytics import portfolio
-from ..core.db import ROOT, connect, get_state
+from ..analytics import cashflow, frame, goals, hierarchy, investments, portfolio, recurring, store, summary
+from ..analytics.accounts import accounts, liabilities
+from ..analytics.periods import add_months, month_keys, resolve as resolve_period
+from ..analytics.taxonomy import RAIL_LABELS, Taxonomy, settings as load_settings
+from . import rules, schemas
+from ..core import db as v2db
+from ..core.config import ROOT, load_config
 
 app = Flask(__name__, static_folder=None)
-WEB = ROOT / "frontend"
-_cache = {"t": 0, "data": None, "hist": None, "hist_t": 0}
+# The built React bundle (`npm run build` in frontend/). Without a build, frontend/legacy is served if present.
+DIST = ROOT / "frontend" / "dist"
+LEGACY = ROOT / "frontend" / "legacy"
+
+_cache = {}
 _lock = threading.Lock()
+PORTFOLIO_TTL, HISTORY_TTL = 30, 1800
+
+
+class BadRequest(ValueError):
+    pass
+
+
+def port():
+    import os
+    return int(os.environ.get("FIN_PORT", 8765))
+
+
+def _plain_connect():
+    """A plain connection to the configured database file. No DDL runs here: the schema owner creates the schema."""
+    import sqlite3
+    con = sqlite3.connect(v2db.DB_PATH, timeout=30, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+connect = _plain_connect
+
+
+def schema_version(con):
+    return con.execute("PRAGMA user_version").fetchone()[0]
+
+
+# Endpoints that work on any database (the legacy UI's /api/all needs the v2 schema; see legacy_all()).
+SCHEMA_FREE = {"/api/health", "/api/all"}
+
+
+@app.before_request
+def guard():
+    """Only this machine may talk to the dashboard: the Host header must name the loopback address and our port, which
+    also defeats DNS rebinding. No CORS headers are ever sent, so other origins cannot read responses."""
+    p = port()
+    if request.host not in (f"127.0.0.1:{p}", f"localhost:{p}"):
+        return jsonify({"error": "forbidden host"}), 400
+    if request.method not in ("GET", "HEAD"):
+        # writes: a cross-site page can send a "simple" POST (form or text/plain) without a preflight, so require a JSON
+        # body and our own Origin; no CORS headers are ever sent, so nothing else can read or preflight past this
+        if request.mimetype != "application/json":
+            return jsonify({"error": "Content-Type must be application/json"}), 415
+        if request.headers.get("Origin") not in (f"http://127.0.0.1:{p}", f"http://localhost:{p}"):
+            return jsonify({"error": "forbidden origin"}), 403
+    if request.path.startswith("/api/") and request.path not in SCHEMA_FREE:
+        missing = store.missing(connect())
+        if missing:
+            return jsonify({"error": "schema unavailable", "missing": missing,
+                            "hint": "this endpoint needs the v3 database (docs/SCHEMA.md); the v2 database only serves /api/all"}), 503
 
 
 def _clean(o):
     if isinstance(o, float) and (o != o or o in (float("inf"), float("-inf"))):
         return None
     if isinstance(o, dict):
-        return {k: _clean(v) for k, v in o.items()}
-    if isinstance(o, list):
+        return {str(k): _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple, set)):
         return [_clean(v) for v in o]
     if isinstance(o, (dt.date, dt.datetime)):
         return o.isoformat()
     return o
 
 
-def build():
-    con = connect()
-    p = portfolio.compute(con)
-    cf = cashflow.compute(con)
-    now = time.time()
-    if _cache["hist"] is None or now - _cache["hist_t"] > 1800:
-        _cache["hist"] = portfolio.history(con, step_days=7)
-        _cache["hist_t"] = now
-    hist = list(_cache["hist"])
-    if hist:   # make the last point live
-        hist[-1] = {**hist[-1], "date": dt.date.today().isoformat(), "value": p["investments"], "invested": p["invested"],
+def ok(o):
+    return jsonify(_clean(o))
+
+
+@app.errorhandler(BadRequest)
+@app.errorhandler(ValueError)
+def bad_request(e):
+    return jsonify({"error": str(e)}), 400
+
+
+def today():
+    return dt.date.today()
+
+
+def cached(key, ttl, fn):
+    with _lock:
+        hit = _cache.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+    val = fn()
+    with _lock:
+        _cache[key] = (time.time(), val)
+    return val
+
+
+def get_portfolio(con):
+    """The valuation engine's snapshot, cached per ledger version (and for at most 30 s, for live prices)."""
+    return cached(("portfolio", store.ledger_version(con)), PORTFOLIO_TTL, lambda: portfolio.compute(con, today=today()))
+
+
+class Ctx:
+    """Per-request context: connection, settings, taxonomy and the household switch (include_family=1, RULINGS C18)."""
+
+    def __init__(self):
+        self.con = connect()
+        self.s = load_settings()
+        self.tax = Taxonomy(self.s)
+        self.t = today()
+        self.fam = request.args.get("include_family") in ("1", "true")
+
+    def rows(self, start=None, end=None):
+        return frame.load(self.con, self.tax, start, end, self.fam)
+
+    def accounts(self):
+        return accounts(self.con, self.t, self.s, self.fam)
+
+    def streams(self):
+        """Recurring streams from the materialised table (C24); computed on the fly only before the first run."""
+        led = self.rows(add_months(self.t, -25), self.t)
+        rows = store.recurring_streams(self.con)
+        if rows:
+            return recurring.from_rows(rows, led), True
+        return recurring.detect(led, self.s, self.t), False
+
+
+def arg_list(name, default, allowed=None):
+    raw = request.args.get(name)
+    vals = [v.strip() for v in raw.split(",") if v.strip()] if raw is not None else list(default)
+    if allowed is not None:
+        bad = [v for v in vals if v not in allowed]
+        if bad:
+            raise BadRequest(f"`{name}` accepts {', '.join(allowed)}; got {', '.join(bad)}")
+    return vals
+
+
+def arg_int(name, default, lo, hi):
+    try:
+        v = int(request.args.get(name, default))
+    except ValueError:
+        raise BadRequest(f"`{name}` must be an integer")
+    return max(lo, min(v, hi))
+
+
+def period_arg(c):
+    first = store.txn_span(c.con)[0]
+    a = request.args
+    return resolve_period(a.get("period"), a.get("from"), a.get("to"), c.t,
+                          dt.date.fromisoformat(first[:10]) if first else None)
+
+
+TREE_FILTERS = ("account", "account_type", "rail", "group", "category", "merchant", "q", "min", "max")
+
+
+def tree_filters():
+    return frame.clean_filters({k: request.args.get(k) for k in TREE_FILTERS})
+
+
+def respond(model, data):
+    """Validate against the response schema (api/schemas.py) in debug/test mode, then serialise."""
+    if app.config.get("VALIDATE_RESPONSES"):
+        schemas.validate(model, _clean(data))
+    return ok(data)
+
+
+# ---------------------------------------------------------------- meta
+@app.get("/api/health")
+def api_health():
+    return ok({"ok": True})
+
+
+@app.get("/api/version")
+def api_version():
+    """Cheap poll target (RULINGS C4): refetch when `ledger_version` changes. `oldest_feed` is the feed with the worst
+    lag relative to its own cadence; a feed that never reported is the oldest (N8)."""
+    c = Ctx()
+    feeds = store.feed_state(c.con)
+    o = store.oldest_feed(feeds)
+    return respond("Version", {"ledger_version": store.ledger_version(c.con), "feeds": feeds, "oldest_feed": o,
+                               "oldest_feed_at": feeds[o]["at"] if o else None,
+                               "generated": dt.datetime.now().isoformat(timespec="seconds")})
+
+
+@app.get("/api/all")
+def api_all():
+    """TEMPORARY (RULINGS C21): the legacy UI's single payload, computed by the v2 analytics on a v2 database.
+    Delete with analytics/legacy_v2 at the UI cut-over."""
+    if schema_version(connect()) == 3:
+        return jsonify({"error": "legacy endpoint: this is a v3 database, use the endpoints in docs/API.md"}), 410
+    return ok(cached("legacy_all", PORTFOLIO_TTL, legacy_all))
+
+
+def legacy_all():
+    import json as _json
+    from .. import pipeline
+    from ..analytics.legacy_v2 import cashflow as v2cash, portfolio as v2port
+    con = v2db.connect()
+    p = v2port.compute(con)
+    cf = v2cash.compute(con)
+    hist = list(cached("legacy_hist", HISTORY_TTL, lambda: v2port.history(con, step_days=7)))
+    if hist:
+        hist[-1] = {**hist[-1], "date": today().isoformat(), "value": p["investments"], "invested": p["invested"],
                     "classes": {c["class"]: c["value"] for c in p["classes"]}}
     runs = [dict(r) for r in con.execute(
         "SELECT job, MAX(finished) finished, ok FROM runs r WHERE id IN (SELECT MAX(id) FROM runs GROUP BY job) GROUP BY job")]
     fails = [dict(r) for r in con.execute(
         "SELECT job, finished, substr(detail,1,600) detail FROM runs WHERE ok=0 ORDER BY id DESC LIMIT 5")]
     unparsed = [dict(r) for r in con.execute("SELECT received, sender, subject, snippet FROM unparsed ORDER BY received DESC LIMIT 40")]
-    recon = json.loads(get_state(con, "reconciliation", "null") or "null")
-    price_age = con.execute("SELECT MAX(date) d FROM prices").fetchone()["d"]
+    rec = con.execute("SELECT v FROM state WHERE k='reconciliation'").fetchone()
     health = {
         "runs": runs, "failures": fails, "unparsed": unparsed,
         "unparsed_count": con.execute("SELECT COUNT(*) n FROM unparsed").fetchone()["n"],
-        "gmail_last_sync": get_state(con, "gmail_last_sync"), "gmail_configured": bool(load_config()["gmail"].get("user")),
-        "reconciliation": recon, "latest_price_date": price_age,
+        "gmail_last_sync": v2db.get_state(con, "gmail_last_sync"), "gmail_configured": bool((load_config().get("gmail") or {}).get("user")),
+        "reconciliation": _json.loads(rec["v"]) if rec else None,
+        "latest_price_date": con.execute("SELECT MAX(date) d FROM prices").fetchone()["d"],
         "trade_sources": [dict(r) for r in con.execute("SELECT source, COUNT(*) n, MAX(date) last FROM trades GROUP BY source")],
         "coverage": pipeline.coverage(con), "documents": pipeline.documents(con),
     }
-    return _clean({"portfolio": p, "cashflow": cf, "history": hist, "health": health,
-                   "generated": dt.datetime.now().isoformat(timespec="seconds")})
+    return {"portfolio": p, "cashflow": cf, "history": hist, "health": health,
+            "generated": dt.datetime.now().isoformat(timespec="seconds")}
 
 
-@app.after_request
-def cors(resp):
-    """Allow a separately served frontend on localhost (e.g. `python -m http.server` in frontend/)."""
-    origin = request.headers.get("Origin", "")
-    if origin.startswith(("http://127.0.0.1", "http://localhost")):
-        resp.headers["Access-Control-Allow-Origin"] = origin
+@app.get("/api/meta")
+def api_meta():
+    """Dimensions for filter UIs: taxonomy, rails, accounts, months with completeness, asset classes, settings."""
+    c = Ctx()
+    span = store.txn_span(c.con)
+    months = month_keys(dt.date.fromisoformat(span[0][:10]), c.t) if span[0] else []
+    status = cashflow.completeness(c.con, months, c.t, c.fam)
+    counts, accts = {}, {}
+    for r in c.rows():
+        counts[r["month"]] = counts.get(r["month"], 0) + 1
+        a = accts.setdefault(r["account_key"], {"key": r["account_key"], "label": r["account"],
+                                                "account_type": r["account_type"], "owner": r.get("owner"),
+                                                "first": r["ts"][:10], "rows": 0})
+        a["last"] = r["ts"][:10]
+        a["rows"] += 1
+    p = get_portfolio(c.con)
+    return respond("Meta", {
+        "today": c.t.isoformat(), "taxonomy": c.tax.describe(),
+        "rails": [{"key": k, "label": v} for k, v in RAIL_LABELS.items()],
+        "kinds": ["spend", "income", "refund", "received_back", "family_in", "investment", "redemption", "card_payment", "transfer"],
+        "accounts": sorted(accts.values(), key=lambda a: (a["account_type"], a["label"])),
+        "months": [{"month": m, "rows": counts.get(m, 0), **status[m]} for m in months],
+        "asset_classes": [x["class"] for x in p["classes"]],
+        "platforms": sorted({(h["platform_key"] or h["platform"], h["platform"]) for h in p["holdings"]}),
+        "periods": ["this_month", "last_month", "3m", "6m", "12m", "24m", "ytd", "fy", "last_fy", "all", "YYYY-MM", "YYYY", "FYyy-yy"],
+        "settings": {k: c.s[k] for k in ("essential_groups", "emergency_fund_months", "burn_months", "rebalance_band",
+                                         "card_due_days", "target_allocation", "monthly_budget")}})
+
+
+# ---------------------------------------------------------------- overview
+@app.get("/api/overview")
+def api_overview():
+    """Default landing summary: net worth, headline metrics with formulas, this month, movers, attention."""
+    c = Ctx()
+    start = add_months(c.t.replace(day=1), -13)
+    rows = c.rows(start, c.t)
+    series = cashflow.monthly(c.con, rows, c.s, start, c.t, c.t, c.fam)
+    p = get_portfolio(c.con)
+    accts = c.accounts()
+    streams, _ = c.streams()
+    per = period_arg(c)
+    per_rows = [r for r in rows if per.contains(r["ts"])] if per.start >= start else c.rows(per.start, per.end)
+    metrics = summary.headline(series, p, accts, c.s, recurring.summary(streams), per_rows, c.t)
+    alloc = investments.allocation(p, c.s)
+    liab = liabilities(c.con, c.s, streams, c.t, c.fam)
+    sip = investments.sips(c.con, c.t)
+    past = store.networth_daily(c.con, (c.t - dt.timedelta(days=30)).isoformat())
+    m30 = past[0] if past else None
+    return respond("Overview", {
+        "asof": p["asof"], "period": per.to_json(),
+        "net_worth": {"value": p["net_worth"], "investments": p["investments"], "cash": p["cash"],
+                      "card_outstanding": p["card_due"], "invested": p["invested"], "gain": p["gain"], "xirr": p["xirr"],
+                      "day_change": p["day_change"],
+                      "investments_30d_ago": m30["invested_value_p"] / 100 if m30 else None,
+                      "investments_change_30d": (p["investments"] - m30["invested_value_p"] / 100) if m30 else None,
+                      "contributions_30d": (p["invested"] - m30["cost_p"] / 100) if m30 else None},
+        "metrics": metrics,
+        "this_month": summary.this_month(series, c.t),
+        "series": series[-13:],
+        "allocation": [{k: r[k] for k in ("class", "value", "pct", "target", "drift")} for r in alloc["rows"]],
+        "movers": summary.movers(rows, c.t),
+        "upcoming": recurring.upcoming(streams, c.t, 14),
+        "attention": summary.attention(p, alloc, liab, sip, streams, series, summary.unusual(rows, c.t), metrics, accts, c.t),
+        "insights": p["insights"],
+    })
+
+
+# ---------------------------------------------------------------- net worth
+@app.get("/api/networth")
+def api_networth():
+    c = Ctx()
+    p = get_portfolio(c.con)
+    return respond("NetworthTree", investments.networth_tree(c.con, p, c.accounts(), c.s, history_points(c), c.t))
+
+
+def history_points(c, since="0000", step="week"):
+    """Points from the materialised networth_daily (C24), sampled by `step` (day | week | month)."""
+    rows = store.networth_daily(c.con, since)
+    out = []
+    for i, r in enumerate(rows):
+        d = dt.date.fromisoformat(r["date"])
+        last = i == len(rows) - 1
+        if not last and ((step == "week" and d.weekday() != 6) or
+                         (step == "month" and (d + dt.timedelta(days=1)).day != 1)):
+            continue
+        out.append({"date": r["date"], "value": r["invested_value_p"] / 100, "invested": r["cost_p"] / 100,
+                    "gain": (r["invested_value_p"] - r["cost_p"]) / 100,
+                    "classes": {k: v / 100 for k, v in r["by_class"].items()},
+                    "cash": None if r["cash_p"] is None else r["cash_p"] / 100,
+                    "card_outstanding": None if r["card_outstanding_p"] is None else r["card_outstanding_p"] / 100,
+                    "net_worth": None if r["total_p"] is None else r["total_p"] / 100})
+    return out
+
+
+@app.get("/api/networth/history")
+def api_networth_history():
+    """Investment value vs FIFO cost over time, per class, with cash and net worth where known (materialised daily)."""
+    c = Ctx()
+    step = request.args.get("step", "week")
+    if step not in ("day", "week", "month"):
+        raise BadRequest("`step` accepts day, week, month")
+    pts = history_points(c, request.args.get("from") or "0000", step)
+    return respond("NetworthHistory", {"points": pts, "step": step, "materialized": bool(pts),
+                                       "classes": sorted({k for h in pts for k in h["classes"]})})
+
+
+# ---------------------------------------------------------------- cash flow
+@app.get("/api/cashflow")
+def api_cashflow():
+    """Monthly income / spend / savings / investing for the period, totals, comparison and an optional split."""
+    c = Ctx()
+    per = period_arg(c)
+    f = tree_filters()
+    rows = frame.apply(c.rows(per.start, per.end), f)
+    series = cashflow.monthly(c.con, rows, c.s, per.start, per.end, c.t, c.fam)
+    out = {"period": per.to_json(), "filters": f, "series": series, "totals": cashflow.window_totals(series),
+           "compare": None, "split": None,
+           "note": "invested/redeemed come from the trade ledger and ignore transaction filters" if f else None}
+    cmp_mode = request.args.get("compare")
+    if cmp_mode:
+        if cmp_mode not in ("prev", "yoy"):
+            raise BadRequest("`compare` accepts prev or yoy")
+        cp = per.compare(cmp_mode)
+        crow = frame.apply(c.rows(cp.start, cp.end), f)
+        out["compare"] = {"mode": cmp_mode, "period": cp.to_json(),
+                          "totals": cashflow.window_totals(cashflow.monthly(c.con, crow, c.s, cp.start, cp.end, c.t, c.fam))}
+    by = request.args.get("split")
+    if by:
+        if by not in ("group", "category", "rail", "account", "merchant"):
+            raise BadRequest("`split` accepts group, category, rail, account, merchant")
+        out["split"] = {"by": by, **cashflow.split(rows, by, per.start, per.end, top=arg_int("top", 8, 1, 30))}
+    return respond("Cashflow", out)
+
+
+def _tree(value_fn, default_levels):
+    c = Ctx()
+    per = period_arg(c)
+    f = tree_filters()
+    levels = arg_list("levels", default_levels, hierarchy.ALLOWED_LEVELS)
+    if not levels or len(set(levels)) != len(levels):
+        raise BadRequest("`levels` must list distinct dimensions")
+    modes = arg_list("compare", ["prev"], ("prev", "yoy", "avg", "none"))
+    rows = frame.apply(c.rows(per.start, per.end), f)
+    compare, info = {}, {}
+    for m in modes:
+        if m in ("prev", "yoy"):
+            cp = per.compare(m)
+            compare[m] = (frame.apply(c.rows(cp.start, cp.end), f), 1.0)
+            info[m] = {**cp.to_json(), "months": None}
+        elif m == "avg":
+            a0, a1 = add_months(per.start.replace(day=1), -6), per.start - dt.timedelta(days=1)
+            st = cashflow.completeness(c.con, month_keys(a0, a1), c.t, c.fam)
+            good = [k for k, v in st.items() if v["status"] == "complete"]
+            if good:
+                base = [r for r in c.rows(a0, a1) if r["month"] in good]
+                compare["avg"] = (frame.apply(base, f), hierarchy.month_equiv(per) / len(good))
+            info["avg"] = {"months": good, "label": f"average of {len(good)} complete months before the period"}
+    budget = None
+    if value_fn is hierarchy.spend_value and c.s["monthly_budget"]:
+        me = hierarchy.month_equiv(per)
+        keys = {r["category"]: r["category_key"] for r in rows}
+        budget = {("category", keys[k]): v * me for k, v in c.s["monthly_budget"].items() if k in keys}
+    tree = hierarchy.build(rows, levels, value_fn, base_filters={**f, "from": per.start.isoformat(), "to": per.end.isoformat()},
+                           compare=compare, top=arg_int("top", 8, 1, 100), budget=budget)
+    return respond("Tree", {"period": per.to_json(), "levels": levels, "filters": f, "compare": info, "tree": tree})
+
+
+@app.get("/api/spending")
+def api_spending():
+    return _tree(hierarchy.spend_value, hierarchy.SPEND_LEVELS)
+
+
+@app.get("/api/income")
+def api_income():
+    return _tree(hierarchy.income_value, hierarchy.INCOME_LEVELS)
+
+
+@app.get("/api/txns")
+def api_txns():
+    """Ledger list with filters, totals and cross-filter facets (every drill-down lands here)."""
+    c = Ctx()
+    a = request.args
+    return respond("TxnList", frame.query(c.con, {k: a.get(k) for k in frame.FILTERS}, limit=a.get("limit", 100),
+                                          offset=a.get("offset", 0), sort=a.get("sort", "ts"), desc=a.get("dir", "desc") != "asc",
+                                          facets=a.get("facets", "1") != "0", tax=c.tax, include_family=c.fam))
+
+
+@app.get("/api/txns/<int:txn_id>")
+def api_txn(txn_id):
+    """One ledger row with the sources behind it ("how was this computed")."""
+    c = Ctx()
+    raw = store.ledger_row(c.con, txn_id)
+    if not raw:
+        return jsonify({"error": "not found"}), 404
+    row = next(r for r in frame.load(c.con, c.tax, raw["ts"][:10], raw["ts"][:10], include_family=True) if r["id"] == txn_id)
+    return respond("TxnDetail", {"txn": frame.public(row), "sources": store.provenance(c.con, "txn", txn_id)})
+
+
+# ---------------------------------------------------------------- investments
+@app.get("/api/investments")
+def api_investments():
+    c = Ctx()
+    return respond("Returns", investments.returns(c.con, get_portfolio(c.con), request.args.get("group_by", "class"), c.t))
+
+
+@app.get("/api/investments/holding")
+def api_holding():
+    c = Ctx()
+    key = request.args.get("instrument")
+    if not key:
+        raise BadRequest("`instrument` (instrument key) is required")
+    h = investments.holding(c.con, get_portfolio(c.con), key, c.t)
+    if not h:
+        return jsonify({"error": "not found"}), 404
+    return respond("Holding", h)
+
+
+@app.get("/api/investments/contributions")
+def api_contributions():
+    c = Ctx()
+    per = period_arg(c)
+    series = {r["date"]: r for r in store.networth_daily(c.con, add_months(per.start, -1).isoformat())}
+    return respond("Contributions", {"period": per.to_json(), "materialized": bool(series),
+                                     **investments.contributions(c.con, get_portfolio(c.con), per.start, per.end, c.t, series or None)})
+
+
+@app.get("/api/investments/sips")
+def api_sips():
+    c = Ctx()
+    return respond("Sips", investments.sips(c.con, c.t))
+
+
+@app.get("/api/investments/allocation")
+def api_allocation():
+    c = Ctx()
+    return respond("Allocation", investments.allocation(get_portfolio(c.con), c.s))
+
+
+@app.get("/api/investments/tax")
+def api_tax():
+    c = Ctx()
+    return respond("Tax", investments.tax(get_portfolio(c.con), c.t))
+
+
+# ---------------------------------------------------------------- recurring, accounts, liabilities, review
+@app.get("/api/goals/fire")
+def api_goal_fire():
+    """FIRE goal from config analytics.goals.fire (404 when no goal is configured). Formulas: analytics/goals.py."""
+    c = Ctx()
+    start = add_months(c.t.replace(day=1), -13)
+    series = cashflow.monthly(c.con, c.rows(start, c.t), c.s, start, c.t, c.t, c.fam)
+    g = goals.fire(get_portfolio(c.con), c.accounts(), series, (c.s.get("goals") or {}).get("fire"), c.t)
+    if g is None:
+        return jsonify({"error": "no FIRE goal configured (config analytics.goals.fire.monthly_passive_income)"}), 404
+    return respond("FireGoal", g)
+
+
+@app.post("/api/rules/category")
+def api_rule_category():
+    """Add a category rule to config.json (see api/rules.py); the resolve that applies it runs asynchronously."""
+    body = request.get_json(silent=True)
+    try:
+        out = rules.add_category_rule(connect(), body)
+    except rules.RuleError as e:
+        return jsonify({"error": str(e)}), 400
+    _cache.clear()
+    return respond("RuleResult", out)
+
+
+@app.get("/api/recurring")
+def api_recurring():
+    c = Ctx()
+    streams, materialized = c.streams()
+    st = request.args.get("status")
+    if st:
+        if st not in ("active", "late", "stopped"):
+            raise BadRequest("`status` accepts active, late, stopped")
+        streams = [x for x in streams if x["status"] == st]
+    return respond("Recurring", {"streams": streams, "summary": recurring.summary(streams), "materialized": materialized,
+                                 "upcoming": recurring.upcoming(streams, c.t, arg_int("days", 35, 1, 120))})
+
+
+@app.get("/api/accounts")
+def api_accounts():
+    c = Ctx()
+    accts = c.accounts()
+    return respond("Accounts", {"accounts": accts, "totals": {
+        "cash": sum(a["balance"] for a in accts if a["account_type"] == "bank"),
+        "cash_stale": sum(a["balance"] for a in accts if a["account_type"] == "bank" and a["stale"]),
+        "card_outstanding": sum(a["balance"] for a in accts if a["account_type"] == "card"),
+        "stale_accounts": sum(1 for a in accts if a["stale"])}})
+
+
+@app.get("/api/liabilities")
+def api_liabilities():
+    c = Ctx()
+    streams, _ = c.streams()
+    return respond("Liabilities", liabilities(c.con, c.s, streams, c.t, c.fam))
+
+
+@app.get("/api/review/uncategorised")
+def api_review():
+    c = Ctx()
+    per = period_arg(c)
+    return respond("Review", {"period": per.to_json(), **summary.uncategorised(c.rows(per.start, per.end), arg_int("top", 25, 1, 200))})
+
+
+@app.get("/api/system")
+def api_system():
+    """Data health: jobs, unparsed, sender coverage, documents, link coverage, kind violations, reconciliation,
+    verify results, month coverage per account, freshness."""
+    c = Ctx()
+    span = store.txn_span(c.con)
+    keys = month_keys(add_months(c.t.replace(day=1), -23), c.t)
+    status = cashflow.completeness(c.con, keys, c.t, c.fam)
+    return respond("System", {**store.health(c.con), "reconciliation": store.reconciliation(c.con),
+                              "verify": store.read_state_json(c.con, "verify"),
+                              "months": [{"month": k, **status[k]} for k in keys],
+                              "feeds": store.feed_state(c.con), "latest_price_date": store.latest_price_date(c.con),
+                              "sms_cursor_reset": store.cursor_reset(c.con),
+                              "ledger": {"first": span[0], "last": span[1], "rows": span[2],
+                                         "version": store.ledger_version(c.con)},
+                              "generated": dt.datetime.now().isoformat(timespec="seconds")})
+
+
+UNBUILT = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>finboard: UI not built</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem">
+<h1>UI not built</h1><p>The API is running on the v3 database, but there is no UI build.</p>
+<p>Run <code>cd frontend &amp;&amp; npm run build</code>, then reload.</p></body></html>"""
+
+
+def _web():
+    """v3 database: the new UI (frontend/dist), or None when it isn't built (RULINGS N1: never the legacy UI on v3).
+    v2 database: the legacy UI, which only needs /api/all."""
+    if schema_version(connect()) == 3:
+        return DIST if (DIST / "index.html").exists() else None
+    return LEGACY if (LEGACY / "index.html").exists() else DIST
+
+
+def _unbuilt():
+    resp = app.response_class(UNBUILT, status=503, mimetype="text/html")
+    resp.headers["Cache-Control"] = "no-cache"
     return resp
-
-
-@app.get("/api/health")
-def api_health():
-    return jsonify({"ok": True})
-
-
-@app.get("/api/all")
-def api_all():
-    with _lock:
-        if _cache["data"] is None or time.time() - _cache["t"] > 30:
-            _cache["data"] = build()
-            _cache["t"] = time.time()
-        return jsonify(_cache["data"])
 
 
 @app.get("/")
 def index():
-    return send_from_directory(WEB, "index.html")
+    web = _web()
+    if web is None:
+        return _unbuilt()
+    resp = send_from_directory(web, "index.html")
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @app.get("/<path:p>")
 def static_files(p):
-    return send_from_directory(WEB, p)
+    web = _web()
+    if p.startswith("api/"):
+        return jsonify({"error": "not found"}), 404
+    if web is None:
+        return _unbuilt()
+    if (web / p).is_file():
+        resp = send_from_directory(web, p)
+        if p.startswith("assets/"):      # content-hashed by Vite: safe to cache forever
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return resp
+    return index()                       # client-side route
 
 
 def main():
-    import os; app.run(host="127.0.0.1", port=int(os.environ.get("FIN_PORT", 8765)), debug=False, threaded=True)
+    app.run(host="127.0.0.1", port=port(), debug=False, threaded=True)
 
 
 if __name__ == "__main__":

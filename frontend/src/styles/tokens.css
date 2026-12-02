@@ -1,0 +1,78 @@
+/* Design tokens. Source of truth: docs/DESIGN.md */
+:root {
+  color-scheme: light;
+  --bg: #f6f3ec;
+  --surface: #fffdf8;
+  --surface-2: #efebe2;
+  --raised: #ffffff;
+  --ink: #1f1d1a;
+  --ink-2: #5e5a52;
+  --ink-3: #8c877c;
+  --line: #e6e0d4;
+  --line-strong: #cfc8b9;
+  --accent: #c4623a;
+  --accent-ink: #a14c28;
+  --accent-soft: #f4e3d8;
+  --up: #2e7d4f;
+  --down: #b5452f;
+  --good: #2e8b57; --warn: #c98a10; --serious: #d0662e; --crit: #c0392b;
+  /* asset-class palette (11 slots, one per class, validated for CVD and contrast; docs/DESIGN.md) */
+  --s1: #3d72c4; --s2: #d06a3c; --s3: #1f9a83; --s4: #d9a21b; --s5: #c7608f; --s6: #5f8f2e;
+  --s7: #7a5bd0; --s8: #8f9a14; --s9: #a0522d; --s10: #4f5fa8; --s11: #c94a4a;
+  --shadow-card: 0 0 0 1px rgba(60, 50, 30, 0.07), 0 1px 2px rgba(60, 50, 30, 0.04), 0 8px 24px -12px rgba(60, 50, 30, 0.10);
+  --shadow-lift: 0 0 0 1px rgba(60, 50, 30, 0.08), 0 2px 4px rgba(60, 50, 30, 0.05), 0 18px 40px -16px rgba(60, 50, 30, 0.22);
+  --shadow-pop: 0 0 0 1px rgba(60, 50, 30, 0.08), 0 24px 60px -12px rgba(40, 30, 10, 0.28);
+  --hero-glow: radial-gradient(1200px 420px at 15% -10%, rgba(196, 98, 58, 0.10), transparent 60%);
+  --scrim: rgba(30, 26, 20, 0.28);
+
+  --font-display: "Fraunces Variable", "Iowan Old Style", Georgia, serif;
+  --font-ui: "Inter Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px; --sp-7: 48px; --sp-8: 64px; --sp-9: 96px;
+  --r-sm: 8px; --r-md: 16px; --r-lg: 24px;
+  --gutter: clamp(16px, 4vw, 40px);
+  --maxw: 1240px;
+
+  --dur-micro: 120ms; --dur-std: 220ms; --dur-page: 360ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #121110; --surface: #1b1a17; --surface-2: #23211d; --raised: #28251f;
+    --ink: #f2eee6; --ink-2: #b0aa9e; --ink-3: #7f796e;
+    --line: #2e2b26; --line-strong: #3f3b34;
+    --accent: #e07a4f; --accent-ink: #f0956c; --accent-soft: #3a2419;
+    --up: #5cc28a; --down: #ee7a66;
+    --good: #5cc28a; --warn: #e0a83a; --serious: #ec8a55; --crit: #f07067;
+    --s1: #5b8ee0; --s2: #e07a48; --s3: #2bb096; --s4: #c08d18; --s5: #d86a98; --s6: #7fae45;
+    --s7: #9b85ec; --s8: #9aa62a; --s9: #b8603e; --s10: #7484d0; --s11: #e46a66;
+    --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 0 0 1px rgba(255, 255, 255, 0.05), 0 12px 32px -16px rgba(0, 0, 0, 0.7);
+    --shadow-lift: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.08), 0 24px 48px -16px rgba(0, 0, 0, 0.8);
+    --shadow-pop: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.08), 0 30px 80px -10px rgba(0, 0, 0, 0.85);
+    --hero-glow: radial-gradient(1200px 460px at 15% -10%, rgba(224, 122, 79, 0.14), transparent 60%);
+    --scrim: rgba(0, 0, 0, 0.55);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #121110; --surface: #1b1a17; --surface-2: #23211d; --raised: #28251f;
+  --ink: #f2eee6; --ink-2: #b0aa9e; --ink-3: #7f796e;
+  --line: #2e2b26; --line-strong: #3f3b34;
+  --accent: #e07a4f; --accent-ink: #f0956c; --accent-soft: #3a2419;
+  --up: #5cc28a; --down: #ee7a66;
+  --good: #5cc28a; --warn: #e0a83a; --serious: #ec8a55; --crit: #f07067;
+  --s1: #5b8ee0; --s2: #e07a48; --s3: #2bb096; --s4: #c08d18; --s5: #d86a98; --s6: #7fae45;
+  --s7: #9b85ec; --s8: #9aa62a; --s9: #b8603e; --s10: #7484d0; --s11: #e46a66;
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 0 0 1px rgba(255, 255, 255, 0.05), 0 12px 32px -16px rgba(0, 0, 0, 0.7);
+  --shadow-lift: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.08), 0 24px 48px -16px rgba(0, 0, 0, 0.8);
+  --shadow-pop: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.08), 0 30px 80px -10px rgba(0, 0, 0, 0.85);
+  --hero-glow: radial-gradient(1200px 460px at 15% -10%, rgba(224, 122, 79, 0.14), transparent 60%);
+  --scrim: rgba(0, 0, 0, 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur-micro: 0ms; --dur-std: 0ms; --dur-page: 0ms; }
+}

@@ -13,12 +13,13 @@ jobs:
   rescan    re-classify the last N days of Gmail, label + capture what was missed: python -m finboard rescan 90
   tick      live + mail + sms + organize + inbox + resolve + snapshot  (what the scheduler runs)
   nightly   history + tick
+  watch     real-time: new SMS within seconds, new Gmail within ~30 s (launchd: always on; tick stays as fallback)
 """
 import datetime as dt
 import sys
 import traceback
 
-from .analytics import portfolio
+from .analytics.legacy_v2 import portfolio   # TEMPORARY v2 analytics until cut-over (RULINGS C11)
 
 from .sources import prices
 
@@ -33,7 +34,20 @@ def _log(con, job, ok, detail, started):
     con.commit()
 
 
+# jobs that read-modify-write the ledger. Not "live"/"history": they are network-bound (up to minutes) and only upsert
+# independent price rows, so holding the lock would stall the real-time watcher for nothing.
+INGEST = {"mail", "inbox", "reparse", "sms", "organize", "rescan", "resolve", "replay", "seed", "snapshot"}
+
+
 def job(name):
+    if name in INGEST:                       # shared with the real-time watcher: one writer at a time
+        from .core.lock import pipeline_lock
+        with pipeline_lock():
+            return _job(name)
+    return _job(name)
+
+
+def _job(name):
     con = connect()
     started = dt.datetime.now().isoformat(timespec="seconds")
     try:
@@ -85,6 +99,9 @@ def job(name):
 
 def main():
     name = sys.argv[1] if len(sys.argv) > 1 else "tick"
+    if name == "watch":
+        from .watch import run_forever
+        return run_forever()
     plan = {"tick": ["live", "mail", "sms", "organize", "inbox", "resolve", "snapshot"],
             "nightly": ["history", "live", "mail", "sms", "organize", "inbox", "resolve", "snapshot"]}.get(name, [name])
     for j in plan:

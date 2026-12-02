@@ -1,0 +1,493 @@
+"""Trade ledger, recomputed from facts every resolve (precedence: docs/ARCHITECTURE.md):
+
+  1. seed sheet rows                       (optional bootstrap; documents below override it)
+  2. trade alerts                          (broker / crypto mails with a price, NPS contributions)
+  3. evidence                              (CDSL demat movements, MF allotments, RTA statements): match, correct, add
+  4. authoritative documents               (exchange alerts, tradebooks, MF registrar CAS: v3/authority.py)
+  5. depository holdings                   (stocks corrected to the latest CDSL/NSDL statement)
+  -- cash classification runs here (cash.classify needs these trades) --
+  6. SIP inference from bank debits, 7. EPF, 8. confirmed balances (config), 9. bank-only investments (config)
+  10. platform fallback (config platforms/default_platform) for trades with no platform account
+
+Every trade carries trade_source rows (which document line / message / evidence / txn made or changed it)."""
+import datetime as dt
+import json
+import re
+
+from . import entities as E
+from . import ids
+from .entities import P
+from .market import SymbolMap, price_on, resolve_mf, split_events
+
+D = dt.date.fromisoformat
+
+
+def _source(con, raw_message_id=None, document_id=None, manual_entry_id=None, txn_id=None, line=None, rule=None):
+    txn_uid = con.execute("SELECT uid FROM txn WHERE id=?", (txn_id,)).fetchone()[0] if txn_id is not None else None
+    if raw_message_id is None and document_id is None and manual_entry_id is None and txn_uid is None and rule is None:
+        rule = "derived"
+    return ids.source(con, raw_message_id, document_id, line, manual_entry_id, txn_uid, rule)
+
+
+def add(con, iid, date, typ, units, price, amount_p, origin, platform=None, estimated=0, note=None, role="created", **source):
+    """New trade. uid = hash(origin, creating source key, instrument key, type): corrections by later documents
+    (units, price, date) keep it."""
+    cls, ikey = con.execute("SELECT asset_class, key FROM instrument WHERE id=?", (iid,)).fetchone()
+    aid = E.platform_account(con, platform, cls) if platform else None
+    sid, skey = _source(con, **source)
+    u = ids.uid("trade", origin, skey, ikey, typ)
+    tid = ids.as_int(u)
+    con.execute("""INSERT INTO trade(id, uid, account_id, instrument_id, date, type, units, price, amount_p, origin, estimated, note)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (tid, u, aid, iid, date, typ, units, price, int(round(amount_p or 0)), origin, estimated, note))
+    con.execute("INSERT OR IGNORE INTO trade_source(trade_id, source_id, role) VALUES(?,?,?)", (tid, sid, role))
+    return tid
+
+
+def tsrc(con, tid, role, **source):
+    sid, _ = _source(con, **source)
+    con.execute("INSERT OR IGNORE INTO trade_source(trade_id, source_id, role) VALUES(?,?,?)", (tid, sid, role))
+
+
+def ev_src(ev):
+    return {"raw_message_id": ev["raw_message_id"], "document_id": ev["document_id"]}
+
+
+def held(con, iid, date=None):
+    q = "SELECT COALESCE(SUM(CASE WHEN type='Sell' THEN -units WHEN type='Interest' THEN 0 ELSE units END),0) FROM trade WHERE instrument_id=?"
+    return con.execute(q + (" AND date<=?" if date else ""), (iid, date) if date else (iid,)).fetchone()[0]
+
+
+# ---------------------------------------------------------------- 1. seed sheet
+def seed(con):
+    n = 0
+    for d in con.execute("SELECT id, payload FROM document WHERE kind='seed_sheet' ORDER BY id").fetchall():
+        for r in json.loads(d["payload"])["rows"]:
+            iid = E.instrument(con, r["asset"], r["asset_class"])
+            add(con, iid, r["date"], r["type"], r["units"], r["price"], P(r["amount"]), "seed", r.get("platform"),
+                document_id=d["id"], line=r.get("row"))
+            n += 1
+    return n
+
+
+# ---------------------------------------------------------------- 2. trade alerts
+def alert_trades(con):
+    n = 0
+    for ev in con.execute("SELECT * FROM evidence WHERE kind IN ('trade','nps') ORDER BY date, id").fetchall():
+        iid = E.instrument(con, ev["instrument_hint"], ev["asset_class"])
+        units, price, amount_p = ev["units"], ev["nav"], ev["amount_p"]
+        if ev["kind"] == "trade":
+            if price is None and not amount_p:
+                price = price_on(con, iid, ev["date"])
+                amount_p = P(price * units) if price else 0
+            dup = con.execute("""SELECT id FROM trade WHERE instrument_id=? AND type=? AND ABS(julianday(date)-julianday(?))<=4
+                                 AND ABS(units-?) < 0.01 AND id NOT IN (SELECT ts.trade_id FROM trade_source ts JOIN source so ON so.id=ts.source_id
+                                 WHERE so.raw_message_id = ?)""",
+                              (iid, ev["direction"], ev["date"], units, ev["raw_message_id"])).fetchone()
+        else:
+            dup = con.execute("""SELECT t.id FROM trade t JOIN trade_source s ON s.trade_id=t.id JOIN source so ON so.id=s.source_id
+                                 WHERE so.raw_message_id=? AND t.instrument_id=?
+                                 AND t.units=? AND t.amount_p=?""", (ev["raw_message_id"], iid, units, amount_p)).fetchone()
+        if dup:
+            tsrc(con, dup[0], "matched", **ev_src(ev))
+            con.execute("UPDATE evidence SET status='duplicate', instrument_id=? WHERE id=?", (iid, ev["id"]))
+            continue
+        add(con, iid, ev["date"], ev["direction"], units, price, amount_p or 0, "alert", ev["platform"], **ev_src(ev))
+        con.execute("UPDATE evidence SET status='added', instrument_id=? WHERE id=?", (iid, ev["id"]))
+        n += 1
+    return n
+
+
+# ---------------------------------------------------------------- 3. evidence (demat movements, MF allotments)
+def evidence(con):
+    stats = {}
+    con.execute("UPDATE evidence SET status=NULL, note=NULL WHERE kind IN ('demat','mf')")
+    pending = [dict(r) for r in con.execute("SELECT * FROM evidence WHERE kind IN ('demat','mf') ORDER BY date, id")]
+    used = set()
+
+    def mark(ev, status, ids=(), note=None, iid=None, role="matched"):
+        con.execute("UPDATE evidence SET status=?, note=?, instrument_id=COALESCE(?, instrument_id) WHERE id=?", (status, note, iid, ev["id"]))
+        for t in ids:
+            tsrc(con, t, role, **ev_src(ev))
+        used.update(ids)
+        stats[status] = stats.get(status, 0) + 1
+
+    def add_ev(ev, iid, typ, units, price, amount, note):
+        tid = add(con, iid, ev["date"], typ, units, price, P(amount), "evidence", ev.get("platform"), **ev_src(ev))
+        used.add(tid)
+        con.execute("UPDATE evidence SET status='added', note=?, instrument_id=? WHERE id=?", (note, iid, ev["id"]))
+        stats["added"] = stats.get("added", 0) + 1
+
+    demat = [e for e in pending if e["kind"] == "demat"]
+    smap = SymbolMap(con) if demat else None
+    for ev in demat:
+        name = smap.resolve(ev["isin"], ev["instrument_hint"])
+        ev["iid"] = None
+        if name:
+            ev["iid"] = E.find_instrument(con, name) or E.instrument(con, name, "Stocks", isin=ev["isin"])
+    for a in demat:                                            # moves between own demat accounts
+        if a.get("_done") or not a["iid"]:
+            continue
+        for b in demat:
+            if b is a or b.get("_done") or b["iid"] != a["iid"] or b["demat"] == a["demat"]:
+                continue
+            if a["direction"] != b["direction"] and abs(a["units"] - b["units"]) < 1e-6 and abs((D(a["date"]) - D(b["date"])).days) <= 7:
+                for x in (a, b):
+                    mark(x, "transfer", note="moved between own demat accounts", iid=x["iid"])
+                a["_done"] = b["_done"] = True
+                break
+    by_day = {}
+    for ev in demat:
+        if not ev.get("_done") and ev["iid"]:
+            by_day.setdefault((ev["iid"], ev["date"], ev["demat"] or ""), []).append(ev)
+    for (iid, date, _), evs in sorted(by_day.items(), key=lambda x: (x[0][1], x[0][0], x[0][2])):
+        isins = {e["isin"] for e in evs}
+        net = sum(e["units"] if e["direction"] == "credit" else -e["units"] for e in evs)
+        lo, hi = (D(date) - dt.timedelta(days=10)).isoformat(), (D(date) + dt.timedelta(days=10)).isoformat()
+        ca = [r[0] for r in con.execute("SELECT id FROM trade WHERE instrument_id=? AND type IN ('Split','Bonus') AND date BETWEEN ? AND ?", (iid, lo, hi))]
+        near_split = any(abs((s - D(date)).days) <= 10 for s in split_events(con, iid))
+        w0, w1 = (D(date) - dt.timedelta(days=6)).isoformat(), (D(date) + dt.timedelta(days=2)).isoformat()
+        has_trades = con.execute("SELECT 1 FROM trade WHERE instrument_id=? AND type IN ('Buy','SIP','Sell') AND date BETWEEN ? AND ?", (iid, w0, w1)).fetchone()
+        if len(isins) > 1 or ca or (near_split and not has_trades and all(e["direction"] == "credit" for e in evs)):
+            if ca:
+                for e in evs:
+                    mark(e, "corporate", ca, "split/bonus already in ledger", iid)
+            elif net > 0:
+                typ = "Bonus" if len(isins) == 1 else "Split"
+                tid = add(con, iid, date, typ, net, 0, 0, "evidence", **ev_src(evs[0]))
+                for e in evs:
+                    mark(e, "corporate", [tid], f"recorded {typ.lower()} of {net:g} at nil cost", iid)
+            else:
+                for e in evs:
+                    mark(e, "corporate", note="ISIN change, no net units", iid=iid)
+            continue
+        for ev in evs:
+            typ = "Buy" if ev["direction"] == "credit" else "Sell"
+            cands = [dict(r) for r in con.execute(
+                "SELECT * FROM trade WHERE instrument_id=? AND date BETWEEN ? AND ? AND type IN ('Buy','Sell','SIP') ORDER BY date DESC, id",
+                (iid, w0, w1)) if r["id"] not in used]
+            same = [t for t in cands if (t["type"] == "Sell") == (typ == "Sell")]
+            opp = [t for t in cands if (t["type"] == "Sell") != (typ == "Sell")]
+            if same and opp:
+                n = sum(t["units"] for t in same) - sum(t["units"] for t in opp)
+                if abs(n - ev["units"]) < 1e-6:
+                    mark(ev, "matched", [t["id"] for t in same + opp], "net of intraday trades", iid)
+                else:
+                    mark(ev, "review", note=f"intraday window: ledger net {n:g} vs demat {ev['units']:g}", iid=iid)
+                continue
+            if same:
+                got, ids = 0.0, []
+                for t in same:
+                    got += t["units"]
+                    ids.append(t["id"])
+                    if got >= ev["units"] - 1e-6:
+                        break
+                if abs(got - ev["units"]) < 1e-6:
+                    mark(ev, "matched", ids, iid=iid)
+                elif len(same) == 1:
+                    t = same[0]
+                    px = t["price"] or (t["amount_p"] / 100 / t["units"] if t["units"] else 0)
+                    con.execute("UPDATE trade SET units=?, amount_p=? WHERE id=?", (ev["units"], P(ev["units"] * px), t["id"]))
+                    mark(ev, "adjusted", [t["id"]], f"units {t['units']:g} -> {ev['units']:g} (depository)", iid, role="corrected")
+                else:
+                    mark(ev, "review", note=f"ledger {got:g} vs demat {ev['units']:g} across {len(same)} trades", iid=iid)
+                continue
+            px = price_on(con, iid, date)
+            if px is None:
+                mark(ev, "review", note="no ledger trade and no market price to add one", iid=iid)
+                continue
+            add_ev(ev, iid, typ, ev["units"], px, ev["units"] * px, f"priced at close {px:,.2f}")
+    for ev in demat:
+        if not ev["iid"]:
+            mark(ev, "unresolved", note=f"no NSE symbol for {ev['isin']}")
+    _window_pass(con)
+
+    seen_mf = []
+    for ev in [e for e in pending if e["kind"] == "mf"]:
+        iid = resolve_mf(con, ev["instrument_hint"], plan=ev["plan"])
+        amount = ev["amount_p"] / 100 if ev["amount_p"] else None
+        twin = next((x for x in seen_mf if x[0] == iid and abs((D(x[1]) - D(ev["date"])).days) <= 5 and
+                     ((ev["units"] and x[2] and abs(x[2] - ev["units"]) <= 0.005 * ev["units"]) or
+                      (amount and x[3] and abs(x[3] - amount) <= 1))), None)
+        if twin:
+            mark(ev, "duplicate", note="same allotment already seen in another message", iid=iid)
+            continue
+        seen_mf.append((iid, ev["date"], ev["units"], amount))
+        typ = "Sell" if ev["direction"] == "Sell" else "Buy"
+        units, nav = ev["units"], ev["nav"]
+        if not units and amount:
+            nav = nav or price_on(con, iid, ev["date"])
+            units = round(amount / nav, 3) if nav else None
+        if not units:
+            mark(ev, "review", note="no units and no NAV to derive them", iid=iid)
+            continue
+        w0, w1 = (D(ev["date"]) - dt.timedelta(days=5)).isoformat(), (D(ev["date"]) + dt.timedelta(days=5)).isoformat()
+        cands = [dict(r) for r in con.execute(
+            "SELECT * FROM trade WHERE instrument_id=? AND date BETWEEN ? AND ? AND type IN (?, 'SIP', 'Buy') ORDER BY ABS(julianday(date)-julianday(?)), id",
+            (iid, w0, w1, typ, ev["date"])) if r["id"] not in used and ((r["type"] == "Sell") == (typ == "Sell"))]
+        hit = next((t for t in cands if abs(t["units"] - units) <= max(0.002, 0.005 * units)), None) or \
+            next((t for t in cands if amount and abs(t["amount_p"] / 100 - amount) <= max(2, 0.01 * amount)), None)
+        if hit:
+            if abs(hit["units"] - units) > max(0.002, 0.005 * units) and ev["units"]:
+                con.execute("UPDATE trade SET units=?, price=? WHERE id=?", (units, hit["amount_p"] / 100 / units, hit["id"]))
+                mark(ev, "adjusted", [hit["id"]], f"units {hit['units']:g} -> {units:g} ({ev['platform']})", iid, role="corrected")
+            else:
+                mark(ev, "matched", [hit["id"]], iid=iid)
+            continue
+        add_ev(ev, iid, "SIP" if ev["direction"] == "SIP" else typ, units, nav or (amount / units), amount or units * (nav or 0), "no ledger trade")
+    return stats
+
+
+def _window_pass(con):
+    """Short-term trades make per-day windows disagree although the books are right: re-check 'review' demat items as
+    clusters; if demat net == ledger net over the cluster's span, it is consistent."""
+    rows = [dict(r) for r in con.execute("SELECT * FROM evidence WHERE kind='demat' AND status='review' ORDER BY instrument_id, date, id")]
+    clusters, cur = [], []
+    for r in rows:
+        if cur and (r["instrument_id"] != cur[-1]["instrument_id"] or (D(r["date"]) - D(cur[-1]["date"])).days > 10):
+            clusters.append(cur)
+            cur = []
+        cur.append(r)
+    if cur:
+        clusters.append(cur)
+    for cl in clusters:
+        ev_net = sum(r["units"] if r["direction"] == "credit" else -r["units"] for r in cl)
+        lo, hi = (D(cl[0]["date"]) - dt.timedelta(days=6)).isoformat(), (D(cl[-1]["date"]) + dt.timedelta(days=2)).isoformat()
+        led = con.execute("""SELECT COALESCE(SUM(CASE WHEN type='Sell' THEN -units ELSE units END),0) FROM trade
+                             WHERE instrument_id=? AND date BETWEEN ? AND ? AND type IN ('Buy','Sell','SIP')""", (cl[0]["instrument_id"], lo, hi)).fetchone()[0]
+        if abs(led - ev_net) < 1e-6:
+            for r in cl:
+                con.execute("UPDATE evidence SET status='matched', note=? WHERE id=?", (f"consistent over {lo}..{hi}", r["id"]))
+
+
+# ---------------------------------------------------------------- 5. depository holdings
+def depository(con):
+    """The depository statement is complete for its PAN: a stock whose ledger units differ at the statement date is
+    corrected with one labelled adjustment at the statement-date close (exit/entry date unknown)."""
+    latest = con.execute("SELECT MAX(as_of) FROM holding_snapshot WHERE scope='depository'").fetchone()[0]
+    if not latest:
+        return 0
+    snap = {}
+    brokers = {}
+    for r in con.execute("SELECT instrument_id, account_id, units FROM holding_snapshot WHERE scope='depository' AND as_of=? AND instrument_id IS NOT NULL", (latest,)):
+        snap[r[0]] = snap.get(r[0], 0) + r[2]
+        if r[1]:
+            brokers[r[0]] = r[1]
+    ever_broker = {r[0] for r in con.execute("SELECT DISTINCT instrument_id FROM holding_snapshot WHERE account_id IS NOT NULL AND instrument_id IS NOT NULL")}
+    n = 0
+    stocks = [r[0] for r in con.execute("SELECT id FROM instrument WHERE asset_class='Stocks'")]
+    for iid in stocks:
+        units = held(con, iid, latest)
+        if iid in snap:
+            target = snap[iid]
+        elif units > 1e-6 and (iid in ever_broker or not con.execute("SELECT 1 FROM trade WHERE instrument_id=? AND date>?", (iid, latest)).fetchone()):
+            target = 0.0
+        else:
+            continue
+        diff = units - target
+        if abs(diff) < 1e-6:
+            continue
+        px = price_on(con, iid, latest) or 0
+        doc = con.execute("SELECT document_id FROM holding_snapshot WHERE scope='depository' AND as_of=? LIMIT 1", (latest,)).fetchone()[0]
+        tid = add(con, iid, latest, "Sell" if diff > 0 else "Buy", abs(diff), px, P(abs(diff) * px), "cas_adjust",
+                  note=f"depository {target:g} vs ledger {units:g} on {latest}; exit/entry date unknown", document_id=doc)
+        if iid in brokers:
+            con.execute("UPDATE trade SET account_id=? WHERE id=?", (brokers[iid], tid))
+        n += 1
+    return n
+
+
+# ---------------------------------------------------------------- 6. SIP inference from bank debits
+def infer_sip(con):
+    """Auto-debits to MF collectors after a fund's last recorded purchase are attributed to the running SIP whose amount
+    they match (unique match only); otherwise they wait in an 'awaiting statement' pool at cost. Each inferred trade is
+    created from (and linked to) its bank debit."""
+    from .cash import MF_COLLECTORS
+    from ..core import parsers
+    funds = {}
+    for (iid,) in con.execute("SELECT DISTINCT t.instrument_id FROM trade t JOIN instrument i ON i.id=t.instrument_id WHERE i.asset_class='Mutual Funds' ORDER BY 1").fetchall():
+        t = con.execute("""SELECT date, amount_p FROM trade WHERE instrument_id=? AND type IN ('SIP','Buy') AND origin NOT IN ('inferred','pending')
+                           ORDER BY date DESC, id DESC LIMIT 8""", (iid,)).fetchall()
+        if len(t) < 3:
+            continue
+        buckets = {}
+        for x in t:
+            k = next((b for b in buckets if abs(b - x["amount_p"]) <= 300), x["amount_p"])
+            buckets.setdefault(k, []).append(x["date"])
+        amt, dates = max(buckets.items(), key=lambda kv: len(kv[1]))
+        recent = (dt.date.today() - D(max(dates))).days <= 180
+        if len(dates) >= 3 and held(con, iid) > 0.001 and recent:
+            funds[iid] = {"amount_p": amt, "last": max(dates)}
+    since = con.execute("""SELECT MAX(t.date) FROM trade t JOIN instrument i ON i.id=t.instrument_id
+                           WHERE i.asset_class='Mutual Funds' AND t.origin='seed'""").fetchone()[0] or "0000"
+    rx = re.compile(MF_COLLECTORS, re.I)
+    flows = [r for r in con.execute("""SELECT id, ts, amount_p, direction, merchant_raw FROM txn WHERE kind IN ('investment','redemption')
+                                       AND substr(ts,1,10) > ? ORDER BY ts, id""", (since,)) if rx.search(r["merchant_raw"] or "")]
+    fund_plat = {}
+    for r in con.execute("""SELECT t.instrument_id, a.name FROM trade t JOIN account a ON a.id=t.account_id JOIN instrument i ON i.id=t.instrument_id
+                            WHERE i.asset_class='Mutual Funds' ORDER BY t.date, t.id"""):
+        fund_plat[r[0]] = r[1]
+
+    def plat(merchant, iid=None):
+        b = parsers.broker_name(merchant or "")
+        return parsers.MF_PLATFORM.get(b, b) if b else fund_plat.get(iid) or E.cfg().get("default_platform", {}).get("Mutual Funds") or "Mutual funds"
+    failed = [dict(r) for r in con.execute("SELECT date, amount_p FROM mf_failed ORDER BY id")]
+    used_f, explained, pool, added = set(), set(), [], 0
+
+    def is_failed(day, amount_p):
+        for k, f in enumerate(failed):
+            gap = (D(day) - D(f["date"])).days
+            if k not in used_f and abs((f["amount_p"] or 0) - amount_p) <= 100 and -6 <= gap <= 8:
+                used_f.add(k)
+                return True
+        return False
+    for d in flows:
+        day = d["ts"][:10]
+        if is_failed(day, d["amount_p"]):
+            continue
+        ex = ",".join(map(str, explained)) or "0"
+        if d["direction"] == "credit":
+            hit = con.execute(f"""SELECT t.id FROM trade t JOIN instrument i ON i.id=t.instrument_id WHERE i.asset_class='Mutual Funds' AND t.type='Sell'
+                                  AND t.origin<>'pending' AND ABS(t.amount_p - ?) <= MAX(0.02 * ?, 500) AND julianday(?) - julianday(t.date) BETWEEN 0 AND 6
+                                  AND t.id NOT IN ({ex}) ORDER BY ABS(t.amount_p - ?), t.id LIMIT 1""", (d["amount_p"], d["amount_p"], day, d["amount_p"])).fetchone()
+            if hit:
+                explained.add(hit[0])
+            elif d["amount_p"] >= 100000:
+                pool.append((day, -d["amount_p"], d["id"], d["merchant_raw"]))
+            continue
+        hit = con.execute(f"""SELECT t.id FROM trade t JOIN instrument i ON i.id=t.instrument_id WHERE i.asset_class='Mutual Funds' AND t.type IN ('SIP','Buy')
+                              AND ABS(t.amount_p - ?) <= 300 AND ABS(julianday(t.date) - julianday(?)) <= 3 AND t.origin NOT IN ('inferred','pending')
+                              AND t.id NOT IN ({ex}) ORDER BY ABS(julianday(t.date) - julianday(?)), t.id LIMIT 1""", (d["amount_p"], day, day)).fetchone()
+        if hit:
+            explained.add(hit[0])
+            continue
+        match = [i for i, f in funds.items() if abs(f["amount_p"] - d["amount_p"]) <= 300 and day > f["last"]]
+        if len(match) == 1:
+            iid = match[0]
+            alloc = (D(day) + dt.timedelta(days=1)).isoformat()
+            nav = price_on(con, iid, alloc) or price_on(con, iid, day)
+            if nav:
+                add(con, iid, alloc, "SIP", round(d["amount_p"] / 100 * 0.99995 / nav, 3), nav, d["amount_p"], "inferred",
+                    plat(d["merchant_raw"], iid), txn_id=d["id"])
+                added += 1
+                continue
+        pool.append((day, d["amount_p"], d["id"], d["merchant_raw"]))
+    if pool:
+        pid = E.instrument(con, "MF flows awaiting statement", "Mutual Funds", "cost", "")
+        for day, amt, tid, mer in pool:
+            add(con, pid, day, "Buy" if amt > 0 else "Sell", abs(amt) / 100, 1.0, abs(amt), "pending", plat(mer), txn_id=tid)
+    return {"sip_inferred": added, "unattributed": len(pool), "net_pending": round(sum(p[1] for p in pool) / 100, 2)}
+
+
+# ---------------------------------------------------------------- 7. EPF
+def epf(con):
+    """EPF is ONE instrument per UAN: passbook contributions (best) > EPFO SMS months > estimates (one contribution per
+    salary month after the last real data, flagged estimated=1). A claim with no later member id is a withdrawal."""
+    from .store import epf_instrument
+    iid = epf_instrument(con)
+    pb = [dict(r) for r in con.execute("SELECT * FROM epf_entry WHERE kind IN ('contribution','claim') ORDER BY date, id")]
+    covered = set()
+    for r in pb:
+        if r["kind"] == "contribution" and (r["ee_p"] or 0) + (r["er_p"] or 0) > 0:
+            amt = r["ee_p"] + r["er_p"]
+            add(con, iid, r["date"], "Buy", amt / 100, 1.0, amt, "epf", "EPFO", document_id=r["document_id"], line=f"{r['member']}:{r['due_month']}")
+            covered.add(r["due_month"])
+        elif r["kind"] == "claim":
+            later = any(x["member"] != r["member"] and x["kind"] == "contribution" and x["date"] > r["date"] for x in pb)
+            if not later:
+                amt = (r["ee_p"] or 0) + (r["er_p"] or 0)
+                add(con, iid, r["date"], "Sell", amt / 100, 1.0, amt, "epf", "EPFO", document_id=r["document_id"], line=f"{r['member']}:claim")
+    sms = [dict(r) for r in con.execute("SELECT * FROM epf_entry WHERE kind='sms' ORDER BY date, id")]
+
+    def mon(m):
+        try:
+            return dt.datetime.strptime(m, "%b-%y").strftime("%m%Y")
+        except (TypeError, ValueError):
+            return m
+    if not pb and sms and sms[0]["balance_p"]:
+        first = sms[0]
+        add(con, iid, first["date"], "Buy", first["balance_p"] / 100, 1.0, first["balance_p"], "epf", "EPFO",
+            note="opening balance (first EPFO SMS)", raw_message_id=first["raw_message_id"])
+        covered.add(mon(first["due_month"]))
+    for r in sms:
+        if r["ee_p"] and mon(r["due_month"]) not in covered:
+            add(con, iid, r["date"], "Buy", r["ee_p"] / 100, 1.0, r["ee_p"], "epf", "EPFO", raw_message_id=r["raw_message_id"])
+            covered.add(mon(r["due_month"]))
+    last_real = max([r["date"] for r in pb if r["kind"] == "contribution"] + [r["date"] for r in sms] or ["0000"])
+    last_amt = next(((r["ee_p"] or 0) + (r["er_p"] or 0) for r in reversed(pb) if r["kind"] == "contribution"), None) or (sms[-1]["ee_p"] if sms else None)
+    n = 0
+    if last_amt:
+        for (mth,) in con.execute("""SELECT DISTINCT substr(t.ts,1,7) FROM txn t JOIN category c ON c.id=t.category_id
+                                     WHERE c.name='Salary' AND t.direction='credit' AND substr(t.ts,1,10) > ? ORDER BY 1""", (last_real,)).fetchall():
+            y, m = map(int, mth.split("-"))
+            due = dt.date(y + (m == 12), m % 12 + 1, 15)
+            if due <= dt.date.today():
+                add(con, iid, due.isoformat(), "Buy", last_amt / 100, 1.0, last_amt, "epf", "EPFO", estimated=1,
+                    note=f"estimated from the {mth} salary credit", rule=f"epf_estimate:{mth}")
+                n += 1
+    return {"passbook_rows": len(pb), "sms_rows": len(sms), "estimated": n}
+
+
+# ---------------------------------------------------------------- 8. confirmed balances (config)
+def _effective_platform(c):
+    plat_cfg, plat_def = c.get("platforms", {}), c.get("default_platform", {})
+    return lambda name, cls, acct: acct or plat_cfg.get(name) or plat_def.get(cls)
+
+
+def confirmed_balances(con):
+    """config.json confirmed_balances: {"platform": "X", "asset": "*" | name, "units": n, "as_of": date, "note": ...}.
+    The platform's ledger is reconciled to the fact with one labelled adjustment per instrument."""
+    c = E.cfg()
+    eff = _effective_platform(c)
+    out = []
+    for fact in c.get("confirmed_balances", []):
+        plat, as_of = fact["platform"], fact["as_of"]
+        rows = con.execute("""SELECT t.instrument_id, i.name, i.asset_class, t.type, t.units, a.name acct FROM trade t
+                              JOIN instrument i ON i.id=t.instrument_id LEFT JOIN account a ON a.id=t.account_id WHERE t.date<=? ORDER BY t.id""", (as_of,)).fetchall()
+        rows = [r for r in rows if eff(r["name"], r["asset_class"], r["acct"]) == plat]
+        names = sorted({r["name"] for r in rows}) if fact.get("asset", "*") == "*" else [fact["asset"]]
+        for n in names:
+            h = sum(-r["units"] if r["type"] == "Sell" else (0 if r["type"] == "Interest" else r["units"]) for r in rows if r["name"] == n)
+            target = 0.0 if fact.get("asset", "*") == "*" else float(fact.get("units", 0))
+            diff = round(target - h, 8)
+            if abs(diff) < 1e-9:
+                continue
+            cls = next((r["asset_class"] for r in rows if r["name"] == n), "Crypto")
+            iid = E.instrument(con, n, cls)
+            px = price_on(con, iid, as_of) or 0
+            add(con, iid, as_of, "Buy" if diff > 0 else "Sell", abs(diff), px, P(abs(diff) * px), "assert", plat,
+                note=f"confirmed balance (config): {fact.get('note', '')}"[:200], rule=f"confirmed_balances:{plat}:{as_of}")
+            out.append((plat, n, diff))
+    return out
+
+
+# ---------------------------------------------------------------- 9. bank-only investments (config)
+def bank_rules(con):
+    """config.json bank_investments: investments only visible as bank flows (e.g. P2P lending): debits -> Buy,
+    credits -> Sell, at cost (1 unit = Rs 1). Each trade is created from its txn."""
+    n = 0
+    for rule in E.cfg().get("bank_investments", []):
+        iid = E.instrument(con, rule["asset"], rule["class"], "cost", "")
+        h = held(con, iid)
+        rx = re.compile(rule["pattern"], re.I)
+        for t in con.execute("SELECT * FROM txn ORDER BY ts, id").fetchall():
+            if not (rx.search(t["merchant_raw"] or "") or rx.search(t["description"] or "")):
+                continue
+            amt = t["amount_p"] / 100
+            typ, units = ("Buy", amt) if t["direction"] == "debit" else ("Sell", min(amt, max(h, 0)))
+            h += units if typ == "Buy" else -units
+            add(con, iid, t["ts"][:10], typ, units, amt / units if units else 1, t["amount_p"], "bank_rule", rule.get("platform", rule["asset"]), txn_id=t["id"])
+            n += 1
+    return n
+
+
+# ---------------------------------------------------------------- 10. platform fallback
+def platform_fallback(con):
+    c = E.cfg()
+    plat_cfg, plat_def = c.get("platforms", {}), c.get("default_platform", {})
+    n = 0
+    for r in con.execute("SELECT t.id, i.name, i.asset_class FROM trade t JOIN instrument i ON i.id=t.instrument_id WHERE t.account_id IS NULL").fetchall():
+        p = plat_cfg.get(r["name"]) or plat_def.get(r["asset_class"])
+        if p and not str(p).startswith("_"):
+            con.execute("UPDATE trade SET account_id=? WHERE id=?", (E.platform_account(con, p, r["asset_class"]), r["id"]))
+            n += 1
+    return n

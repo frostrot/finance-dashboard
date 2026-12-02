@@ -160,7 +160,8 @@ def _fetch(M, uids):
 def _fields(msg, user, uid):
     mid = msg.get("Message-ID") or f"{user}:uid:{uid}"
     try:
-        received = email.utils.parsedate_to_datetime(msg.get("Date")).astimezone().replace(tzinfo=None)
+        from ..core.config import institution_tz
+        received = email.utils.parsedate_to_datetime(msg.get("Date")).astimezone(institution_tz()).replace(tzinfo=None, microsecond=0)
     except Exception:
         received = dt.datetime.now()
     body, pdfs = _body(msg)

@@ -29,7 +29,8 @@ Steps marked **USER** need a human (passwords, 2FA, macOS permission dialogs). A
 | macOS 13+ | launchd services, Keychain, Messages database | yes |
 | Python 3.11+ (installed by `uv`) | backend | yes |
 | [uv](https://docs.astral.sh/uv/) (`brew install uv`) | creates the venv and fetches Python | recommended |
-| Node 18+ and a Chromium browser (Brave/Chrome) | optional browser automation and UI screenshots | optional |
+| Node 18+ (Node 20+ recommended) | builds the dashboard UI (`frontend/`, React + Vite) | yes |
+| A Chromium browser (Brave/Chrome) | optional browser automation and UI screenshots | optional |
 | `sqlite3` CLI (preinstalled on macOS) | `scripts/set-balance.sh` | yes |
 
 ## Access you will grant
@@ -55,8 +56,8 @@ out of the inbox. It never deletes or sends mail.
 git clone <your-fork-url> finboard && cd finboard
 scripts/setup.sh
 ```
-Creates `.venv`, installs the backend (`pip install -e backend`), installs automation deps if Node exists, creates
-`data/` and `logs/`, copies `config.example.json` → `config.json`, and installs the privacy pre-commit hook.
+Creates `.venv`, installs the backend (`pip install -e backend`), installs the dashboard UI's dependencies
+(`frontend/`), installs automation deps, creates `data/` and `logs/`, copies `config.example.json` → `config.json`, and installs the privacy pre-commit hook.
 
 *Verify:* `.venv/bin/python -m pytest backend -q` → all tests pass.
 
@@ -114,7 +115,7 @@ minutes) and `com.finboard.nightly` (02:30). The first tick reads **all** past m
 2. Grant **Full Disk Access** to the path printed by `install-services.sh` (System Settings → Privacy & Security →
    Full Disk Access → `+` → `Cmd-Shift-G` → paste the path).
 
-*Verify:* within 5 minutes the **Pipeline** tab shows an `sms` job with `scanned > 0`.
+*Verify:* within 5 minutes **Data health** shows an `sms` job with `scanned > 0`.
 
 ### 7. One-time document setup (**USER**, about 15 minutes, any bank or broker)
 Alerts are a convenience, not a record: about a quarter of real bank transactions never produce an SMS or email,
@@ -134,7 +135,7 @@ Use your **PAN in capitals** as the password wherever a form asks you to set one
 | 8 | *Optional:* broker tradebook CSV | Exact fills between statements | e.g. Zerodha Console → Reports → Tradebook → CSV into `~/Downloads`. |
 
 Documents downloaded to `~/Downloads` (or `watch_folders`) are recognised by content within 5 minutes; file names
-don't matter and nothing needs renaming. *Verify:* **Pipeline → Authoritative documents** lists each statement with
+don't matter and nothing needs renaming. *Verify:* **Data health → Authoritative documents** lists each statement with
 the date range it governs, and **Holdings reconciliation** shows ✓ for every holding.
 
 If you kept a trade spreadsheet (step 4), it is only a starting point: the statements above override it for every
@@ -142,10 +143,33 @@ period they cover.
 
 ---
 
+### Dashboard UI (build and development)
+The UI lives in `frontend/` (React, TypeScript, Vite, Framer Motion; design brief in [docs/DESIGN.md](docs/DESIGN.md)).
+The server serves `frontend/dist` when it exists, otherwise the previous UI (`frontend/legacy`). Building dist is the
+cut-over step for the new UI, so do it once the backend API it reads (docs/API.md) is live:
+```sh
+cd frontend && npm ci && npm run build      # typecheck + tests + bundle + guard; writes frontend/dist
+npm test                                    # unit tests only
+npm run validate:mock                       # demo data vs the backend's response schemas (docs/API.md)
+```
+At cut-over, `frontend/scripts/cutover.sh <scratch API url>` does the UI part of the runbook in order: checks,
+a scratch build verified against the migrated database (console errors, screenshots), then, after you confirm,
+removes the previous UI (`frontend/index.html`, `src/app.js`, `styles.css`, `config.js`, `frontend/legacy/`) and
+builds `frontend/dist`.
+To try a build without switching the live UI, build elsewhere and preview it:
+`npx vite build --outDir /tmp/finboard-ui && npx vite preview --outDir /tmp/finboard-ui --port 8797`.
+For UI development, run the dev server with hot reload; it proxies `/api` to the running server on 8765:
+```sh
+cd frontend && npm run dev                  # http://127.0.0.1:5173  (FINBOARD_API=http://127.0.0.1:<port> to proxy elsewhere)
+```
+Data source: the UI reads data only through `frontend/src/api/` (`source.ts`). Production builds always read the
+backend. `?data=mock` (or the dev server) shows a synthetic demo portfolio with a persistent "Demo data" banner, handy
+for screenshots without personal data. Fonts are self-hosted; the UI makes no external requests.
+
 ## Coverage (any bank, any broker)
 | Source | How it's recognised | If your institution's wording is new |
 |---|---|---|
-| Bank and card alerts (SMS and email) | sender (DLT header or domain) for 20+ banks, then generic Indian wordings ("debited/credited/spent/sent INR …, A/c XX1234") | it lands in **Pipeline → Unparsed**, never silently dropped; add a parser plus a synthetic test |
+| Bank and card alerts (SMS and email) | sender (DLT header or domain) for 20+ banks, then generic Indian wordings ("debited/credited/spent/sent INR …, A/c XX1234") | it lands in **Data health → Not understood**, never silently dropped; add a parser plus a synthetic test |
 | Unknown SMS senders | any business sender writing about money is routed by the bank named in the text | same |
 | Statements, CAS, passbooks, tradebooks | file **content**, from Gmail or any watch folder | unrecognised files are ignored; tax documents are skipped |
 | Brokers / platforms | read from the document (depository participant, contract note) or the debit's payee; otherwise `default_platform` | set `platforms` / `default_platform` in config.json |
@@ -155,8 +179,9 @@ employer names (`category_rules`), an account you invest *from* (a rule with kin
 count as saved, not spent), and known balances (`confirmed_balances`).
 
 ## Daily use
-- Dashboard: http://127.0.0.1:8765 (Overview, Investments, Cash flow, Pipeline)
-- **Pipeline** tab: job health, emails/SMS no parser understood, holdings vs depository statement
+- Dashboard: http://127.0.0.1:8765 (Overview, Investments, Cash flow, Accounts, Activity; Data health from the sync pill)
+- **Data health** (`/health`): job health, emails/SMS no parser understood, holdings vs depository statement
+- Keyboard: `1`-`5` switch pages, `6` data health, `/` search activity, `t` theme, `Esc` closes a detail panel
 - Manual run: `.venv/bin/python -m finboard tick` (jobs: `live mail sms organize inbox resolve history snapshot tick nightly seed replay reparse`)
 - After a parser fix, re-run it over already-captured mail (no download): `.venv/bin/python -m finboard reparse "from:example-exchange.com"`,
   or everything with `.venv/bin/python -m finboard replay`
@@ -188,7 +213,7 @@ backend/finboard/
   api/         Flask JSON API; also serves the frontend
   cli.py       python -m finboard <job>
 backend/tests/ parser tests on synthetic samples
-frontend/      static dashboard (index.html, src/app.js, src/styles.css); no build step
+frontend/      dashboard UI: React + TypeScript + Vite (src/views, components, charts, api); built to frontend/dist
 automation/    Playwright runner driving your Chromium browser (login once, run tasks headless)
 deploy/        launchd templates      scripts/   setup, services, mailbox, balance, privacy check
 docs/          architecture and data-source notes

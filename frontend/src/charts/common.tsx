@@ -1,0 +1,43 @@
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+
+/** Measure an element's width so charts draw at real pixels (crisp text, no viewBox scaling). */
+export function useWidth<T extends HTMLElement>(fallback = 640) {
+  const ref = useRef<T>(null);
+  const [w, setW] = useState(fallback);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    setW(el.clientWidth || fallback);
+    const ro = new ResizeObserver(([e]) => { const cw = Math.round(e.contentRect.width); if (cw > 0) setW(cw); });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [fallback]);
+  return [ref, w] as const;
+}
+
+export interface TipRow { label: string; value: string; color?: string; total?: boolean }
+
+/** Tooltip: value leads, label follows; keyed with a short line in the series colour. */
+export function Tip({ x, y, width, title, rows, hint }: { x: number; y: number; width: number; title: ReactNode; rows: TipRow[]; hint?: ReactNode }) {
+  const TW = 220;
+  const left = x + 16 + TW > width ? Math.max(0, x - 16 - TW) : x + 16;
+  return (
+    <div className="tip" style={{ left, top: Math.max(0, y), width: TW }} role="status" aria-live="polite">
+      <div className="tip-title">{title}</div>
+      {rows.map((r, i) => (
+        <div className={`tip-row ${r.total ? "total" : ""}`} key={i}>
+          <span>{r.color && <i style={{ background: r.color }} />}{r.label}</span>
+          <b>{r.value}</b>
+        </div>
+      ))}
+      {hint && <div className="tip-hint">{hint}</div>}
+    </div>
+  );
+}
+
+export function niceMax(v: number) {
+  if (v <= 0) return 1;
+  const mag = 10 ** Math.floor(Math.log10(v));
+  const n = v / mag;
+  return ([1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(s => s >= n) || 10) * mag;
+}

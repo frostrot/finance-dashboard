@@ -198,7 +198,7 @@ def rta_statement_fallback(con, f, pws):
             continue
     if not text or not re.search(r"Account Statement|FOLIO NUMBER", text):
         return None
-    from ..analytics.portfolio import load_trades, replay
+    from ..analytics.legacy_v2.portfolio import load_trades, replay
     lots = replay(load_trades(con))[0]
     held = {a: sum(l.units for l in ls) for a, ls in lots.items()}
     n = 0
@@ -249,7 +249,7 @@ def _iso(d):
 
 def reconcile_holdings(con, recon):
     """Statement units vs ledger units *as of the statement date*; equities resolved by ISIN, SGBs by series name."""
-    from ..analytics.portfolio import load_trades, replay
+    from ..analytics.legacy_v2.portfolio import load_trades, replay
     from ..core.reconcile import SymbolMap
     smap = SymbolMap(con)
     trades = load_trades(con)

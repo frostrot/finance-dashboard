@@ -39,3 +39,22 @@ def test_replay_reproduces_the_same_facts(con):
     replay(con)
     replay(con)
     assert txns(con) == before
+
+
+def test_sms_identity_is_guid_and_survives_rowid_reuse(con):
+    from finboard.pipeline import capture
+    from finboard.sources.sms import _known, _ref, _when
+    when = _when(788918400 * 10**9)                    # ns since 2001, as macOS stores it
+    assert len(when.isoformat()) == 19                 # whole seconds, no microseconds
+    assert _ref("ABC-123-GUID", 7) == "sms:ABC-123-GUID" and _ref(None, 7) == "sms:7"
+    capture(con, "sms:7", "sms", when, "alerts@axisbank.com", "", "legacy ROWID-keyed message")
+    assert _known(con, 7, when, "legacy ROWID-keyed message")       # legacy ref + same text: never captured twice
+    assert not _known(con, 7, when.replace(year=2030), "new text, reused ROWID")   # reused ROWID after a rebuild
+    assert _known(con, 99, when, "legacy ROWID-keyed message")      # rebuilt chat.db: same moment + text
+    assert not _known(con, 99, when, "a different message")         # a reused ROWID with new text is new
+
+
+def test_lock_is_per_database(tmp_path):
+    from finboard.core.lock import lock_path
+    assert lock_path(tmp_path / "a.db") != lock_path(tmp_path / "b.db")
+    assert str(lock_path(tmp_path / "a.db")).endswith("a.db.lock")

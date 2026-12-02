@@ -1,20 +1,26 @@
-"""Portfolio maths: FIFO lots, holdings, XIRR, real historical net worth, capital-gains estimate."""
-from ..core import parsers
-from ..core.parsers import broker_name
-from ..core.config import load_config
+"""Valuation engine: FIFO lots, holdings, XIRR, real historical net worth, capital-gains estimate.
+
+Reads storage only through analytics/store.py (schema v3 views). Valuation by instrument kind:
+  priced instruments  units x latest price (v_prices)
+  EPF / NPS / PPF     latest dated value (v_valuations) + contributions since it at cost + interest accrued since it
+                      at the configured rate (epf_rate / ppf_rate; NPS is market-linked, so no accrual). EPF credits
+                      interest yearly, so this FY's interest accrues from 1 April on the opening balance.
+                      Without a valuation: PPF = contributions + credited interest + accrual; EPF/NPS = cost.
+"""
 import bisect
 import datetime as dt
 import json
 from collections import defaultdict
 
-from ..core.db import ROOT, connect
+from ..core.config import load_config
+from . import store
 
 D = dt.date.fromisoformat
+VALUED = {"EPF", "NPS", "PPF"}
 
 
 def cfg():
     return load_config()
-
 
 # ---------------------------------------------------------------- XIRR
 def xirr(flows):
@@ -144,16 +150,16 @@ def replay(trades):
     return lots, realized, splits, flows, ppf_interest, cls_of
 
 
+
 def load_trades(con):
-    # same-day buys before sells, so intraday (sell-logged-first) trades net out correctly
-    return [dict(r) for r in con.execute(
-        "SELECT * FROM trades ORDER BY date, CASE type WHEN 'Sell' THEN 1 ELSE 0 END, id")]
+    """Trades in replay order (same-day buys before sells, so intraday round trips net out)."""
+    return store.trades(con, asc=True)
 
 
 class PriceBook:
     def __init__(self, con):
         self.series = defaultdict(list)
-        for r in con.execute("SELECT asset, date, price FROM prices ORDER BY asset, date"):
+        for r in store.price_rows(con):
             self.series[r["asset"]].append((r["date"], r["price"]))
         self.dates = {a: [d for d, _ in s] for a, s in self.series.items()}
 
@@ -167,7 +173,6 @@ class PriceBook:
     def latest(self, asset):
         s = self.series.get(asset)
         return (s[-1][1], s[-1][0]) if s else (None, None)
-
 
 def ppf_value(trades_ppf, interest, asof, rate):
     """Contributions + credited interest + accrued (not yet credited) interest for the current FY."""
@@ -185,83 +190,118 @@ def ppf_value(trades_ppf, interest, asof, rate):
     return contrib + credited + accrued, contrib
 
 
+
+def _member(v):
+    try:
+        d = json.loads(v.get("detail") or "{}")
+    except (TypeError, ValueError):
+        d = {}
+    return d.get("member") if isinstance(d, dict) else None
+
+
+def combine_valuations(vals):
+    """One valuation for an instrument held through several members/accounts (RULINGS N2).
+
+    Valuations are grouped by (account, member ID); each group's latest row counts (a passbook 'closing' wins a tie);
+    the instrument's value is the sum over groups. A transferred/closed member's zero balance therefore zeroes only that
+    member, never the instrument. Aggregate rows without a member (e.g. an all-members interest notice) are ignored
+    when member rows exist. `as_of` is the latest date among groups with a non-zero balance: contributions after it
+    are added at cost. -> {"value", "as_of", "contributed", "members"} or None."""
+    if not vals:
+        return None
+    rows = [v for v in vals if _member(v)] or list(vals)
+    latest = {}
+    rank = lambda v: (v["as_of"][:10], 1 if '"closing"' in (v.get("detail") or "") else 0)
+    for v in rows:
+        k = (v.get("account_id"), _member(v))
+        if k not in latest or rank(v) >= rank(latest[k]):
+            latest[k] = v
+    live = [v for v in latest.values() if (v.get("value") or 0) > 0] or list(latest.values())
+    contributed = [v.get("contributed") for v in latest.values()]
+    return {"value": sum(v.get("value") or 0 for v in latest.values()), "as_of": max(v["as_of"] for v in live),
+            "contributed": sum(contributed) if contributed and all(x is not None for x in contributed) else None,
+            "members": len(latest)}
+
+
+def valued_holding(asset, cls, trades_a, interest, vals, today, c):
+    """(value, cost, as_of) for EPF/NPS/PPF: the per-member sum of latest valuations (combine_valuations) +
+    contributions since + accrual."""
+    rate = {"EPF": c.get("epf_rate", 0.0825), "PPF": c.get("ppf_rate", 0.071)}.get(cls, 0.0)
+    buys = [t for t in trades_a if t["type"] in ("Buy", "SIP")]
+    cost = sum(t["amount"] for t in buys)
+    v = combine_valuations(vals)
+    if v is None:
+        if cls == "PPF":
+            value, contrib = ppf_value(trades_a, interest, today, rate)
+            return value, contrib, today.isoformat()
+        return cost, cost, today.isoformat()
+    asof = D(v["as_of"][:10])
+    after = [t for t in buys if asof < D(t["date"]) <= today]
+    value = v["value"] + sum(t["amount"] for t in after)
+    fy0 = dt.date(today.year if today.month >= 4 else today.year - 1, 4, 1)
+    if cls == "EPF" and asof >= fy0:
+        # EPF credits interest once a year (after 31 Mar), so a mid-year balance holds no interest for this FY yet:
+        # accrue on the FY opening balance from 1 Apr and on each contribution this FY from its date
+        fy_buys = [t for t in buys if fy0 <= D(t["date"]) <= today]
+        opening = v["value"] - sum(t["amount"] for t in fy_buys if D(t["date"]) <= asof)
+        value += opening * rate * (today - fy0).days / 365
+        value += sum(t["amount"] * rate * (today - D(t["date"])).days / 365 for t in fy_buys)
+    else:
+        value += v["value"] * rate * max(0, (today - asof).days) / 365
+        value += sum(t["amount"] * rate * max(0, (today - D(t["date"])).days) / 365 for t in after)
+    if v.get("contributed"):
+        cost = max(cost, v["contributed"] + sum(t["amount"] for t in after))
+    return value, cost, v["as_of"][:10]
+
+
+def platforms_for(con, trades, c):
+    """instrument key -> (platform label, platform key). Config `platforms` (keyed by instrument key or display name)
+    beats the depository statement, which beats the account of the instrument's latest trade."""
+    out = {}
+    by_name = {}
+    for t in trades:
+        by_name[t["name"]] = t["asset"]
+        if t.get("platform"):
+            out[t["asset"]] = (t["platform"], t.get("platform_key"))
+    for r in store.reconciliation(con):
+        if r.get("platform"):
+            out[r["instrument_key"]] = (r["platform"], None)
+    for k, v in c.get("platforms", {}).items():
+        if not k.startswith("_"):
+            out[by_name.get(k, k)] = (v, None)
+    return out
+
+
 # ---------------------------------------------------------------- main computation
-def compute(con=None):
-    con = con or connect()
+def compute(con=None, today=None):
+    assert con is not None, "pass a v3 connection"
     c = cfg()
     trades = load_trades(con)
     lots, realized, splits, flows, ppf_int, cls_of = replay(trades)
     pb = PriceBook(con)
-    today = dt.date.today()
-    plat_cfg, plat_default = c.get("platforms", {}), c.get("default_platform", {})
-    plat_trade = {}
+    today = today or dt.date.today()
+    plat_default = c.get("default_platform", {})
+    plat_trade = platforms_for(con, trades, c)
+    names = {t["asset"]: t["name"] for t in trades}
+    vals = defaultdict(list)
+    for v in store.valuations(con):
+        vals[v["instrument"]].append(v)
+    by_asset = defaultdict(list)
     for t in trades:
-        if t["platform"] and t["platform"] not in ("AMC SMS", "RTA", "KFintech", "KFintech statement") and not t["platform"].startswith("KFintech ("):
-            plat_trade[t["asset"]] = t["platform"]
-    plat_trade.update({k: v for k, v in plat_cfg.items() if not k.startswith("_")})      # explicit config beats trade history
-    rec = con.execute("SELECT v FROM state WHERE k='reconciliation'").fetchone()
-    for r in (json.loads(rec["v"])["rows"] if rec else []):          # the depository statement says where it is held
-        b = r.get("broker") or broker_name(r["source"])
-        if b:
-            plat_trade[r["asset"]] = parsers.MF_PLATFORM.get(b, b) if r["source"].lower().endswith("demat") else b
+        by_asset[t["asset"]].append(t)
 
     holdings = []
-    ppf_trades = [t for t in trades if t["asset_class"] == "PPF"]
     for a, ls in lots.items():
         cls = cls_of[a]
         units = sum(l.units for l in ls)
         cost = sum(l.cost for l in ls)
-        if cls == "PPF":
-            if not ppf_trades:
+        if cls in VALUED:
+            if not by_asset[a]:
                 continue
-            value, contrib = ppf_value(ppf_trades, ppf_int, today, c.get("ppf_rate", 0.071))
-            stmt = con.execute("SELECT v FROM state WHERE k='ppf_statement'").fetchone()
-            if stmt:          # bank statement is truth: balance + deposits since + interest accrued since
-                st = json.loads(stmt["v"])
-                rate = c.get("ppf_rate", 0.071)
-                after = [t for t in ppf_trades if t["type"] == "Buy" and t["date"] > st["date"]]
-                days = (today - D(st["date"])).days
-                value = st["value"] * (1 + rate * days / 365) + sum(t["amount"] * (1 + rate * (today - D(t["date"])).days / 365) for t in after)
-                contrib = max(contrib, sum(t["amount"] for t in ppf_trades if t["type"] == "Buy"))
-            px, pdate, units, cost = None, today.isoformat(), 1, contrib
-        elif a == "MF flows awaiting statement":
-            net = sum(t["amount"] if t["type"] == "Buy" else -t["amount"] for t in trades if t["asset"] == a)
-            if abs(net) < 1:
+            value, cost, pdate = valued_holding(a, cls, by_asset[a], [x for x in ppf_int] if cls == "PPF" else [],
+                                                vals.get(a, []), today, c)
+            if value <= 0 and cost <= 0:
                 continue
-            value, cost, px, pdate, units = net, net, None, today.isoformat(), 1
-        elif cls == "EPF":         # latest authoritative balance (passbook closing or SMS update) + interest since + estimates + accrual
-            cost = sum(l.cost for l in ls)
-            # the active member ID = the one with the most recent contribution (closed IDs report 0 after transfer)
-            act = con.execute("""SELECT member FROM (SELECT member, date FROM epf_passbook WHERE kind='contribution'
-                                 UNION ALL SELECT member, date FROM epf WHERE member<>'(all)' AND contribution IS NOT NULL)
-                                 ORDER BY date DESC LIMIT 1""").fetchone() if con.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='epf_passbook'").fetchone() else \
-                con.execute("SELECT member FROM epf WHERE member<>'(all)' ORDER BY date DESC LIMIT 1").fetchone()
-            last = con.execute("SELECT date, balance FROM epf WHERE member=? AND balance IS NOT NULL ORDER BY date DESC LIMIT 1",
-                               (act["member"] if act else "",)).fetchone()
-            value, pdate = (last["balance"], last["date"]) if last else (cost, today.isoformat())
-            if last:
-                value += con.execute("SELECT COALESCE(SUM(interest),0) FROM epf WHERE member='(all)' AND date>?", (last["date"],)).fetchone()[0] \
-                    if not con.execute("SELECT 1 FROM epf WHERE month='passbook-closing' AND date=?", (last["date"],)).fetchone() else 0
-                value += sum(t["amount"] for t in trades if t["asset"] == a and t["date"] > last["date"] and ":est:" in (t["source_ref"] or ""))
-                rate = c.get("epf_rate", 0.0825)
-                fy0 = dt.date(today.year if today.month >= 4 else today.year - 1, 4, 1)
-                opening = con.execute("SELECT balance FROM epf WHERE month='passbook-opening' AND date=? ORDER BY balance DESC LIMIT 1",
-                                      ((fy0 - dt.timedelta(days=1)).isoformat(),)).fetchone()
-                opening = opening["balance"] if opening else (con.execute("SELECT balance FROM epf WHERE member='(all)' ORDER BY date DESC LIMIT 1").fetchone() or {"balance": 0})["balance"]
-                value += opening * rate * (today - fy0).days / 365
-                value += sum(t["amount"] * rate * max(0, (today - D(t["date"])).days) / 365
-                             for t in trades if t["asset"] == a and t["type"] == "Buy" and t["date"] >= fy0.isoformat())
-            px, units = None, 1
-        elif cls == "NPS":
-            val = con.execute("SELECT v FROM state WHERE k='nps_valuation'").fetchone()
-            cost = sum(l.cost for l in ls)
-            value = cost
-            pdate = today.isoformat()
-            if val:           # official Protean valuation + contributions since (at cost)
-                v = json.loads(val["v"])
-                value = v["value"] + sum(t["amount"] for t in trades if t["asset"] == a and t["type"] == "Buy" and t["date"] > v["date"])
-                pdate = v["date"]
             px, units = None, 1
         else:
             if units <= 1e-6:
@@ -269,9 +309,9 @@ def compute(con=None):
             px, pdate = pb.latest(a)
             value = units * px if px is not None else cost
         tf = flows[a] + [(today, value)]
-        lt_days, ltr, str_, _ = tax_rule(a, cls)
+        lt_days, ltr, str_, _ = tax_rule(names.get(a, a), cls)
         lt_gain = st_gain = 0.0
-        if cls != "PPF" and px is not None:
+        if cls not in VALUED and px is not None:
             for l in ls:
                 g = l.units * px - l.cost
                 if lt_days is not None and (today - l.date).days > lt_days:
@@ -280,8 +320,9 @@ def compute(con=None):
                     st_gain += g
         first_buy = min((l.date for l in ls), default=today)
         holdings.append({
-            "asset": a, "class": cls,
-            "platform": plat_trade.get(a) or plat_default.get(cls, "—"),
+            "key": a, "asset": names.get(a, a), "class": cls,
+            "platform": (plat_trade.get(a) or (plat_default.get(cls, "—"), None))[0],
+            "platform_key": (plat_trade.get(a) or (None, None))[1],
             "units": units, "avg_cost": cost / units if units else 0, "price": px, "price_date": pdate,
             "invested": cost, "value": value, "gain": value - cost,
             "gain_pct": (value - cost) / cost if cost else None,
@@ -294,16 +335,16 @@ def compute(con=None):
     yday = (today - dt.timedelta(days=1)).isoformat()
     for h in holdings:
         prev = None
-        s = pb.series.get(h["asset"], [])
+        s = pb.series.get(h["key"], [])
         older = [p for d, p in s if d < (h["price_date"] or "")]
         if older:
             prev = older[-1]
         h["day_change"] = (h["price"] - prev) * h["units"] if (prev and h["price"]) else 0.0
 
     # cash
-    cash = cash_balances(con)
+    cash = cash_balances(con, today)
     cash_total = sum(x["balance"] for x in cash if x["account_type"] == "bank")
-    card_due = sum(x["balance"] for x in cash if x["account_type"] == "card" and not x.get("stale"))
+    card_due = sum(x["balance"] for x in cash if x["account_type"] == "card")   # stale cards still owe (RULINGS C9)
 
     # class roll-up
     by_class = defaultdict(lambda: {"invested": 0.0, "value": 0.0, "flows": [], "day_change": 0.0})
@@ -333,7 +374,7 @@ def compute(con=None):
         return f"FY{(d.year if d.month >= 4 else d.year - 1) % 100:02d}-{((d.year + 1 if d.month >= 4 else d.year)) % 100:02d}"
     realized_fy = defaultdict(lambda: {"st": 0.0, "lt": 0.0, "proceeds": 0.0})
     for sd, a, cls, bd, u, cost, proc in realized:
-        lt_days = tax_rule(a, cls)[0]
+        lt_days = tax_rule(names.get(a, a), cls)[0]
         k = "lt" if lt_days is not None and (sd - bd).days > lt_days else "st"
         realized_fy[fy(sd)][k] += proc - cost
         realized_fy[fy(sd)]["proceeds"] += proc
@@ -388,6 +429,7 @@ def compute(con=None):
     }
 
 
+
 def build_insights(holdings, classes, top, total, realized_cur, eq_lt, used, today):
     out = []
     if top and total:
@@ -418,10 +460,12 @@ def build_insights(holdings, classes, top, total, realized_cur, eq_lt, used, tod
     return out
 
 
+
 # ---------------------------------------------------------------- history
-def history(con=None, step_days=7):
-    """Real net worth over time: units held on each date x price on that date (split-adjusted)."""
-    con = con or connect()
+def history(con=None, step_days=7, dates=None):
+    """Real net worth over time: units held on each date x price on that date (split-adjusted).
+    `dates` (iterable of datetime.date) values exactly those days instead of stepping every `step_days`."""
+    assert con is not None, "pass a v3 connection"
     c = cfg()
     trades = load_trades(con)
     if not trades:
@@ -430,18 +474,23 @@ def history(con=None, step_days=7):
     _, _, splits, _, ppf_int, _ = replay(trades)
     start = D(trades[0]["date"])
     today = dt.date.today()
-    dates = []
-    d = start
-    while d < today:
-        dates.append(d)
-        d += dt.timedelta(days=step_days)
-    dates.append(today)
+    if dates is not None:
+        dates = sorted({x for x in dates if start <= x <= today})
+    else:
+        dates = []
+        d = start
+        while d < today:
+            dates.append(d)
+            d += dt.timedelta(days=step_days)
+        dates.append(today)
 
     by_asset = defaultdict(list)
     for t in trades:
         by_asset[t["asset"]].append(t)
-    ppf_trades = [t for t in trades if t["asset_class"] == "PPF"]
-    snaps = {r["date"]: json.loads(r["json"]) for r in con.execute("SELECT * FROM snapshots")}
+    vals = defaultdict(list)
+    for v in store.valuations(con):
+        vals[v["instrument"]].append(v)
+    snaps = store.snapshots(con)
 
     held_now = {h for h, ls in replay(trades)[0].items() if sum(l.units for l in ls) > 1e-6}
     corr = {a: anchor_factors(ts, pb, a in held_now) for a, ts in by_asset.items()}
@@ -452,10 +501,15 @@ def history(con=None, step_days=7):
         row = {"date": ds, "invested": 0.0, "value": 0.0, "classes": defaultdict(float)}
         for a, ts in by_asset.items():
             cls = ts[0]["asset_class"]
-            if cls == "PPF":
-                continue
             sub = [t for t in ts if t["date"] <= ds]
             if not sub:
+                continue
+            if cls in VALUED:        # same rule as compute(): latest valuation known on that day + contributions + accrual
+                v, cost, _ = valued_holding(a, cls, sub, [x for x in ppf_int if x[0] <= d] if cls == "PPF" else [],
+                                            [x for x in vals.get(a, []) if x["as_of"][:10] <= ds], d, c)
+                row["invested"] += cost
+                row["value"] += v
+                row["classes"][cls] += v
                 continue
             ls, _, _, _, _, _ = replay(sub)
             units = sum(l.units for l in ls[a])
@@ -468,12 +522,6 @@ def history(con=None, step_days=7):
             row["invested"] += cost
             row["value"] += v
             row["classes"][cls] += v
-        if ppf_trades:
-            pv, pc = ppf_value(ppf_trades, ppf_int, d, c.get("ppf_rate", 0.071))
-            if pc:
-                row["invested"] += pc
-                row["value"] += pv
-                row["classes"]["PPF"] += pv
         s = snaps.get(ds)
         row["cash"] = s.get("cash", 0) if s else None
         row["classes"] = dict(row["classes"])
@@ -510,16 +558,16 @@ def anchor_factors(ts, pb, held_now):
     return f
 
 
-def cash_balances(con):
-    from .cashflow import accounts
-    return accounts(con)
+
+def cash_balances(con, today=None):
+    from .accounts import accounts
+    return accounts(con, today)
 
 
 def snapshot(con=None):
-    con = con or connect()
+    assert con is not None, "pass a v3 connection"
     s = compute(con)
     slim = {k: s[k] for k in ("net_worth", "investments", "invested", "cash", "card_due", "xirr")}
     slim["classes"] = {x["class"]: x["value"] for x in s["classes"]}
-    con.execute("INSERT OR REPLACE INTO snapshots(date,json) VALUES(?,?)", (dt.date.today().isoformat(), json.dumps(slim)))
-    con.commit()
+    store.write_snapshot(con, dt.date.today().isoformat(), slim)
     return s

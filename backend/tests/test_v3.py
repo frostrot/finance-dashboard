@@ -1,0 +1,412 @@
+"""v3 schema: linking, provenance, deterministic ids, idempotent rebuild, invariants (synthetic data only)."""
+import datetime as dt
+import json
+import sqlite3
+import threading
+
+import pytest
+
+from finboard.v3 import documents, pipeline, store
+
+
+@pytest.fixture
+def con(tmp_path, monkeypatch):
+    from finboard.core import config
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"primary_accounts": {"HDFC": "1234"}, "category_rules": [], "self_patterns": ["^JANE DOE"],
+                               "accounts": {"owners": {"bank:sbi:7777": "family"},
+                                            "confirmed": ["card:icici:5678", "bank:kotak:9999", "card:axis:2222"]}}))
+    monkeypatch.setattr(config, "CONFIG", cfg)
+    c = pipeline.connect(tmp_path / "v3.db")
+    yield c
+    c.close()
+
+
+N = [0]
+
+
+def alert(con, account, direction, amount, merchant, ts, ref=None, core="", channel="sms", account_type=None):
+    N[0] += 1
+    rid = f"sms:test-{N[0]}" if channel == "sms" else f"<m{N[0]}@example.com>"
+    store.capture(con, rid, channel, dt.datetime.fromisoformat(ts), "alerts@example.com", "" if channel == "sms" else "Alert", "synthetic")
+    raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (rid,)).fetchone()[0]
+    store.store(con, {"kind": "txn", "ts": ts, "account": account, "account_type": account_type or ("card" if " CC " in account else "bank"),
+                      "direction": direction, "amount": amount, "merchant": merchant, "core": core or merchant, "ref": ref},
+                raw, channel)
+    return rid
+
+
+def ledger(con):
+    return {r["uid"]: dict(r) for r in con.execute("SELECT * FROM v_ledger")}
+
+
+def test_sms_and_email_of_one_payment_are_one_row_with_two_sources(con):
+    alert(con, "HDFC Bank xx1234", "debit", 500, "SHOP NAME", "2026-01-05T10:00:00", ref="600000000001", channel="sms")
+    alert(con, "HDFC Bank xx1234", "debit", 500, "SHOP NAME", "2026-01-05T10:00:30", ref="600000000001", channel="email")
+    pipeline.resolve(con)
+    rows = list(ledger(con).values())
+    assert len(rows) == 1 and rows[0]["amount_p"] == 50000 and rows[0]["sources"] == 2
+    roles = sorted(r["role"] for r in con.execute("SELECT role FROM v_provenance WHERE entity='txn'"))
+    assert roles == ["duplicate", "primary"]
+
+
+def test_card_payment_settlement_links_bank_debit_to_card_credit(con):
+    alert(con, "HDFC Bank xx1234", "debit", 12000, "CREDIT CARD PAYMENT XX5678", "2026-02-01T09:00:00", core="credit card payment XX5678")
+    alert(con, "ICICI CC xx5678", "credit", 12000, "Payment received", "2026-02-02T11:00:00", core="payment received")
+    alert(con, "ICICI CC xx5678", "debit", 3000, "SOME STORE", "2026-02-03T11:00:00")
+    pipeline.resolve(con)
+    link = con.execute("SELECT * FROM v_links WHERE kind='card_settlement'").fetchall()
+    assert len(link) == 1
+    led = {r["account"]: r for r in ledger(con).values() if r["kind"] == "card_payment"}
+    assert led["HDFC Bank xx1234"]["internal"] == 1 and led["ICICI CC xx5678"]["internal"] == 1
+    assert con.execute("SELECT COUNT(*) FROM v_spending").fetchone()[0] == 1          # the purchase only
+
+
+def test_card_debit_is_never_a_card_payment(con):
+    alert(con, "Axis CC xx2222", "debit", 999, "CRED PAY UPI", "2026-02-03T11:00:00", core="paid via CRED UPI")
+    pipeline.resolve(con)
+    assert con.execute("SELECT kind FROM txn").fetchone()[0] == "spend"
+    assert con.execute("SELECT COUNT(*) FROM v_kind_violations").fetchone()[0] == 0
+
+
+def test_own_account_transfer_by_network_reference(con):
+    alert(con, "HDFC Bank xx1234", "debit", 25000, "JANE DOE", "2026-03-01T10:00:00", ref="UTRAB123456789", core="NEFT JANE DOE")
+    alert(con, "Kotak Bank xx9999", "credit", 25000, "JANE DOE", "2026-03-01T10:05:00", ref="UTRAB123456789", core="NEFT JANE DOE")
+    pipeline.resolve(con)
+    l = con.execute("SELECT * FROM link WHERE kind='own_transfer'").fetchall()
+    assert len(l) == 1 and l[0]["rule"] == "same reference"
+    assert con.execute("SELECT COUNT(*) FROM v_ledger WHERE internal=1").fetchone()[0] == 2
+
+
+def test_transfer_to_family_account_is_family_support(con):
+    alert(con, "HDFC Bank xx1234", "debit", 5000, "SOMEONE", "2026-03-01T10:00:00", core="IMPS SOMEONE")
+    alert(con, "SBI Bank xx7777", "credit", 5000, "JANE DOE", "2026-03-01T10:05:00", core="IMPS")
+    pipeline.resolve(con)
+    row = con.execute("SELECT kind, category, link_kind FROM v_ledger WHERE account='HDFC Bank xx1234'").fetchone()
+    assert tuple(row) == ("spend", "Family support", "family_transfer")
+    assert con.execute("SELECT included FROM account WHERE key LIKE 'bank:sbi:%'").fetchone()[0] == 0
+
+
+def test_bank_debit_funds_the_trade_from_a_tradebook(con):
+    alert(con, "HDFC Bank xx1234", "debit", 10000, "INDIAN CLEARING CORP", "2026-04-02T09:00:00", core="ACH D- INDIAN CLEARING CORP")
+    from finboard.v3 import authority
+    authority.save(con, "tb.csv", "tradebook", [{"asset": "FUND A", "cls": "Mutual Funds", "date": "2026-04-03", "side": "buy",
+                                                 "units": 100.0, "price": 100.0, "platform": "Example Broker"}])
+    pipeline.resolve(con)
+    l = con.execute("SELECT * FROM v_links WHERE kind='investment_funding'").fetchall()
+    assert len(l) == 1 and l[0]["instrument"] == "FUND A"
+    t = con.execute("SELECT * FROM v_trades").fetchone()
+    assert t["funded_by_txn_id"] == l[0]["txn_id"] and t["platform"] == "Example Broker"
+    assert con.execute("SELECT source_kind FROM v_provenance WHERE entity='trade'").fetchone()[0] == "document"
+
+
+def test_registrar_statement_is_exact_and_provenance_is_rows_not_strings(con):
+    from finboard.v3 import authority
+    documents.save(con, "seed_sheet", "seed", {"rows": [
+        {"row": 2, "date": "2026-01-05", "asset_class": "Mutual Funds", "asset": "FUND A", "type": "SIP", "units": 100.0, "price": 50, "amount": 5000},
+        {"row": 3, "date": "2026-02-05", "asset_class": "Mutual Funds", "asset": "FUND A", "type": "SIP", "units": 99.0, "price": 50, "amount": 4950}]})
+    authority.save(con, "cas1", "cas_mf", [{"asset": "FUND A", "cls": "Mutual Funds", "date": "2026-01-06", "side": "buy", "units": 100.25, "price": 49.88}],
+                   "2026-01-01", "2026-03-31", assets=["FUND A"])
+    for _ in range(3):
+        pipeline.resolve(con)
+    rows = con.execute("SELECT date, units, origin FROM trade").fetchall()
+    assert [tuple(r) for r in rows] == [("2026-01-06", 100.25, "seed")]
+    roles = sorted(r[0] for r in con.execute("SELECT role FROM trade_source"))
+    assert roles == ["corrected", "created"]                                   # no growing source strings
+
+
+def test_partial_refunds_many_to_one(con):
+    alert(con, "Axis CC xx2222", "debit", 1000, "MARKETPLACE", "2026-05-01T10:00:00")
+    alert(con, "Axis CC xx2222", "credit", 300, "MARKETPLACE", "2026-05-03T10:00:00", core="MARKETPLACE refund")
+    alert(con, "Axis CC xx2222", "credit", 200, "MARKETPLACE", "2026-05-04T10:00:00", core="MARKETPLACE refund")
+    pipeline.resolve(con)
+    assert con.execute("SELECT COUNT(*) FROM link WHERE kind='refund'").fetchone()[0] == 2
+    assert con.execute("SELECT refunded_p FROM v_ledger WHERE direction='debit'").fetchone()[0] == 50000
+
+
+def test_resolve_and_rebuild_are_idempotent(con):
+    alert(con, "HDFC Bank xx1234", "debit", 500, "SHOP", "2026-01-05T10:00:00", ref="600000000001")
+    alert(con, "HDFC Bank xx1234", "debit", 12000, "CREDIT CARD PAYMENT", "2026-02-01T09:00:00", core="credit card payment")
+    alert(con, "ICICI CC xx5678", "credit", 12000, "Payment received", "2026-02-02T11:00:00", core="payment received")
+    documents.save(con, "bank_statement", "stmt.pdf", {"account": "HDFC Bank xx1234", "rows": [
+        {"date": "2026-01-05", "desc": "UPI/600000000001/SHOP", "amount": 500, "direction": "debit", "balance": 9500},
+        {"date": "2026-01-06", "desc": "NEFT SALARY EMPLOYER", "amount": 1000, "direction": "credit", "balance": 10500}]},
+        "2026-01-01", "2026-01-31", account="HDFC Bank xx1234")
+    pipeline.resolve(con)
+    assert con.execute("SELECT COUNT(*) FROM txn").fetchone()[0] == 4                  # statement line added, alert confirmed
+    a = pipeline.fingerprint(con)
+    pipeline.resolve(con)
+    assert pipeline.fingerprint(con) == a
+    pipeline.rebuild(con)              # these synthetic alerts have no parseable body: only the statement survives
+    b = pipeline.fingerprint(con)
+    pipeline.rebuild(con)
+    assert pipeline.fingerprint(con) == b
+
+
+SMS = "Debit INR 500.00 Axis Bank A/c XX9999 05-01-26 10:00:00 UPI/P2M/600000000001/SHOP NAME Not you? SMS BLOCKALL"
+MAIL = "INR 500.00 has been debited from A/c no. XX9999 on 05-01-26 at 10:00:30 IST. Info- UPI/P2M/600000000001/SHOP NAME/Axis Bank/UPI."
+
+
+def test_rebuild_from_raw_messages_reproduces_the_ledger(con):
+    when = dt.datetime(2026, 1, 5, 10, 0)
+    for ref, ch, body in (("sms:guid-1", "sms", SMS), ("<m1@example.com>", "email", MAIL)):
+        assert store.capture(con, ref, ch, when, "alerts@axisbank.com", "" if ch == "sms" else "Debit alert", body)
+        store.process(con, ref, ch, when, "alerts@axisbank.com", "" if ch == "sms" else "Debit alert", body)
+    assert not store.capture(con, "sms:guid-1", "sms", when, "alerts@axisbank.com", "", SMS)
+    pipeline.resolve(con)
+    before = [tuple(r) for r in con.execute("SELECT uid, amount_p, ref FROM txn")]
+    assert len(before) == 1 and before[0][1:] == (50000, "600000000001")
+    pipeline.rebuild(con)
+    pipeline.rebuild(con)
+    assert [tuple(r) for r in con.execute("SELECT uid, amount_p, ref FROM txn")] == before
+
+
+def test_one_new_message_changes_no_other_uid(con):
+    for i in range(5):
+        alert(con, "HDFC Bank xx1234", "debit", 100 + i, f"SHOP {i}", f"2026-01-0{i + 1}T10:00:00")
+    pipeline.resolve(con)
+    before = {r[0]: tuple(r) for r in con.execute("SELECT uid, id, amount_p FROM txn")}
+    alert(con, "HDFC Bank xx1234", "debit", 100, "SHOP 0", "2026-01-01T09:00:00")       # same amount, earlier, other message
+    pipeline.resolve(con)
+    after = {r[0]: tuple(r) for r in con.execute("SELECT uid, id, amount_p FROM txn")}
+    assert all(after.get(u) == v for u, v in before.items()) and len(after) == len(before) + 1
+
+
+def test_a_second_link_for_the_same_row_raises(con):
+    alert(con, "HDFC Bank xx1234", "debit", 12000, "CREDIT CARD PAYMENT", "2026-02-01T09:00:00", core="credit card payment")
+    alert(con, "ICICI CC xx5678", "credit", 12000, "Payment received", "2026-02-02T11:00:00", core="payment received")
+    pipeline.resolve(con)
+    l = con.execute("SELECT * FROM link").fetchone()
+    with pytest.raises(sqlite3.IntegrityError):
+        con.execute("INSERT INTO link(kind, txn_id, other_txn_id) VALUES('card_settlement', ?, ?)", (l["txn_id"], l["other_txn_id"]))
+
+
+def test_default_taxonomy_seeds_cleanly(con):
+    from finboard.v3 import schema
+    schema.seed_categories(con)
+    groups = con.execute("SELECT COUNT(*) FROM category WHERE parent_id IS NULL").fetchone()[0]
+    assert groups == len(schema.GROUPS)
+    both = con.execute("""SELECT COUNT(*) FROM category g JOIN category c ON c.parent_id = g.id AND c.name = g.name""").fetchone()[0]
+    assert both >= 2                                   # "Other income" and "Refunds" exist as a group and as a category
+    assert con.execute("SELECT essential FROM category WHERE name='Essentials'").fetchone()[0] == 1
+    alert(con, "HDFC Bank xx1234", "debit", 2000, "BIGBASKET", "2026-01-05T10:00:00")
+    pipeline.resolve(con)
+    r = con.execute("SELECT category, category_group, essential FROM v_ledger").fetchone()
+    assert tuple(r) == ("Groceries", "Essentials", 1)
+
+
+def test_reader_never_sees_a_half_resolved_ledger(con, tmp_path, monkeypatch):
+    for i in range(3):
+        alert(con, "HDFC Bank xx1234", "debit", 100 + i, f"SHOP {i}", f"2026-01-0{i + 1}T10:00:00")
+    pipeline.resolve(con)
+    reader = sqlite3.connect(str(tmp_path / "v3.db"), check_same_thread=False)
+    total = lambda: reader.execute("SELECT COUNT(*), COALESCE(SUM(amount_p),0) FROM txn").fetchone()
+    before = total()
+    seen = []
+    from finboard.v3 import links
+    real = links.build
+
+    def spy(c):
+        t = threading.Thread(target=lambda: seen.append(total()))      # another connection, mid-resolve
+        t.start()
+        t.join()
+        return real(c)
+    monkeypatch.setattr(links, "build", spy)
+    alert(con, "HDFC Bank xx1234", "debit", 999, "NEW SHOP", "2026-01-09T10:00:00")
+    pipeline.resolve(con)
+    assert seen == [before]                                                     # the old ledger, not a torn one
+    assert total() == (before[0] + 1, before[1] + 99900)
+    assert pipeline.ledger_version(con) == 2
+
+
+def notice(con, card, received, notice_kind, due=None, total=None, stmt=None, minimum=None):
+    N[0] += 1
+    rid = f"sms:notice-{N[0]}"
+    store.capture(con, rid, "sms", dt.datetime.fromisoformat(received + "T09:00:00"), "issuer", "", "synthetic")
+    raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (rid,)).fetchone()[0]
+    store.store(con, {"kind": "card_statement", "bank": "ICICI", "last4": card, "ts": received + "T09:00:00", "amount": total,
+                      "notice": notice_kind, "due_date": due, "statement_date": stmt, "min_due": minimum}, raw, "sms")
+
+
+def test_statement_and_reminders_are_one_card_cycle(con):
+    notice(con, "5678", "2026-03-13", "statement", due="2026-04-01", total=5000, minimum=250)   # statement mail
+    notice(con, "5678", "2026-03-19", "statement", total=5000)                                  # "statement sent" SMS, no due date
+    notice(con, "5678", "2026-03-28", "reminder", due="2026-04-01", total=3000)                 # after a partial payment
+    notice(con, "5678", "2026-03-31", "reminder", due="2026-04-01", total=3000)
+    notice(con, "5678", "2026-04-13", "statement", due="2026-05-01", total=7000, stmt="2026-04-12")
+    pipeline.resolve(con)
+    rows = con.execute("SELECT statement_date, due_date, total_due_p, min_due_p, notices FROM v_card_cycles ORDER BY due_date").fetchall()
+    assert [tuple(r) for r in rows] == [("2026-03-13", "2026-04-01", 500000, 25000, 4), ("2026-04-12", "2026-05-01", 700000, None, 1)]
+    assert con.execute("SELECT COUNT(*) FROM card_cycle_source").fetchone()[0] == 5
+
+
+def test_account_identity_ignores_issuer_spelling_and_single_alert_accounts_are_unconfirmed(con):
+    alert(con, "IDFC First CC xx4321", "debit", 100, "SHOP A", "2026-01-05T10:00:00")
+    alert(con, "IDFC FIRST Bank CC xx4321", "debit", 200, "SHOP B", "2026-02-05T10:00:00")
+    alert(con, "IDFC First CC xx4321", "debit", 300, "SHOP C", "2026-03-05T10:00:00")
+    alert(con, "Example Bank xx8888", "debit", 999, "ODD ALERT", "2026-03-05T10:00:00")     # seen once: unconfirmed
+    pipeline.resolve(con)
+    acc = {r["account_key"]: r for r in con.execute("SELECT * FROM v_accounts WHERE type IN ('bank','card')")}
+    assert acc["card:idfc first:4321"]["rows"] == 3 and acc["card:idfc first:4321"]["status"] == "confirmed"
+    assert acc["bank:example:8888"]["status"] == "unconfirmed" and acc["bank:example:8888"]["included"] == 0
+    assert con.execute("SELECT SUM(amount_p) FROM v_spending").fetchone()[0] == 60000         # the unconfirmed row is out
+
+
+def test_owner_matches_the_full_account_key_not_the_last4(con):
+    alert(con, "SBI Bank xx7777", "credit", 5000, "GRANDPA", "2026-03-01T10:00:00")
+    alert(con, "HDFC Bank xx7777", "debit", 100, "SHOP", "2026-03-01T10:00:00")             # same last4, my account
+    pipeline.resolve(con)
+    own = {r[0]: r[1] for r in con.execute("SELECT key, owner FROM account WHERE last4='7777'")}
+    assert own == {"bank:sbi:7777": "family", "bank:hdfc:7777": "self"}
+
+
+def test_live_capture_order_and_rebuild_give_identical_uids(con):
+    when_sms, when_mail = dt.datetime(2026, 1, 5, 10, 0, 5), dt.datetime(2026, 1, 5, 10, 0, 0)
+    # live: the SMS is captured and resolved first; the email (timestamped earlier) arrives later
+    store.capture(con, "sms:guid-9", "sms", when_sms, "alerts@axisbank.com", "", SMS)
+    store.process(con, "sms:guid-9", "sms", when_sms, "alerts@axisbank.com", "", SMS)
+    pipeline.resolve(con)
+    store.capture(con, "<m9@example.com>", "email", when_mail, "alerts@axisbank.com", "Debit alert", MAIL)
+    store.process(con, "<m9@example.com>", "email", when_mail, "alerts@axisbank.com", "Debit alert", MAIL)
+    pipeline.resolve(con)
+    live = [tuple(r) for r in con.execute("SELECT uid, id FROM txn")]
+    pipeline.rebuild(con)
+    assert [tuple(r) for r in con.execute("SELECT uid, id FROM txn")] == live and len(live) == 1
+
+
+def test_resolve_upserts_only_what_changed(con):
+    for i in range(4):
+        alert(con, "HDFC Bank xx1234", "debit", 100 + i, f"SHOP {i}", f"2026-01-0{i + 1}T10:00:00", ref=f"60000000001{i}")
+    pipeline.resolve(con)
+    v = pipeline.ledger_version(con)
+    out = pipeline.resolve(con)                                         # nothing new: no writes, version unchanged
+    assert out["sync"]["txn"]["upserted"] == 0 and pipeline.ledger_version(con) == v
+    alert(con, "HDFC Bank xx1234", "debit", 999, "NEW", "2026-02-01T10:00:00", ref="600000000099")
+    out = pipeline.resolve(con)
+    assert out["sync"]["txn"]["upserted"] == 1 and out["changed_since"] == "2026-02-01" and pipeline.ledger_version(con) == v + 1
+
+
+def test_capture_dedupe_requires_identical_text(con):
+    when = dt.datetime(2026, 1, 5, 10, 0)
+    assert store.capture(con, "sms:1234", "sms", when, "BANK", "", "first message")
+    assert not store.capture(con, "sms:1234", "sms", when, "BANK", "", "first message")       # the same message again
+    assert store.capture(con, "sms:1234", "sms", when, "BANK", "", "a different message")     # a reused ROWID ref
+    assert con.execute("SELECT COUNT(*) FROM raw_message").fetchone()[0] == 2
+
+
+def test_watcher_coalesces_resolves(monkeypatch):
+    import time
+    from finboard.v3 import jobs
+    runs = []
+    c = jobs.Coalescer(every=0.3)
+    monkeypatch.setattr(c, "_run", lambda: (runs.append(time.monotonic()), setattr(c, "last", time.monotonic()),
+                                           setattr(c, "pending", False), setattr(c, "timer", None)))
+    assert c() == "resolved"
+    assert c() == "coalesced" and c() == "coalesced"          # a burst inside the window: one trailing resolve
+    time.sleep(0.6)
+    assert len(runs) == 2
+
+
+def test_family_money_is_linked_in_both_directions(con):
+    alert(con, "HDFC Bank xx1234", "debit", 5000, "SOMEONE", "2026-03-01T10:00:00", core="IMPS SOMEONE")      # out
+    alert(con, "SBI Bank xx7777", "credit", 5000, "JANE DOE", "2026-03-01T10:05:00", core="IMPS")
+    alert(con, "SBI Bank xx7777", "debit", 7000, "JANE DOE", "2026-03-10T09:00:00", core="NEFT")              # in
+    alert(con, "HDFC Bank xx1234", "credit", 7000, "GRANDPARENT", "2026-03-10T11:00:00", core="NEFT GRANDPARENT")
+    pipeline.resolve(con)
+    rows = con.execute("""SELECT f.account fa, f.direction fd, m.account ma, m.direction md FROM link l
+                          JOIN v_ledger f ON f.id = l.txn_id JOIN v_ledger m ON m.id = l.other_txn_id
+                          WHERE l.kind='family_transfer' ORDER BY f.date""").fetchall()
+    assert [tuple(r) for r in rows] == [("HDFC Bank xx1234", "debit", "SBI Bank xx7777", "credit"),
+                                        ("SBI Bank xx7777", "debit", "HDFC Bank xx1234", "credit")]
+    credit = con.execute("SELECT link_kind, linked_txn_id IS NOT NULL FROM v_ledger WHERE account='HDFC Bank xx1234' AND direction='credit'").fetchone()
+    assert tuple(credit) == ("family_transfer", 1)
+
+
+def test_requested_resolve_is_served_and_cleared(con, monkeypatch, tmp_path):
+    import time
+    from finboard.v3 import jobs
+    alert(con, "HDFC Bank xx1234", "debit", 100, "SHOP", "2026-01-01T10:00:00", ref="600000000777")
+    pipeline.resolve(con)
+    con.execute("INSERT INTO state(k, v) VALUES('resolve_requested', '2026-01-02T00:00:00')")
+    assert jobs.resolve_requested(con)
+    served = []
+    c = jobs.Coalescer(every=0.0)
+    monkeypatch.setattr(c, "_run", lambda: served.append(pipeline.resolve(pipeline.connect(tmp_path / "v3.db"))))
+    import threading
+    stop = threading.Event()
+    t = jobs.watch_requests(c, every=0.05, path=tmp_path / "v3.db", stop=stop)
+    deadline = time.time() + 3
+    while jobs.resolve_requested(con) and time.time() < deadline:
+        time.sleep(0.05)
+    stop.set()
+    t.join(1)
+    assert not jobs.resolve_requested(con) and served and served[0]["served_request"] == "2026-01-02T00:00:00"
+
+
+def test_schema_create_is_atomic_and_skipped_when_unchanged(tmp_path):
+    """Concurrent connects must never drop/recreate views under each other (live crash 2026-12-03)."""
+    import threading
+    from finboard.v3 import pipeline, schema
+    db = tmp_path / "c.db"
+    pipeline.connect(db).close()
+    errors = []
+
+    def worker():
+        try:
+            for _ in range(20):
+                c = pipeline.connect(db)
+                c.execute("SELECT COUNT(*) FROM v_ledger").fetchone()
+                c.close()
+        except Exception as e:          # pragma: no cover - the failure we guard against
+            errors.append(e)
+    ts = [threading.Thread(target=worker) for _ in range(6)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert errors == []
+    c = pipeline.connect(db)
+    assert c.execute("SELECT v FROM schema_meta WHERE k='fingerprint'").fetchone()[0] == schema.fingerprint()
+
+
+def card_pdf(con, key, rows, partial=False):
+    """rows: (date, desc, amount, credit)"""
+    payload = {"account": "Axis CC xx2222", "rows": [{"date": d, "desc": desc, "amount": a, "credit": c, "merchant": desc} for d, desc, a, c in rows]}
+    if partial:
+        payload["partial"] = True
+    documents.save(con, "card_statement", key, payload, min(r[0] for r in rows), max(r[0] for r in rows), account="Axis CC xx2222")
+
+
+def test_statement_lines_merge_into_alerts_exact_and_billed_amount(con):
+    alert(con, "Axis CC xx2222", "debit", 1000, "GROCER", "2026-05-01T10:00:00")
+    alert(con, "Axis CC xx2222", "debit", 2000, "FUEL STATION", "2026-05-02T10:00:00")
+    card_pdf(con, "stmt-may.pdf", [("2026-05-01", "GROCER", 1000, False), ("2026-05-02", "FUEL STATION", 2020, False),
+                                   ("2026-05-03", "NO ALERT SHOP", 500, False)])
+    pipeline.resolve(con)
+    uids = {r["merchant_raw"]: r for r in con.execute("SELECT * FROM txn")}
+    assert len(uids) == 3                                                      # 2 alerts kept, 1 statement-only line added
+    assert uids["FUEL STATION"]["amount_p"] == 202000 and uids["FUEL STATION"]["origin"] == "alert"   # billed amount adopted
+    roles = {r[0] for r in con.execute("SELECT role FROM txn_source s JOIN txn t ON t.id = s.txn_id WHERE t.merchant_raw='GROCER'")}
+    assert roles == {"primary", "confirmed"}
+
+
+def test_reimported_statement_does_not_duplicate_lines(con):
+    alert(con, "Axis CC xx2222", "debit", 1000, "GROCER", "2026-05-01T10:00:00")
+    lines = [("2026-05-01", "GROCER", 1000, False), ("2026-05-03", "NO ALERT SHOP", 500, False), ("2026-05-03", "NO ALERT SHOP", 500, False)]
+    card_pdf(con, "carried-over", lines[1:2], partial=True)            # what an older copy kept of the statement
+    pipeline.resolve(con)
+    before = [tuple(r) for r in con.execute("SELECT uid, amount_p FROM txn ORDER BY uid")]
+    card_pdf(con, "stmt-may.pdf", lines)                                # the full PDF re-imported
+    pipeline.resolve(con)
+    rows = con.execute("SELECT merchant_raw, COUNT(*) FROM txn GROUP BY 1").fetchall()
+    assert {r[0]: r[1] for r in rows} == {"GROCER": 1, "NO ALERT SHOP": 2}    # two real purchases, not three
+    once = pipeline.fingerprint(con)
+    card_pdf(con, "stmt-may-copy.pdf", lines)                           # imported again under another name
+    pipeline.resolve(con)
+    assert pipeline.fingerprint(con) == once
+    assert len(before) == 2
+
+
+def test_fuel_surcharge_line_merges_without_a_shared_name(con):
+    alert(con, "Axis CC xx2222", "debit", 2000, "HP PETROL PUMP 12", "2026-05-02T10:00:00")
+    card_pdf(con, "stmt.pdf", [("2026-05-02", "SOME OUTLET", 2023.60, False)])        # 2000 + 1% + 18% GST on it
+    pipeline.resolve(con)
+    assert [tuple(r) for r in con.execute("SELECT origin, amount_p FROM txn")] == [("alert", 202360)]

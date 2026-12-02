@@ -1,0 +1,356 @@
+"""HTTP contract (docs/API.md, api/schemas.py) on a synthetic schema-v3 database: every response is validated
+against its pydantic model, plus filters, errors, security, the legacy endpoint and SPA serving."""
+import json
+
+import pytest
+
+import synthetic
+from synthetic import TODAY, months_ago
+
+
+@pytest.fixture
+def db(tmp_path):
+    from finboard.core import config
+    config.CONFIG.write_text(json.dumps({"category_rules": [], "target_allocation": {"Mutual Funds": 0.6, "Cash": 0.4},
+                                         "monthly_budget": {"Groceries": 2500}}))
+    con = synthetic.build(tmp_path / "s.db")
+    yield con
+    con.close()
+
+
+@pytest.fixture
+def client(db, monkeypatch):
+    from flask.testing import FlaskClient
+    from finboard.analytics import materialize
+    from finboard.api import server
+    materialize.run(db)
+    db.execute("INSERT INTO state(k, v) VALUES ('ledger_version', '7')")
+    db.commit()
+    monkeypatch.setattr(server, "connect", lambda: db)
+    monkeypatch.delenv("FIN_PORT", raising=False)
+
+    class LoopbackClient(FlaskClient):           # requests arrive as the browser on this machine sends them
+        def open(self, *args, **kw):
+            kw.setdefault("base_url", "http://127.0.0.1:8765")
+            return super().open(*args, **kw)
+
+    monkeypatch.setattr(server.app, "test_client_class", LoopbackClient)
+    monkeypatch.setitem(server.app.config, "VALIDATE_RESPONSES", True)      # every response must match api/schemas.py
+    server._cache.clear()
+    yield server.app.test_client()
+    server._cache.clear()
+
+
+ENDPOINTS = ["/api/health", "/api/version", "/api/meta", "/api/overview", "/api/networth",
+             "/api/networth/history", "/api/networth/history?step=month", "/api/cashflow",
+             "/api/cashflow?period=6m&compare=prev&split=category", "/api/spending", "/api/spending?compare=prev,yoy,avg",
+             "/api/income", "/api/txns", "/api/txns?facets=0", "/api/txns/1", "/api/investments",
+             "/api/investments?group_by=platform", "/api/investments?group_by=instrument",
+             "/api/investments/holding?instrument=INE000000001", "/api/investments/contributions", "/api/investments/sips",
+             "/api/investments/allocation", "/api/investments/tax", "/api/recurring", "/api/accounts", "/api/liabilities",
+             "/api/review/uncategorised", "/api/system", "/api/overview?include_family=1"]
+
+
+@pytest.mark.parametrize("url", ENDPOINTS)
+def test_every_endpoint_matches_its_schema(client, url):
+    r = client.get(url)
+    assert r.status_code == 200 and r.is_json, r.data[:300]
+
+
+def test_schema_rejects_drift():
+    from pydantic import ValidationError
+    from finboard.api import schemas
+    with pytest.raises(ValidationError):
+        schemas.validate("Version", {"ledger_version": "1", "feeds": {}, "oldest_feed": None, "oldest_feed_at": None,
+                                     "generated": "x", "surprise": 1})
+
+
+def test_typescript_is_generated_for_every_model():
+    from finboard.api import schemas
+    ts = schemas.typescript()
+    for name in schemas.MODELS:
+        assert f"export interface {name} " in ts
+    assert "  from: string;" in ts and "  class: string;" in ts
+
+
+def test_version_and_freshness(client, db):
+    import datetime as dt
+    v = client.get("/api/version").json
+    assert v["ledger_version"] == "7" and v["oldest_feed"] == "mail"                   # never reported -> oldest
+    assert all(f["lag"] is None and f["late"] for f in v["feeds"].values())
+    now = dt.datetime.now()
+    db.execute("INSERT INTO state(k, v) VALUES ('gmail_last_sync', ?), ('sms_last_sync', ?)",
+               ((now - dt.timedelta(minutes=10)).isoformat(timespec="seconds"), (now - dt.timedelta(minutes=5)).isoformat(timespec="seconds")))
+    db.execute("INSERT INTO runs(job, started, finished, ok) VALUES ('live', ?, ?, 1)",
+               ((now - dt.timedelta(days=4)).isoformat(timespec="seconds"),) * 2)
+    v = client.get("/api/version").json
+    # compared as datetimes and relative to each feed's cadence: 4-day-old prices are the worst, fresh mail is fine
+    assert v["oldest_feed"] == "prices" and v["feeds"]["prices"]["late"] and not v["feeds"]["mail"]["late"]
+    assert client.get("/api/system").json["sms_cursor_reset"] is None
+
+
+def test_overview_shape(client):
+    o = client.get("/api/overview").json
+    ids = {m["id"] for m in o["metrics"]}
+    assert {"net_worth", "savings_rate_12m", "burn", "runway_months", "emergency_cover", "categorised_share"} <= ids
+    assert o["net_worth"]["value"] == next(m["value"] for m in o["metrics"] if m["id"] == "net_worth")
+    assert o["this_month"]["month"] == TODAY.strftime("%Y-%m") and len(o["series"]) == 13
+    assert any(a["kind"] == "card_due" for a in o["attention"])
+    assert o["net_worth"]["investments_30d_ago"] is not None                           # from networth_daily
+
+
+def test_spending_tree_and_drilldown(client):
+    r = client.get("/api/spending?period=last_month&compare=prev,avg&levels=category,merchant&top=3").json
+    assert r["levels"] == ["category", "merchant"] and r["tree"]["value"] == 31349
+    assert {"prev", "avg"} <= set(r["tree"]["compare"]) and r["period"]["partial"] is False
+    assert client.get("/api/spending?period=last_month&account_type=card").json["tree"]["value"] == 649 + 3000 + 1200 - 500
+    full = client.get("/api/spending?period=last_month").json["tree"]
+    ess = next(g for g in full["children"] if g["label"] == "Essentials")
+    groc = next(c for c in ess["children"] if c["label"] == "Groceries")
+    assert groc["budget"] == 2500
+    shop = groc["children"][0]
+    q = client.get("/api/txns", query_string={**shop["filters"], "kind": "spend"}).json
+    assert q["debit"] == shop["value"] and q["total"] == shop["count"]                 # node -> exactly its rows
+    q = client.get("/api/txns", query_string={**ess["filters"], "kind": "spend"}).json
+    assert q["debit"] == ess["value"]
+
+
+def test_income_tree(client):
+    t = client.get("/api/income?period=last_month").json["tree"]
+    assert t["value"] == 100000 and t["children"][0]["label"] == "Earned"
+
+
+def test_cashflow_compare_and_split(client):
+    r = client.get("/api/cashflow?period=3m&compare=yoy&split=group&top=2").json
+    assert len(r["series"]) == 3 and r["compare"]["mode"] == "yoy"
+    assert r["split"]["keys"][-1]["key"] == "others" and len(r["split"]["rows"]) == 3
+    assert r["totals"]["income"] == sum(x["income"] for x in r["series"])
+
+
+def test_txns_filters_facets_and_detail(client):
+    r = client.get("/api/txns?kind=spend&rail=upi&month=" + months_ago(1, 1).strftime("%Y-%m")).json
+    assert r["total"] == 2 and r["debit"] == 27000
+    assert {f["label"] for f in r["facets"]["group"]} >= {"Essentials", "Unclassified"}
+    assert {f["key"] for f in r["facets"]["rail"]} >= {"upi", "card"}                  # own filter ignored in its facet
+    row = r["rows"][0]
+    assert row["account"]["key"] == "bank:axis:9999" and row["rail"] == {"key": "upi", "label": "UPI"}
+    acct = client.get("/api/txns?account=card:example:1234&facets=0&limit=1000").json
+    assert acct["total"] > 0 and all(x["account"]["key"] == "card:example:1234" for x in acct["rows"])
+    page = client.get("/api/txns?limit=2&offset=1&sort=amount&dir=asc&facets=0").json
+    assert len(page["rows"]) == 2 and "facets" not in page and page["rows"][0]["amount"] <= page["rows"][1]["amount"]
+    d = client.get(f"/api/txns/{row['id']}").json
+    assert d["txn"]["id"] == row["id"] and d["sources"][0]["role"] == "primary"
+    assert client.get("/api/txns/99999").status_code == 404
+
+
+def test_investments_endpoints(client):
+    inv = client.get("/api/investments?group_by=instrument").json
+    assert {r["key"] for r in inv["rows"]} == {"INF000000001", "INE000000001", "EPF:EPF"}
+    h = client.get("/api/investments/holding?instrument=INE000000001").json
+    assert h["lots"][0]["units"] == 5 and h["trades"][0]["type"] == "Sell"
+    assert client.get("/api/investments/allocation").json["band"] == 0.05
+    c = client.get("/api/investments/contributions?period=6m").json
+    assert len(c["rows"]) == 6 and c["materialized"] is True
+    nw = client.get("/api/networth").json
+    assert nw["label"] == "Net worth" and nw["xirr_basis"]
+    hist = client.get("/api/networth/history?step=month").json
+    assert hist["materialized"] and hist["points"][-1]["date"] == TODAY.isoformat()
+    assert hist["points"][-1]["value"] == pytest.approx(client.get("/api/investments").json["total"]["value"])
+
+
+def test_recurring_and_liabilities(client):
+    r = client.get("/api/recurring?days=40").json
+    assert r["materialized"] and r["summary"]["active"] >= 3 and r["upcoming"]
+    assert all(s["status"] == "active" for s in client.get("/api/recurring?status=active").json["streams"])
+    lb = client.get("/api/liabilities").json
+    assert lb["cards"][0]["due_date"] and lb["cards"][0]["limit"] == 100000            # limit from the statement
+
+
+def test_system_reports_coverage_and_verify(client, db):
+    from finboard.analytics import verify
+    verify.run(db)
+    s = client.get("/api/system").json
+    assert s["verify"]["checks"] and s["link_coverage"] and s["ledger"]["version"] == "7"
+    assert any(m["status"] == "missing" for m in s["months"])
+
+
+def test_bad_parameters_are_400(client):
+    for url in ("/api/spending?period=fortnight", "/api/spending?levels=colour", "/api/spending?compare=never",
+                "/api/txns?min=abc", "/api/txns?sort=nope", "/api/txns?limit=x", "/api/investments?group_by=planet",
+                "/api/cashflow?split=planet", "/api/investments/holding", "/api/cashflow?from=2026-02-01&to=2026-01-01",
+                "/api/networth/history?step=hour", "/api/recurring?status=sleeping"):
+        r = client.get(url)
+        assert r.status_code == 400 and "error" in r.json, url
+    assert client.get("/api/investments/holding?instrument=NOPE").status_code == 404
+    assert client.get("/api/nope").status_code == 404
+
+
+def test_spa_fallback_and_assets(client, tmp_path, monkeypatch):
+    from finboard.api import server
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<!doctype html><div id=root></div>")
+    (dist / "assets" / "app-abc.js").write_text("console.log(1)")
+    monkeypatch.setattr(server, "DIST", dist)
+    assert b"id=root" in client.get("/investments/Stocks").data
+    a = client.get("/assets/app-abc.js")
+    assert a.status_code == 200 and "immutable" in a.headers["Cache-Control"]
+
+
+# ---------------------------------------------------------------- security (RULINGS C22)
+@pytest.mark.parametrize("host", ["localhost.attacker.example", "evil.example:8765", "127.0.0.1:9999", "localhost", "10.0.0.5:8765"])
+def test_foreign_host_headers_are_rejected(client, host):
+    r = client.get("/api/health", headers={"Host": host})
+    assert r.status_code == 400 and r.json["error"] == "forbidden host"
+
+
+def test_loopback_hosts_allowed_and_no_cors(client):
+    for host in ("127.0.0.1:8765", "localhost:8765"):
+        r = client.get("/api/health", headers={"Host": host, "Origin": "http://localhost.attacker.example"})
+        assert r.status_code == 200 and "Access-Control-Allow-Origin" not in r.headers
+
+
+# ---------------------------------------------------------------- schema check and legacy endpoint (RULINGS C5, C21)
+def test_incomplete_schema_is_503_with_missing_list(client, tmp_path, monkeypatch):
+    import sqlite3
+    from finboard.api import server
+    bare = sqlite3.connect(tmp_path / "bare.db", check_same_thread=False)
+    bare.row_factory = sqlite3.Row
+    monkeypatch.setattr(server, "connect", lambda: bare)
+    r = client.get("/api/overview")
+    assert r.status_code == 503 and "v_ledger" in r.json["missing"]
+    assert client.get("/api/health").status_code == 200
+
+
+def test_every_store_function_runs_on_a_fresh_v3_db(tmp_path):
+    """C5: the store contract holds on a freshly created schema (no rows)."""
+    import sqlite3
+    from finboard.analytics import store
+    from finboard.v3 import schema
+    con = sqlite3.connect(tmp_path / "fresh.db")
+    con.row_factory = sqlite3.Row
+    schema.create(con)
+    assert store.missing(con) == []
+    for fn in (store.txns, store.trades, store.price_rows, store.valuations, store.reconciliation, store.balances_latest,
+               store.card_cycles, store.link_coverage, store.kind_violations, store.month_coverage, store.snapshots,
+               store.networth_daily, store.recurring_streams, store.health, store.feed_state):
+        fn(con)
+
+
+def test_unmaterialised_db_still_answers(client, db):
+    db.execute("DELETE FROM recurring_member")
+    db.execute("DELETE FROM recurring_stream")
+    db.execute("DELETE FROM networth_daily")
+    r = client.get("/api/recurring").json
+    assert r["materialized"] is False and r["streams"]
+    assert client.get("/api/networth/history").json["materialized"] is False
+
+
+def test_legacy_all_on_v3_is_gone(client):
+    assert client.get("/api/all").status_code == 410
+
+
+def test_legacy_all_serves_v2_database(client, tmp_path, monkeypatch):
+    """The legacy UI keeps working on the live v2 database until cut-over."""
+    from finboard.api import server
+    from finboard.core import db as v2db
+    monkeypatch.setattr(v2db, "DB_PATH", tmp_path / "v2.db")
+    v2 = v2db.connect()
+    v2.execute("""INSERT INTO txns (ts, account, account_type, direction, amount, merchant, category, kind, source, source_ref)
+                  VALUES ('2026-01-05T10:00:00','Axis Bank xx9999','bank','debit',500,'Shop Name','Groceries','spend','test','t1')""")
+    v2.execute("""INSERT INTO trades (date, asset_class, asset, type, units, price, amount, platform, source, source_ref)
+                  VALUES ('2025-06-01','Mutual Funds','Example Index Fund','Buy',10,100,1000,'Example App','test','x1')""")
+    v2.commit()
+    monkeypatch.setattr(server, "connect", server._plain_connect)
+    r = client.get("/api/all")
+    assert r.status_code == 200 and {"portfolio", "cashflow", "history", "health"} <= set(r.json)
+    assert r.json["portfolio"]["invested"] == 1000
+    assert client.get("/api/overview").status_code == 503              # new endpoints need v3
+
+
+def test_v2_database_gets_the_legacy_ui_even_with_a_build(client, tmp_path, monkeypatch):
+    from finboard.api import server
+    from finboard.core import db as v2db
+    dist, legacy = tmp_path / "dist", tmp_path / "legacy"
+    dist.mkdir()
+    legacy.mkdir()
+    (dist / "index.html").write_text("new ui")
+    (legacy / "index.html").write_text("legacy ui")
+    monkeypatch.setattr(server, "DIST", dist)
+    monkeypatch.setattr(server, "LEGACY", legacy)
+    assert client.get("/").data == b"new ui"                          # v3 database
+    monkeypatch.setattr(v2db, "DB_PATH", tmp_path / "v2.db")
+    v2db.connect().close()
+    monkeypatch.setattr(server, "connect", server._plain_connect)
+    assert client.get("/").data == b"legacy ui"                       # v2 database
+
+
+# ---------------------------------------------------------------- goals and the rule write (round 2)
+def test_fire_endpoint(client, db):
+    from finboard.core import config
+    assert client.get("/api/goals/fire").status_code == 404
+    cfg = json.loads(config.CONFIG.read_text())
+    cfg["analytics"] = {"goals": {"fire": {"monthly_passive_income": 500000}}}
+    config.CONFIG.write_text(json.dumps(cfg))
+    g = client.get("/api/goals/fire").json
+    assert round(g["target_corpus_today"] / 1e7, 2) == 17.14 and g["assumptions"] and g["projection"]
+
+
+ORIGIN = {"Origin": "http://127.0.0.1:8765"}
+
+
+def test_rule_write_rejects_cross_site_requests(client):
+    form = client.post("/api/rules/category", data={"merchant_id": "1", "category": "Groceries"}, headers=ORIGIN)
+    assert form.status_code == 415                                              # an HTML form POST (CSRF)
+    plain = client.post("/api/rules/category", data='{"merchant_id": 1}', content_type="text/plain", headers=ORIGIN)
+    assert plain.status_code == 415
+    for origin in ({"Origin": "http://evil.example"}, {"Origin": "http://localhost.attacker.example:8765"}, {}):
+        r = client.post("/api/rules/category", json={"merchant_id": 1, "category": "Groceries"}, headers=origin)
+        assert r.status_code == 403
+    r = client.post("/api/rules/category", json={"category": "Groceries", "pattern": "x"}, headers={**ORIGIN, "Host": "evil.example:8765"})
+    assert r.status_code == 400 and "Access-Control-Allow-Origin" not in r.headers
+
+
+def test_rule_write_round_trip(client, db, tmp_path):
+    from finboard.core import config
+    mid = db.execute("SELECT merchant_id FROM v_ledger WHERE merchant = 'RANDOM VPA' LIMIT 1").fetchone()[0]
+    before = config.CONFIG.read_text()
+    r = client.post("/api/rules/category", json={"merchant_id": mid, "category": "Groceries"}, headers=ORIGIN)
+    assert r.status_code == 200, r.json
+    out = r.json
+    assert out["rule"] == {"kind": "spend", "category": "Groceries", "pattern": "^RANDOM VPA"} and out["resolved"] is False
+    cfg = json.loads(config.CONFIG.read_text())
+    assert cfg["category_rules"][0] == out["rule"]
+    backups = list((config.CONFIG.parent / "data" / "backups").glob("config-*.json"))
+    assert len(backups) == 1 and backups[0].read_text() == before
+    assert db.execute("SELECT v FROM state WHERE k='resolve_requested'").fetchone()[0] == out["resolve_requested_at"]
+    # a new category under an existing group
+    r = client.post("/api/rules/category", json={"pattern": "^CAFE ONE", "category": "Coffee", "group": "Lifestyle"}, headers=ORIGIN)
+    assert r.status_code == 200 and r.json["new_category"] is True
+    assert "Coffee" in json.loads(config.CONFIG.read_text())["analytics"]["spend_groups"]["Lifestyle"]
+
+
+@pytest.mark.parametrize("body", [{"pattern": "(a+)+$", "category": "Groceries"}, {"pattern": "(x*)*y", "category": "Groceries"},
+                                  {"pattern": "(\\w+\\s?)+$", "category": "Groceries"}, {"pattern": "(a)\\1", "category": "Groceries"},
+                                  {"pattern": "a" * 200, "category": "Groceries"}, {"pattern": "[", "category": "Groceries"},
+                                  {"pattern": "^SHOP", "category": "Not A Category"}, {"merchant_id": 999999, "category": "Groceries"},
+                                  {"category": "Groceries"}, ["not", "an", "object"]])
+def test_rule_write_rejects_unsafe_or_invalid_rules(client, body):
+    from finboard.core import config
+    before = config.CONFIG.read_text()
+    r = client.post("/api/rules/category", json=body, headers=ORIGIN)
+    assert r.status_code == 400 and config.CONFIG.read_text() == before
+
+
+def test_v3_without_a_build_serves_a_503_page_never_legacy(client, tmp_path, monkeypatch):
+    """RULINGS N1: on a v3 database without frontend/dist the legacy UI must not come back."""
+    from finboard.api import server
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "index.html").write_text("legacy ui")
+    monkeypatch.setattr(server, "DIST", tmp_path / "no-dist")
+    monkeypatch.setattr(server, "LEGACY", legacy)
+    for path in ("/", "/cashflow", "/index.html"):
+        r = client.get(path)
+        assert r.status_code == 503 and b"npm run build" in r.data and b"legacy ui" not in r.data
+    assert client.get("/api/health").status_code == 200

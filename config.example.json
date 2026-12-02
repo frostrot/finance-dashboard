@@ -115,5 +115,44 @@
   "accounts": {
     "names": {},
     "_comment": "optional: last-4 digits -> one account name (e.g. two cards sharing one statement)"
+  },
+  "analytics": {
+    "_comment": "All optional; defaults shown. Groups re-parent categories (a category listed here leaves its default group). Account keys look like card:<issuer>:<last4> (see /api/meta).",
+    "spend_groups": {
+      "Essentials": [
+        "Rent & Housing",
+        "Groceries",
+        "Bills & Utilities",
+        "Health",
+        "Insurance",
+        "Education",
+        "Fuel",
+        "EMI & Loans"
+      ]
+    },
+    "income_groups": {},
+    "essential_groups": [
+      "Essentials"
+    ],
+    "payroll_classes": [
+      "EPF"
+    ],
+    "liquid_name_pattern": "liquid|overnight|money market|arbitrage",
+    "liquid_classes": [],
+    "emergency_fund_months": 6,
+    "burn_months": 6,
+    "rebalance_band": 0.05,
+    "card_due_days": 20,
+    "card_limits": {
+      "card:example:1234": 200000
+    },
+    "closed_accounts": [],
+    "recurring_exclude_categories": [
+      "Food & Dining",
+      "Groceries",
+      "Fuel",
+      "Wallets & UPI apps",
+      "Cash"
+    ]
   }
 }
