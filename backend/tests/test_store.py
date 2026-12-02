@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from finboard.v3 import documents, pipeline, store
+from finboard.store import documents, pipeline, store
 
 
 @pytest.fixture
@@ -89,7 +89,7 @@ def test_transfer_to_family_account_is_family_support(con):
 
 def test_bank_debit_funds_the_trade_from_a_tradebook(con):
     alert(con, "HDFC Bank xx1234", "debit", 10000, "INDIAN CLEARING CORP", "2026-04-02T09:00:00", core="ACH D- INDIAN CLEARING CORP")
-    from finboard.v3 import authority
+    from finboard.store import authority
     authority.save(con, "tb.csv", "tradebook", [{"asset": "FUND A", "cls": "Mutual Funds", "date": "2026-04-03", "side": "buy",
                                                  "units": 100.0, "price": 100.0, "platform": "Example Broker"}])
     pipeline.resolve(con)
@@ -101,7 +101,7 @@ def test_bank_debit_funds_the_trade_from_a_tradebook(con):
 
 
 def test_registrar_statement_is_exact_and_provenance_is_rows_not_strings(con):
-    from finboard.v3 import authority
+    from finboard.store import authority
     documents.save(con, "seed_sheet", "seed", {"rows": [
         {"row": 2, "date": "2026-01-05", "asset_class": "Mutual Funds", "asset": "FUND A", "type": "SIP", "units": 100.0, "price": 50, "amount": 5000},
         {"row": 3, "date": "2026-02-05", "asset_class": "Mutual Funds", "asset": "FUND A", "type": "SIP", "units": 99.0, "price": 50, "amount": 4950}]})
@@ -182,7 +182,7 @@ def test_a_second_link_for_the_same_row_raises(con):
 
 
 def test_default_taxonomy_seeds_cleanly(con):
-    from finboard.v3 import schema
+    from finboard.store import schema
     schema.seed_categories(con)
     groups = con.execute("SELECT COUNT(*) FROM category WHERE parent_id IS NULL").fetchone()[0]
     assert groups == len(schema.GROUPS)
@@ -203,7 +203,7 @@ def test_reader_never_sees_a_half_resolved_ledger(con, tmp_path, monkeypatch):
     total = lambda: reader.execute("SELECT COUNT(*), COALESCE(SUM(amount_p),0) FROM txn").fetchone()
     before = total()
     seen = []
-    from finboard.v3 import links
+    from finboard.store import links
     real = links.build
 
     def spy(c):
@@ -297,7 +297,7 @@ def test_capture_dedupe_requires_identical_text(con):
 
 def test_watcher_coalesces_resolves(monkeypatch):
     import time
-    from finboard.v3 import jobs
+    from finboard.store import jobs
     runs = []
     c = jobs.Coalescer(every=0.3)
     monkeypatch.setattr(c, "_run", lambda: (runs.append(time.monotonic()), setattr(c, "last", time.monotonic()),
@@ -325,7 +325,7 @@ def test_family_money_is_linked_in_both_directions(con):
 
 def test_requested_resolve_is_served_and_cleared(con, monkeypatch, tmp_path):
     import time
-    from finboard.v3 import jobs
+    from finboard.store import jobs
     alert(con, "HDFC Bank xx1234", "debit", 100, "SHOP", "2026-01-01T10:00:00", ref="600000000777")
     pipeline.resolve(con)
     con.execute("INSERT INTO state(k, v) VALUES('resolve_requested', '2026-01-02T00:00:00')")
@@ -347,7 +347,7 @@ def test_requested_resolve_is_served_and_cleared(con, monkeypatch, tmp_path):
 def test_schema_create_is_atomic_and_skipped_when_unchanged(tmp_path):
     """Concurrent connects must never drop/recreate views under each other (live crash 2026-12-03)."""
     import threading
-    from finboard.v3 import pipeline, schema
+    from finboard.store import pipeline, schema
     db = tmp_path / "c.db"
     pipeline.connect(db).close()
     errors = []
@@ -414,7 +414,7 @@ def test_fuel_surcharge_line_merges_without_a_shared_name(con):
 
 
 def test_feed_is_calibrated_to_fills_when_it_misses_a_corporate_action(con):
-    from finboard.v3 import entities as E
+    from finboard.store import entities as E
     documents.save(con, "seed_sheet", "seed", {"rows": [
         {"row": 2, "date": "2026-01-05", "asset_class": "Stocks", "asset": "ACME", "type": "Buy", "units": 10, "price": 500, "amount": 5000},
         {"row": 3, "date": "2026-02-05", "asset_class": "Stocks", "asset": "ACME", "type": "Sell", "units": 10, "price": 520, "amount": 5200},
@@ -426,3 +426,54 @@ def test_feed_is_calibrated_to_fills_when_it_misses_a_corporate_action(con):
     px = {r[0]: r[1] for r in con.execute("SELECT date, price FROM v_prices WHERE instrument='ACME'")}
     assert px["2026-01-05"] == 500 and px["2026-02-05"] == 520      # scaled over the holding period of the stretch
     assert px["2026-03-01"] == 101 and px["2026-04-01"] == 100      # not after it; a single fill never calibrates
+
+
+# ---------------------------------------------------------------- authoritative trade documents (ported from v2)
+def seed(con, rows, key="seed"):
+    documents.save(con, "seed_sheet", key, {"rows": [
+        {"row": i + 2, "date": d, "asset_class": cls, "asset": a, "type": t, "units": u, "price": p, "amount": u * p}
+        for i, (d, a, t, u, p, cls) in enumerate(rows)]})
+
+
+def trades(con, name):
+    return [(r["date"], r["type"], round(r["units"], 3)) for r in con.execute(
+        "SELECT date, type, units FROM v_trades WHERE instrument=? ORDER BY date, units", (name,))]
+
+
+def test_exchange_alert_adds_the_missing_quantity_and_never_removes(con):
+    from finboard.store import authority
+    seed(con, [("2026-01-05", "ACME", "Buy", 5, 100, "Stocks"), ("2026-01-06", "BETA", "Buy", 5, 100, "Stocks"),
+               ("2026-01-06", "BETA", "Buy", 20, 100, "Stocks")])
+    authority.save(con, "nse1", "exchange", [{"asset": "ACME", "cls": "Stocks", "date": "2026-01-05", "side": "buy", "units": 8, "price": 101},
+                                             {"asset": "BETA", "cls": "Stocks", "date": "2026-01-06", "side": "buy", "units": 8, "price": 101}])
+    pipeline.resolve(con)
+    pipeline.resolve(con)
+    assert trades(con, "ACME") == [("2026-01-05", "Buy", 3), ("2026-01-05", "Buy", 5)]       # the missing 3, once
+    assert trades(con, "BETA") == [("2026-01-06", "Buy", 5), ("2026-01-06", "Buy", 20)]      # more than the exchange: kept
+
+
+def test_exchange_alert_reprices_when_quantity_agrees(con):
+    from finboard.store import authority
+    seed(con, [("2026-01-05", "ACME", "Buy", 8, 100, "Stocks")])
+    authority.save(con, "nse1", "exchange", [{"asset": "ACME", "cls": "Stocks", "date": "2026-01-05", "side": "buy", "units": 8, "price": 110}])
+    pipeline.resolve(con)
+    assert con.execute("SELECT price FROM v_trades WHERE instrument='ACME'").fetchone()[0] == 110
+
+
+def test_registrar_statement_removes_what_it_never_booked_inside_its_period(con):
+    from finboard.store import authority
+    seed(con, [("2026-02-05", "FUND A", "SIP", 99.0, 50, "Mutual Funds"), ("2026-04-05", "FUND A", "SIP", 98.0, 50, "Mutual Funds"),
+               ("2026-01-05", "FUND B", "SIP", 10.0, 10, "Mutual Funds")])
+    authority.save(con, "cas1", "cas_mf", [{"asset": "FUND A", "cls": "Mutual Funds", "date": "2026-03-05", "side": "buy", "units": 97.0, "price": 51.5}],
+                   "2026-01-01", "2026-03-31", assets=["FUND A", "FUND B"])
+    pipeline.resolve(con)
+    assert trades(con, "FUND A") == [("2026-03-05", "Buy", 97.0), ("2026-04-05", "SIP", 98.0)]
+    assert trades(con, "FUND B") == []
+
+
+def test_the_same_document_under_another_name_is_stored_once(con):
+    from finboard.store import authority
+    rows = [{"asset": "FUND A", "cls": "Mutual Funds", "date": "2026-01-06", "side": "buy", "units": 10.0, "price": 50}]
+    authority.save(con, "export.csv", "tradebook", rows)
+    authority.save(con, "abc123_export.csv", "tradebook", rows)
+    assert con.execute("SELECT COUNT(*) FROM document WHERE kind='tradebook'").fetchone()[0] == 1

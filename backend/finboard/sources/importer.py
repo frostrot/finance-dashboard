@@ -1,4 +1,5 @@
-"""One-time import of an existing trade log spreadsheet (.xlsx) into the ledger.
+"""One-time import of an existing trade log spreadsheet (.xlsx), stored as a `seed_sheet` document (resolve turns its
+rows into trades; statements and CAS override them for the periods they cover).
 
 Expected columns (first sheet row is a header): Date, Asset Class, Asset Name, Type, Units, Price, Total Amount.
 Type is one of Buy | Sell | SIP | Bonus | Split | Interest. Sheet name and file path come from config.json "importer"."""
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import openpyxl
 
-from ..core.db import ROOT, connect
+from ..core.config import ROOT
 
 def default_path():
     return ROOT / _imp().get("file", "data/seed/trades.xlsx")
@@ -35,13 +36,13 @@ def canonical(asset_class, name):
     return asset_class, name
 
 
-def run(path=None):
-    path = Path(path) if path else default_path()
+def rows(path):
+    """Spreadsheet -> [{row, date, asset_class, asset, type, units, price, amount}]."""
     warnings.filterwarnings("ignore")
     wb = openpyxl.load_workbook(path, data_only=True)
-    ws = wb[_imp().get("sheet", "Trade_SIP_Log")] if _imp().get("sheet", "Trade_SIP_Log") in wb.sheetnames else wb.worksheets[0]
-    con = connect()
-    n = 0
+    sheet = _imp().get("sheet", "Trade_SIP_Log")
+    ws = wb[sheet] if sheet in wb.sheetnames else wb.worksheets[0]
+    out = []
     for rownum, r in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
         date, cls, name, typ, units, price, amount = r[:7]
         if not date or not name:
@@ -49,15 +50,22 @@ def run(path=None):
         if isinstance(date, dt.datetime):
             date = date.date()
         cls, name = canonical(cls, name)
-        units = float(units or 0)
-        amount = float(amount or 0)
+        units, amount = float(units or 0), float(amount or 0)
         price = float(price) if isinstance(price, (int, float)) else (amount / units if units else 0)
-        cur = con.execute(
-            "INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (date.isoformat(), cls, name, typ, units, price, amount, None, "seed_xlsx", f"{path.name}#r{rownum}"),
-        )
-        n += cur.rowcount
-    con.commit()
-    print(f"seed: inserted {n} trades")
-    return n
+        out.append({"row": rownum, "date": date.isoformat(), "asset_class": cls, "asset": name, "type": typ, "units": units,
+                    "price": price, "amount": amount})
+    return out
+
+
+def run(con, path=None):
+    """Store the spreadsheet as one seed_sheet document (re-importing the same file replaces it)."""
+    from ..store import documents
+    from ..store.pipeline import transaction
+    path = Path(path) if path else default_path()
+    rs = rows(path)
+    if not rs:
+        return "no rows"
+    with transaction(con):
+        documents.save(con, "seed_sheet", f"seed:{path.name}", {"rows": rs, "origin": path.name},
+                       min(r["date"] for r in rs), max(r["date"] for r in rs), file_name=path.name)
+    return f"seed: {len(rs)} rows from {path.name}"

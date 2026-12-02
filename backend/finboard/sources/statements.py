@@ -1,18 +1,13 @@
-"""Non-CAS statement PDFs: NSE trade confirmations, credit-card statements, PPF, NPS, other bank accounts.
+"""Non-CAS statement PDFs, as pure parsers: text in, parsed rows out (storage is finboard/store/inbox.py).
 
-Each parser receives the extracted text (+ the email subject/received time saved next to the PDF) and writes:
-  NSE trades      -> exchange prices verify/correct ledger trades (grouped by day/symbol/side); missing trades added
-  card statements -> line items as txns (source 'statement'); duplicates of SMS/email alerts are skipped by store()
-  PPF / NPS       -> authoritative balances in `state`, used by portfolio valuation
-  bank statements -> closing balance
+    NSE_ROW              exchange trade confirmation rows ("Trades executed")
+    card_statement()     credit card statement lines
+    ppf() / nps()        PPF / NPS statement values
+    account_statement()  bank account statement lines (amount and direction from the running balance)
+    SUMMARY              relationship summaries, which are not statements
 """
 import datetime as dt
-import json
 import re
-from collections import defaultdict
-
-from ..core.db import set_state
-from ..core.ingest import store
 
 
 def money(s):
@@ -26,32 +21,6 @@ NSE_ROW = re.compile(r"\d+ .+? [A-Z0-9]{3,} (?P<side>[BS]) (?P<name>.+?) (?P<sym
                      r"(?P<time>\d{1,2}:\d\d:\d\d [AP]M) (?P<qty>\d+) (?P<px>[\d.]+) (?P<val>[\d.]+)")
 
 
-def nse_trades(con, text, meta, fname):
-    """Exchange trade alert -> an 'exchange' trade document (one row per instrument and side, at the average price)."""
-    from ..core import authority
-    from ..core.config import load_config
-    from ..core.parsers import broker_name
-    from ..core.reconcile import SymbolMap
-    rec = dt.datetime.fromisoformat(meta["received"]) if meta.get("received") else dt.datetime.now()
-    m = re.search(r"for (\d{1,2}-[A-Z]{3}-\d{4})", meta.get("body", "") or "")
-    day = (dt.datetime.strptime(m.group(1), "%d-%b-%Y").date() if m else rec.date()).isoformat()
-    alias = SymbolMap(con).alias
-    broker = broker_name(text[:3000], meta.get("body", "") or "") or load_config().get("default_platform", {}).get("Stocks")
-    groups = defaultdict(lambda: [0, 0.0])
-    for r in NSE_ROW.finditer(text):
-        sym = alias.get(r.group("sym"), r.group("sym"))
-        g = groups[(sym, "sell" if r.group("side") == "S" else "buy")]
-        g[0] += int(r.group("qty"))
-        g[1] += float(r.group("val"))
-    rows = []
-    for (sym, side), (qty, val) in groups.items():
-        cls = (con.execute("SELECT asset_class FROM assets WHERE asset=?", (sym,)).fetchone() or {"asset_class": "Stocks"})["asset_class"]
-        con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES(?,?,?,?)", (sym, cls, "yahoo", f"{sym}.NS"))
-        rows.append({"asset": sym, "cls": cls, "date": day, "side": side, "units": qty, "price": val / qty, "amount": val})
-    authority.save(con, fname, "exchange", rows, day, day, platform=broker)
-    return {"trades": len(rows), "date": day}
-
-
 # ---------------------------------------------------------------- credit cards
 def _card_last4(text, fname=""):
     """Card number: from the file name (ICICI '4111XXXXXXXX1234_...'), IDFC's '(FIRST Power+ XX1234)', or a masked
@@ -63,7 +32,8 @@ def _card_last4(text, fname=""):
     return "????"
 
 
-def card_statement(con, bank, text, fname):
+def card_statement(bank, text, fname):
+    """Statement lines -> [{ts, account, direction, amount, merchant, core}] (opening/closing/total lines dropped)."""
     l4 = _card_last4(text, fname)
     rows = []
     lines = text.splitlines()
@@ -86,7 +56,7 @@ def card_statement(con, bank, text, fname):
             if m:
                 desc = m.group(2) or (lines[i + 1].strip() if i + 1 < len(lines) else "")
                 rows.append((m.group(1), desc, money(m.group(3)), m.group(4) == "CR"))
-    n = 0
+    out = []
     for d, desc, amt, credit in rows:
         if re.search(r"opening balance|closing balance|total", desc, re.I):
             continue
@@ -97,28 +67,26 @@ def card_statement(con, bank, text, fname):
         rec = {"kind": "txn", "ts": ts, "account": f"{bank} CC xx{l4}", "account_type": "card",
                "direction": "credit" if credit else "debit", "amount": amt, "currency": "INR",
                "merchant": merchant, "core": desc}
-        n += store(con, rec, source="statement", source_ref=f"{fname}:{d}:{desc[:30]}:{amt}", mailbox="statement") == "txns"
-    return {"card_rows": len(rows), "new_txns": int(n)}
+        out.append(rec)
+    return out
 
 
 # ---------------------------------------------------------------- PPF / NPS / bank
-def ppf(con, text):
+def ppf(text):
+    """PPF statement -> {date, value} or None."""
     m = re.search(r"current value of investment in your Public Provident Fund.*?is INR ([\d,.]+)", text, re.S)
     d = re.search(r"(\d\d-\d\d-\d{4})", text)
     if not m:
         return None
     date = dt.datetime.strptime(d.group(1), "%d-%m-%Y").date().isoformat() if d else dt.date.today().isoformat()
-    prev = json.loads(con.execute("SELECT v FROM state WHERE k='ppf_statement'").fetchone()["v"]) \
-        if con.execute("SELECT 1 FROM state WHERE k='ppf_statement'").fetchone() else {"date": "0000"}
-    if date >= prev["date"]:
-        set_state(con, "ppf_statement", json.dumps({"date": date, "value": money(m.group(1))}))
-    return {"ppf_value": money(m.group(1)), "as_of": date}
+    return {"date": date, "value": money(m.group(1))}
 
 
 NPS_CODES = {"E": "SM008001", "C": "SM008002", "G": "SM008003", "A": "SM008008"}
 
 
-def nps(con, text):
+def nps(text):
+    """NPS transaction statement -> {date, units: {scheme: units}, nav, value, contributed} or None."""
     d = re.search(r"NAV as on (\d{1,2}-\w{3}-\d{2})", text)
     u = re.search(r"Total Units U ([\d.]+)(?: ([\d.]+))?(?: ([\d.]+))?(?: ([\d.]+))?", text)
     navs = re.search(r"NAV as on \S+ N ([\d.]+)(?: ([\d.]+))?(?: ([\d.]+))?(?: ([\d.]+))?", text)
@@ -126,60 +94,31 @@ def nps(con, text):
     contrib = re.search(r"\(in Rs\) No of Contributions .*?\n?([\d.]+) (\d+) ([\d.]+)", text)
     if not (d and u and schemes):
         return None
-    date = dt.datetime.strptime(d.group(1), "%d-%b-%y").date().isoformat()
-    units = {s: float(x) for s, x in zip(schemes, u.groups()) if x}
-    nav = {s: float(x) for s, x in zip(schemes, navs.groups()) if x} if navs else {}
-    prev = con.execute("SELECT v FROM state WHERE k='nps_statement'").fetchone()
-    if not prev or json.loads(prev["v"])["date"] <= date:
-        set_state(con, "nps_statement", json.dumps({"date": date, "units": units, "nav": nav,
-                                                    "value": float(contrib.group(1)) if contrib else None,
-                                                    "contributed": float(contrib.group(3)) if contrib else None}))
-    return {"nps_units": units, "as_of": date}
+    return {"date": dt.datetime.strptime(d.group(1), "%d-%b-%y").date().isoformat(),
+            "units": {s_: float(x) for s_, x in zip(schemes, u.groups()) if x},
+            "nav": {s_: float(x) for s_, x in zip(schemes, navs.groups()) if x} if navs else {},
+            "value": float(contrib.group(1)) if contrib else None, "contributed": float(contrib.group(3)) if contrib else None}
 
 
-def bank_statement(con, bank, text, fname):
+def closing_balance(bank, text):
+    """Account summary with only totals -> {account, ts, balance} or None."""
     m = re.findall(r"Total ([\d,.]+) ([\d,.]+) ([\d,.]+)", text)
     p = re.search(r"Statement from (\d\d-\d\d-\d{4}) To (\d\d-\d\d-\d{4})", text)
     cid = re.search(r"Customer ID: ?\w*?(\d{4})\b", text)
     if not (m and p):
         return None
-    end = dt.datetime.strptime(p.group(2), "%d-%m-%Y").isoformat()
-    acct = f"{bank} Bank xx{cid.group(1) if cid else '????'}"
-    con.execute("INSERT OR REPLACE INTO account_balances VALUES(?,?,?,?,?)", (acct, end, money(m[-1][2]), "bank", "statement"))
-    return {"balance": money(m[-1][2]), "as_of": end[:10]}
+    return {"account": f"{bank} Bank xx{cid.group(1) if cid else '????'}",
+            "ts": dt.datetime.strptime(p.group(2), "%d-%m-%Y").isoformat(), "balance": money(m[-1][2])}
 
 
 SUMMARY = re.compile(r"Relationship\s*(?:\(cid:9\))?\s*Summary|Money Quotient|Portfolio Summary Statement", re.I)
-
-
-def handle(con, text, meta, fname):
-    """Route an unlocked non-CAS PDF by its content (any bank). Returns a result dict, or None if unknown."""
-    from ..core.parsers import detect_bank
-    sub, snd = meta.get("subject", ""), meta.get("sender", "")
-    from . import epf_passbook
-    if epf_passbook.is_passbook(text):
-        return epf_passbook.store(con, epf_passbook.parse(text, fname), fname)
-    if SUMMARY.search(sub) or SUMMARY.search(text[:3000]):
-        return {"skipped": "bank relationship summary (balances come from alerts/statements)"}
-    if "Trades executed" in sub or NSE_ROW.search(text):
-        return nse_trades(con, text, meta, fname)
-    if re.search(r"current value of investment in your Public Provident Fund", text):
-        return ppf(con, text)
-    if re.search(r"PRAN|Pension Management", text) and "Total Units" in text:
-        return nps(con, text)
-    bank = detect_bank(snd, sub, text[:1500])
-    if re.search(r"credit card", sub + text[:3000], re.I):
-        return card_statement(con, bank or "Card", text, fname)
-    if re.search(r"opening balance|statement of account|statement for (?:the )?period|tran(?:saction)? date|closing balance", sub + text[:4000], re.I):
-        return account_statement(con, bank or "Bank", text, fname) or bank_statement(con, bank or "Bank", text, fname)
-    return None
 
 
 # ---------------------------------------------------------------- bank account statement (ground truth)
 ROW = re.compile(r"^(\d{2}[-/]\d{2}[-/]\d{4})\s+(.*?)\s+((?:[\d,]+\.\d{2}\s+){1,3})(?:\d{1,5})?\s*$")
 
 
-def account_statement(con, bank, text, fname):
+def account_statement(bank, text, fname):
     """Rows: date, particulars, amount(s), running balance. Amount and direction come from the balance change, which is
     independent of column layout and self-checking. The statement then becomes the truth for its period."""
     acct_no = re.search(r"(?:Account No|A/c No)[^\d]*?(\d{4})\b", text) or re.search(r"X{6,}(\d{4})", fname)
@@ -213,72 +152,4 @@ def account_statement(con, bank, text, fname):
     if period:
         lo = dt.datetime.strptime(period.group(1).replace("/", "-"), "%d-%m-%Y").date().isoformat()
         hi = dt.datetime.strptime(period.group(2).replace("/", "-"), "%d-%m-%Y").date().isoformat()
-    return reconcile_bank(con, acct, rows, lo, hi, fname)
-
-
-def reconcile_bank(con, acct, rows, lo, hi, fname):
-    from ..core import parsers
-    from ..core.ingest import cfg
-    con.execute("INSERT OR REPLACE INTO state(k,v) VALUES(?,?)", (f"bank_rows:{acct}:{fname}", json.dumps({"lo": lo, "hi": hi, "rows": rows})))
-    con.execute("DELETE FROM txns WHERE account=? AND source='bank_statement' AND substr(ts,1,10) BETWEEN ? AND ?", (acct, lo, hi))
-    existing = [dict(r) for r in con.execute(
-        "SELECT id, ts, amount, direction, source, merchant, ref FROM txns WHERE account=? AND substr(ts,1,10) BETWEEN ? AND ? AND source<>'bank_statement'",
-        (acct, (dt.date.fromisoformat(lo) - dt.timedelta(days=3)).isoformat(), hi))]
-    used = set()
-    stats = {"rows": len(rows), "confirmed": 0, "by_ref": 0, "added": 0, "removed": 0}
-    by_ref = {(e["ref"], e["direction"]): e for e in existing if e["ref"]}
-    stmt_refs = {parsers.txn_ref(r["desc"]) for r in rows} - {None}      # reserved: only their own line may claim them
-    c = cfg()
-    extra = [(r["kind"], r.get("category"), r["pattern"]) for r in c.get("category_rules", [])]
-    con.execute("DELETE FROM missed WHERE account=? AND date BETWEEN ? AND ?", (acct, lo, hi))
-    for i, r in enumerate(rows):
-        best = None
-        rt = set(re.findall(r"[A-Z]{3,}", r["desc"].upper()))
-        rref = parsers.txn_ref(r["desc"])
-        hit = by_ref.get((rref, r["direction"])) if rref else None
-        if hit and hit["id"] not in used and abs(hit["amount"] - r["amount"]) <= 0.01:
-            best = (-99, hit)                                    # key 1: same network reference
-            stats["by_ref"] += 1
-        for e in ([] if best else existing):                     # key 2: amount + direction + date window + payee name
-            if e["id"] in used or e["direction"] != r["direction"] or abs(e["amount"] - r["amount"]) > 0.01:
-                continue
-            if e["ref"] and e["ref"] != rref and (rref or e["ref"] in stmt_refs):   # different references never pair
-                continue
-            gap = abs((dt.date.fromisoformat(e["ts"][:10]) - dt.date.fromisoformat(r["date"])).days)
-            if gap > 3:
-                continue
-            name = len(rt & set(re.findall(r"[A-Z]{3,}", (e.get("merchant") or "").upper())))
-            score = gap - 2 * min(name, 2)               # payee name agreement beats a 1-2 day posting delay
-            if best is None or score < best[0]:
-                best = (score, e)
-        ref = f"{fname}#{i}"
-        if best:
-            used.add(best[1]["id"])
-            con.execute("UPDATE txns SET balance_after=?, source=CASE WHEN source='nach' THEN 'nach+statement' ELSE source END WHERE id=?",
-                        (r["balance"], best[1]["id"]))
-            stats["confirmed"] += 1
-        else:
-            merchant = parsers.counterparty(r["desc"]) or r["desc"][:60]
-            k, cat = parsers.categorize(r["direction"], merchant, r["desc"], extra, c.get("self_patterns", []))
-            con.execute("INSERT OR IGNORE INTO txns(ts,account,account_type,direction,amount,merchant,category,kind,balance_after,raw,source,source_ref,mailbox,currency,ref)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (f"{r['date']}T12:00:00", acct, "bank", r["direction"], r["amount"],
-                                                                 merchant, cat, k, r["balance"], r["desc"][:300], "bank_statement", ref, "statement", "INR", rref))
-            con.execute("INSERT OR REPLACE INTO missed VALUES(?,?,?,?,?,?)", (ref, acct, r["date"], r["direction"], r["amount"], r["desc"][:200]))
-            stats["added"] += 1
-        con.execute("INSERT OR REPLACE INTO account_balances VALUES(?,?,?,?,?)", (acct, f"{r['date']}T23:59:{i % 60:02d}", r["balance"], "bank", "bank_statement"))
-    gone = [e["id"] for e in existing if e["id"] not in used]           # alert-derived rows the bank never booked
-    con.executemany("DELETE FROM txns WHERE id=?", [(x,) for x in gone])
-    stats["removed"] = len(gone)
-    con.execute("INSERT OR REPLACE INTO state(k,v) VALUES(?,?)", (f"bank_statement:{acct}", json.dumps({"from": lo, "to": hi, **stats})))
-    con.commit()
-    return stats
-
-
-def reapply_bank_statements(con):
-    """Re-run every stored bank statement against current alerts (called after each SMS/email sync)."""
-    out = {}
-    for k, v in con.execute("SELECT k, v FROM state WHERE k LIKE 'bank_rows:%'").fetchall():
-        _, acct, fname = k.split(":", 2)
-        j = json.loads(v)
-        out[acct] = reconcile_bank(con, acct, j["rows"], j["lo"], j["hi"], fname)
-    return out
+    return {"account": acct, "rows": rows, "date_from": lo, "date_to": hi}

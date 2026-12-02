@@ -1,9 +1,7 @@
-"""Documents for v3: the same intake and PDF recognition as sources/inbox.py + sources/statements.py, but every
-recognised document becomes a v3 `document` row (parsed payload) instead of v2 ledger writes.
-
-Until v2 is deleted, the v2 statement parsers are reused by intercepting their storage calls (store / reconcile_bank /
-set_state) for the duration of one call; at the v2 removal step those functions return their parsed rows directly."""
-import contextlib
+"""Documents: intake from watch folders, then every recognised PDF/CSV (CAS, statements, passbooks, tradebooks,
+exchange trade confirmations) becomes a `document` row with its parsed payload (store/documents.py). Recognition and
+parsing are sources/statements.py, sources/epf_passbook.py and sources/tradebook.py; this module only routes and stores.
+"""
 import datetime as dt
 import json
 import re
@@ -14,32 +12,8 @@ from .authority import save as save_trades
 from .market import SymbolMap, resolve_mf
 
 
-@contextlib.contextmanager
-def _capture_v2_storage():
-    """Collect what sources/statements.py would have written (records, bank rows, state values)."""
-    from ..sources import statements
-    got = {"recs": [], "bank": None, "state": {}}
-    saved = statements.store, statements.reconcile_bank, statements.set_state
-
-    def store(con, rec, source=None, source_ref=None, mailbox=None):
-        got["recs"].append(rec)
-        return "txns"
-
-    def reconcile_bank(con, acct, rows, lo, hi, fname):
-        got["bank"] = (acct, rows, lo, hi)
-        return {"rows": len(rows)}
-
-    def set_state(con, k, v):
-        got["state"][k] = json.loads(v)
-    statements.store, statements.reconcile_bank, statements.set_state = store, reconcile_bank, set_state
-    try:
-        yield got
-    finally:
-        statements.store, statements.reconcile_bank, statements.set_state = saved
-
-
 def statement(con, text, meta, fname):
-    """Route a non-CAS PDF by content into a v3 document. Returns a result dict or None if unknown."""
+    """Route a non-CAS PDF by content into a document. Returns a result dict or None if unknown."""
     from ..core import parsers
     from ..sources import epf_passbook, statements
     sub, snd = meta.get("subject", ""), meta.get("sender", "")
@@ -53,51 +27,41 @@ def statement(con, text, meta, fname):
         return {"skipped": "relationship summary"}
     if "Trades executed" in sub or statements.NSE_ROW.search(text):
         return nse_trades(con, text, meta, fname)
-    if re.search(r"current value of investment in your Public Provident Fund", text) or \
-            (re.search(r"PRAN|Pension Management", text) and "Total Units" in text):
-        with _capture_v2_storage() as got:
-            res = statements.ppf(con, text) if "Public Provident Fund" in text else statements.nps(con, text)
-        for k, v in got["state"].items():
-            documents.save(con, k, f"{fname}:{k}", v, v["date"], v["date"], meta=m, file_name=fname)
-        return res
+    if re.search(r"current value of investment in your Public Provident Fund", text):
+        v = statements.ppf(text)
+        if v:
+            documents.save(con, "ppf_statement", f"{fname}:ppf_statement", v, v["date"], v["date"], meta=m, file_name=fname)
+        return v
+    if re.search(r"PRAN|Pension Management", text) and "Total Units" in text:
+        v = statements.nps(text)
+        if v:
+            documents.save(con, "nps_statement", f"{fname}:nps_statement", v, v["date"], v["date"], meta=m, file_name=fname)
+        return v
     bank = parsers.detect_bank(snd, sub, text[:1500])
     received = dt.datetime.fromisoformat(meta["received"]) if meta.get("received") else dt.datetime.now()
     if re.search(r"credit card", sub + text[:3000], re.I):
-        with _capture_v2_storage() as got:
-            statements.card_statement(con, bank or "Card", text, fname)
-        recs = got["recs"]
+        recs = statements.card_statement(bank or "Card", text, fname)
         acct = recs[0]["account"] if recs else f"{bank or 'Card'} CC xx{statements._card_last4(text, fname)}"
         rows = [{"date": r["ts"][:10], "desc": r.get("core") or r.get("merchant") or "", "amount": r["amount"],
                  "credit": r["direction"] == "credit", "merchant": r.get("merchant")} for r in recs]
-        summary = (parsers.card_statement(bank or "Card", sub, text, received) or [{}]) if hasattr(parsers, "card_statement") else [{}]
-        terms = parsers.statement_terms(text, received) if hasattr(parsers, "statement_terms") else {}
+        summary = parsers.card_statement(bank or "Card", sub, text, received) or [{}]
+        terms = parsers.statement_terms(text, received)
         dates = [r["date"] for r in rows] or [received.date().isoformat()]
         documents.save(con, "card_statement", fname, {"account": acct, "rows": rows, "terms": terms,
                                                        "total_due": (summary[0] or {}).get("amount")},
                        min(dates), terms.get("statement_date") or max(dates), account=acct, meta=m, file_name=fname)
         return {"card_rows": len(rows)}
     if re.search(r"opening balance|statement of account|statement for (?:the )?period|tran(?:saction)? date|closing balance", sub + text[:4000], re.I):
-        with _capture_v2_storage() as got:
-            res = statements.account_statement(con, bank or "Bank", text, fname)
-        if got["bank"]:
-            acct, rows, lo, hi = got["bank"]
-            documents.save(con, "bank_statement", fname, {"account": acct, "rows": rows}, lo, hi, account=acct, meta=m, file_name=fname)
-            return res
-        return closing_balance(con, bank or "Bank", text, fname, m)
+        st = statements.account_statement(bank or "Bank", text, fname)
+        if st:
+            documents.save(con, "bank_statement", fname, {"account": st["account"], "rows": st["rows"]}, st["date_from"], st["date_to"],
+                           account=st["account"], meta=m, file_name=fname)
+            return {"bank_rows": len(st["rows"])}
+        cb = statements.closing_balance(bank or "Bank", text)
+        if cb:
+            documents.save(con, "bank_balance", fname, cb, cb["ts"][:10], cb["ts"][:10], account=cb["account"], meta=m, file_name=fname)
+            return {"balance_as_of": cb["ts"][:10]}
     return None
-
-
-def closing_balance(con, bank, text, fname, meta):
-    mm = re.findall(r"Total ([\d,.]+) ([\d,.]+) ([\d,.]+)", text)
-    p = re.search(r"Statement from (\d\d-\d\d-\d{4}) To (\d\d-\d\d-\d{4})", text)
-    cid = re.search(r"Customer ID: ?\w*?(\d{4})\b", text)
-    if not (mm and p):
-        return None
-    end = dt.datetime.strptime(p.group(2), "%d-%m-%Y").isoformat()
-    acct = f"{bank} Bank xx{cid.group(1) if cid else '????'}"
-    bal = float(mm[-1][2].replace(",", "").rstrip("."))
-    documents.save(con, "bank_balance", fname, {"account": acct, "ts": end, "balance": bal}, end[:10], end[:10], account=acct, meta=meta, file_name=fname)
-    return {"balance_as_of": end[:10]}
 
 
 def nse_trades(con, text, meta, fname):
@@ -208,25 +172,25 @@ def tradebook_csv(con, path):
 
 
 def run(con):
-    """Same flow as sources/inbox.run: watch-folder intake, tradebook CSVs, then PDFs (CAS first, then statements)."""
+    """Watch-folder intake, tradebook CSVs, then PDFs (CAS first, then statements, then single-AMC statements)."""
     import logging
     import pdfplumber
-    from ..sources import inbox as v2, intake
+    from ..sources import inbox as src, intake
     from .pipeline import transaction
-    for p in (v2.INBOX, v2.DONE, v2.FAILED):
+    for p in (src.INBOX, src.DONE, src.FAILED):
         p.mkdir(parents=True, exist_ok=True)
     stats = {"downloads": intake.collect(con)}
-    for f in sorted(v2.INBOX.glob("*.csv")):
+    for f in sorted(src.INBOX.glob("*.csv")):
         if intake.classify(f, []) == "tradebook":
             with transaction(con):
                 stats[f.name] = tradebook_csv(con, f)
-            shutil.move(str(f), v2.DONE / f.name)
-    pws = v2._passwords()
+            shutil.move(str(f), src.DONE / f.name)
+    pws = src._passwords()
     if pws:
-        for f in v2.FAILED.glob("*.pdf"):
-            shutil.move(str(f), v2.INBOX / f.name)
+        for f in src.FAILED.glob("*.pdf"):
+            shutil.move(str(f), src.INBOX / f.name)
     logging.getLogger("pdfminer").setLevel(logging.ERROR)
-    for f in sorted(v2.INBOX.glob("*.pdf")):
+    for f in sorted(src.INBOX.glob("*.pdf")):
         import casparser
         data = None
         for pw in pws or [""]:
@@ -257,11 +221,11 @@ def run(con):
                         res = {"error": str(e)[:200]}
                     if res is None and re.search(r"Account Statement|FOLIO NUMBER", text):
                         res = {"rta_rows": rta_statement(con, text, f.name)}
-        dest = v2.DONE if res is not None else v2.FAILED
+        dest = src.DONE if res is not None else src.FAILED
         shutil.move(str(f), dest / f.name)
         stats[f.name] = res if res is not None else "failed"
-    for mf in v2.INBOX.glob("*.meta.json"):
+    for mf in src.INBOX.glob("*.meta.json"):
         pdf = mf.name[:-len(".meta.json")]
-        if not (v2.INBOX / pdf).exists():
-            shutil.move(str(mf), (v2.DONE if (v2.DONE / pdf).exists() else v2.FAILED) / mf.name)
+        if not (src.INBOX / pdf).exists():
+            shutil.move(str(mf), (src.DONE if (src.DONE / pdf).exists() else src.FAILED) / mf.name)
     return stats

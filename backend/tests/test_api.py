@@ -1,5 +1,5 @@
 """HTTP contract (docs/API.md, api/schemas.py) on a synthetic schema-v3 database: every response is validated
-against its pydantic model, plus filters, errors, security, the legacy endpoint and SPA serving."""
+against its pydantic model, plus filters, errors, security and SPA serving."""
 import json
 
 import pytest
@@ -210,7 +210,7 @@ def test_loopback_hosts_allowed_and_no_cors(client):
         assert r.status_code == 200 and "Access-Control-Allow-Origin" not in r.headers
 
 
-# ---------------------------------------------------------------- schema check and legacy endpoint (RULINGS C5, C21)
+# ---------------------------------------------------------------- schema check (RULINGS C5)
 def test_incomplete_schema_is_503_with_missing_list(client, tmp_path, monkeypatch):
     import sqlite3
     from finboard.api import server
@@ -226,7 +226,7 @@ def test_every_store_function_runs_on_a_fresh_v3_db(tmp_path):
     """C5: the store contract holds on a freshly created schema (no rows)."""
     import sqlite3
     from finboard.analytics import store
-    from finboard.v3 import schema
+    from finboard.store import schema
     con = sqlite3.connect(tmp_path / "fresh.db")
     con.row_factory = sqlite3.Row
     schema.create(con)
@@ -244,45 +244,6 @@ def test_unmaterialised_db_still_answers(client, db):
     r = client.get("/api/recurring").json
     assert r["materialized"] is False and r["streams"]
     assert client.get("/api/networth/history").json["materialized"] is False
-
-
-def test_legacy_all_on_v3_is_gone(client):
-    assert client.get("/api/all").status_code == 410
-
-
-def test_legacy_all_serves_v2_database(client, tmp_path, monkeypatch):
-    """The legacy UI keeps working on the live v2 database until cut-over."""
-    from finboard.api import server
-    from finboard.core import db as v2db
-    monkeypatch.setattr(v2db, "DB_PATH", tmp_path / "v2.db")
-    v2 = v2db.connect()
-    v2.execute("""INSERT INTO txns (ts, account, account_type, direction, amount, merchant, category, kind, source, source_ref)
-                  VALUES ('2026-01-05T10:00:00','Axis Bank xx9999','bank','debit',500,'Shop Name','Groceries','spend','test','t1')""")
-    v2.execute("""INSERT INTO trades (date, asset_class, asset, type, units, price, amount, platform, source, source_ref)
-                  VALUES ('2025-06-01','Mutual Funds','Example Index Fund','Buy',10,100,1000,'Example App','test','x1')""")
-    v2.commit()
-    monkeypatch.setattr(server, "connect", server._plain_connect)
-    r = client.get("/api/all")
-    assert r.status_code == 200 and {"portfolio", "cashflow", "history", "health"} <= set(r.json)
-    assert r.json["portfolio"]["invested"] == 1000
-    assert client.get("/api/overview").status_code == 503              # new endpoints need v3
-
-
-def test_v2_database_gets_the_legacy_ui_even_with_a_build(client, tmp_path, monkeypatch):
-    from finboard.api import server
-    from finboard.core import db as v2db
-    dist, legacy = tmp_path / "dist", tmp_path / "legacy"
-    dist.mkdir()
-    legacy.mkdir()
-    (dist / "index.html").write_text("new ui")
-    (legacy / "index.html").write_text("legacy ui")
-    monkeypatch.setattr(server, "DIST", dist)
-    monkeypatch.setattr(server, "LEGACY", legacy)
-    assert client.get("/").data == b"new ui"                          # v3 database
-    monkeypatch.setattr(v2db, "DB_PATH", tmp_path / "v2.db")
-    v2db.connect().close()
-    monkeypatch.setattr(server, "connect", server._plain_connect)
-    assert client.get("/").data == b"legacy ui"                       # v2 database
 
 
 # ---------------------------------------------------------------- goals and the rule write (round 2)
@@ -342,15 +303,11 @@ def test_rule_write_rejects_unsafe_or_invalid_rules(client, body):
     assert r.status_code == 400 and config.CONFIG.read_text() == before
 
 
-def test_v3_without_a_build_serves_a_503_page_never_legacy(client, tmp_path, monkeypatch):
-    """RULINGS N1: on a v3 database without frontend/dist the legacy UI must not come back."""
+def test_without_a_build_serves_a_503_page(client, tmp_path, monkeypatch):
+    """RULINGS N1: without frontend/dist the server says how to build the UI."""
     from finboard.api import server
-    legacy = tmp_path / "legacy"
-    legacy.mkdir()
-    (legacy / "index.html").write_text("legacy ui")
     monkeypatch.setattr(server, "DIST", tmp_path / "no-dist")
-    monkeypatch.setattr(server, "LEGACY", legacy)
     for path in ("/", "/cashflow", "/index.html"):
         r = client.get(path)
-        assert r.status_code == 503 and b"npm run build" in r.data and b"legacy ui" not in r.data
+        assert r.status_code == 503 and b"npm run build" in r.data
     assert client.get("/api/health").status_code == 200

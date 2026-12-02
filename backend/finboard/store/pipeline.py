@@ -1,7 +1,7 @@
-"""v3 pipeline: connect, resolve (one transaction), rebuild, replay.
+"""Pipeline: connect, resolve (one transaction), rebuild, replay.
 
-    capture/process  v3/store.py        raw message -> raw_message + facts
-    documents        v3/documents.py    parsed document -> document + facts
+    capture/process  store/store.py        raw message -> raw_message + facts
+    documents        store/documents.py    parsed document -> document + facts
     resolve          here               facts -> ledger (txn, trade, sources, links), in ONE transaction with a
                                         SAVEPOINT per step; bumps state.ledger_version in the same transaction, so a
                                         reader (WAL) sees the whole previous ledger or the whole new one, never a mix
@@ -22,7 +22,7 @@ def db_path():
 
 
 def connect(path=None, create=True):
-    """Open (and create/upgrade) a v3 database. Autocommit mode: writers group work with `transaction()`."""
+    """Open (and create/upgrade) the database. Autocommit mode: writers group work with `transaction()`."""
     p = Path(path or db_path())
     p.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(p), timeout=60, isolation_level=None)
@@ -33,7 +33,7 @@ def connect(path=None, create=True):
     ver = con.execute("PRAGMA user_version").fetchone()[0]
     if ver not in (0, schema.VERSION) or (ver == 0 and con.execute("SELECT 1 FROM sqlite_master WHERE name='txns'").fetchone()):
         con.close()
-        raise SystemExit(f"{p} is not a v3 database (user_version={ver}); use `python -m finboard.v3 migrate <old> <new>`")
+        raise SystemExit(f"{p} is not a finboard database (user_version={ver}); an older-schema file is imported with `python -m finboard migrate <old> <new>`")
     if create:
         schema.create(con)
     return con
@@ -60,6 +60,15 @@ def transaction(con):
         con.execute("ROLLBACK")
         raise
     con.execute("COMMIT")
+
+
+def get_state(con, k, default=None):
+    r = con.execute("SELECT v FROM state WHERE k=?", (k,)).fetchone()
+    return r[0] if r else default
+
+
+def set_state(con, k, v):
+    con.execute("INSERT INTO state(k, v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
 
 
 def ledger_version(con):
@@ -120,7 +129,7 @@ def apply_account_config(con):
 
 def resolve(con):
     """Everything derived, in dependency order, inside one transaction (a SAVEPOINT per step). The new ledger is built
-    in TEMP shadow tables and upserted into the real ones by uid (v3/sync.py): unchanged rows are not rewritten, and
+    in TEMP shadow tables and upserted into the real ones by uid (store/sync.py): unchanged rows are not rewritten, and
     ledger_version only moves when something changed. Returns stats per step."""
     import inspect
     from . import authority, cards, cash, entities, invest, links, sync
@@ -154,7 +163,7 @@ def resolve(con):
             step("bank_rules", lambda: invest.bank_rules(con))
             step("platforms", lambda: invest.platform_fallback(con))
             step("links", lambda: links.build(con))
-            step("price_factors", lambda: __import__("finboard.v3.market", fromlist=["x"]).calibrate_feeds(con))
+            step("price_factors", lambda: __import__("finboard.store.market", fromlist=["x"]).calibrate_feeds(con))
             out["sync"], since, changed = sync.apply(con)
             if out["price_factors"]["changed"]:         # valuations move with the calibration: recompute the series
                 changed, since = changed or 1, None

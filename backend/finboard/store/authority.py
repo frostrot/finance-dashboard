@@ -1,4 +1,4 @@
-"""Authoritative trade documents (v3): exchange alerts, broker tradebooks, MF registrar CAS, applied to the trade
+"""Authoritative trade documents (store): exchange alerts, broker tradebooks, MF registrar CAS, applied to the trade
 ledger in authority order (registrar last, so it has the final word on MF units).
 
     kind        window semantics

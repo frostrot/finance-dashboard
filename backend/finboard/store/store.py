@@ -174,7 +174,20 @@ def store(con, rec, raw_id, source, mailbox=None):
     return "ignored"
 
 
-# ---------------------------------------------------------------- capture / process (same contract as v2 pipeline)
+# ---------------------------------------------------------------- capture / process
+_OTP = re.compile(r"\bOTP\b|one time password|verification code", re.I)
+_SMS_MONEY = re.compile(r"(?:INR|Rs\.?|₹)\s?[\d,]+", re.I)
+
+
+def worth_reviewing(channel, sender, subject, body):
+    """Is a message no parser understood worth a human look (the unparsed queue)?"""
+    from ..core import parsers
+    if _OTP.search(body[:3000]):
+        return False
+    if channel == "sms":
+        return bool(_SMS_MONEY.search(body)) and not parsers.SMS_NOISE.search(body) and "NACH" not in body
+    from ..sources.gmail import is_transactional
+    return is_transactional(sender, subject or "") and not ("cdslindia" in sender and "demat" in (subject or "").lower())
 def _stored_ref(ref, body):
     """A message is the same only if its text is identical (C17): a ref already taken by another text (an SMS ROWID
     reused after a chat.db rebuild) gets a content suffix instead of being dropped."""
@@ -208,7 +221,6 @@ def process(con, ref, channel, received, sender, subject, body, mailbox=None):
 
 def _process(con, ref, channel, received, sender, subject, body, mailbox=None):
     from ..core import parsers
-    from ..pipeline import worth_reviewing
     rid = find(con, ref, body)
     if not rid:
         capture(con, ref, channel, received, sender, subject, body, mailbox)

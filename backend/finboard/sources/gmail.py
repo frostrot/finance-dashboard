@@ -10,8 +10,8 @@ import subprocess
 from email.header import decode_header, make_header
 
 from ..core import parsers
-from ..core.db import ROOT, get_state, set_state
-from ..core.ingest import store
+from ..core.config import ROOT
+from ..store.pipeline import get_state, set_state
 
 KEYCHAIN_SERVICE = "finboard-gmail"
 DOMAINS = ["bank.in", "axisbankmail", "nse.co.in", "bseindia.in", "bseindia.com", "cdslstatement.com", "sbmbank.co.in",
@@ -201,7 +201,7 @@ def sync_mailbox(con, box):
 
 def _ingest(con, M, user, label, uids):
     """Download, capture and process the given UIDs. Capture is keyed by Message-ID, so repeats are free."""
-    from ..pipeline import capture, process
+    from ..store.store import capture, process
     stats = {"seen": 0}
     for uid, msg in _fetch(M, uids):
         mid, received, sender, subject, body, pdfs = _fields(msg, user, uid)
@@ -231,7 +231,7 @@ def sweep_labelled(con, M, user, label, days=14):
             if isinstance(item, tuple):
                 uid = int(re.search(rb"UID (\d+)", item[0]).group(1))
                 mid = email.message_from_bytes(item[1]).get("Message-ID") or f"{user}:uid:{uid}"
-                if not con.execute("SELECT 1 FROM raw_messages WHERE ref=?", (mid,)).fetchone():
+                if not con.execute("SELECT 1 FROM raw_message WHERE ref=?", (mid,)).fetchone():
                     missing.append(uid)
     return _ingest(con, M, user, label, missing) if missing else {}
 
@@ -281,7 +281,7 @@ def is_transactional(sender, subject):
 
 def reparse(con, query):
     """Re-run today's parsers over captured mail. query: 'from:<text>' and/or 'subject:<text>' (substring match)."""
-    from ..pipeline import replay
+    from ..store.pipeline import replay
     frm = re.search(r"from:(\S+)", query)
     subj = re.search(r'subject:(?:"([^"]+)"|(\S+))', query)
     return replay(con, sender_like=frm.group(1) if frm else None,

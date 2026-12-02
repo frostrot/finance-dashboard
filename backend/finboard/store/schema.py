@@ -1,4 +1,4 @@
-"""v3 DDL: tables, indexes, views and the default category tree. The contract is docs/SCHEMA.md.
+"""DDL: tables, indexes, views and the default category tree. The contract is docs/SCHEMA.md.
 
 Layers (rebuild keeps S, D and C; replays sources into F; resolve recomputes L inside one transaction):
   S sources     raw_message, document, manual_entry, state, runs, snapshot
@@ -371,7 +371,6 @@ _MATRIX = " UNION ALL ".join(f"SELECT '{t}' t, '{d}' d, '{k}' k" for (t, d), ks 
 
 VIEWS = f"""
 DROP VIEW IF EXISTS raw_messages;
-CREATE VIEW raw_messages AS SELECT ref, channel, mailbox, received, sender, subject, body, captured FROM raw_message;
 
 DROP VIEW IF EXISTS v_links;
 CREATE VIEW v_links AS

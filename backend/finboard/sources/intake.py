@@ -14,7 +14,7 @@ import shutil
 import time
 from pathlib import Path
 
-from ..core.db import ROOT
+from ..core.config import ROOT
 
 INBOX = ROOT / "data" / "inbox"
 MAX_DEPTH = 3

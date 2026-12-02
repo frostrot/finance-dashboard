@@ -1,4 +1,4 @@
-"""A synthetic schema-v3 database built with the real DDL and views (finboard.v3.schema), filled through the base
+"""A synthetic schema-v3 database built with the real DDL and views (finboard.store.schema), filled through the base
 tables so every figure the API returns is computed by the production views. All names and amounts are invented.
 
 Story (dates relative to today, so the suite is stable whatever day it runs):
@@ -29,7 +29,7 @@ def P(x):
 
 
 def build(path):
-    from finboard.v3 import schema
+    from finboard.store import schema
     con = sqlite3.connect(path, check_same_thread=False)
     con.row_factory = sqlite3.Row
     schema.create(con)

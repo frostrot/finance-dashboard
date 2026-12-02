@@ -238,11 +238,11 @@ def main(argv=None):
     import argparse
     import sqlite3
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--db", help="database file (default: FINBOARD_DB / data/finance.db)")
+    ap.add_argument("--db", help="database file (default: FINBOARD_DB / data/finboard.db)")
     ap.add_argument("--no-save", action="store_true", help="don't record the result in state")
     a = ap.parse_args(argv)
-    from ..core import db
-    con = sqlite3.connect(a.db or db.DB_PATH)
+    from ..store.pipeline import db_path
+    con = sqlite3.connect(a.db or str(db_path()))
     con.row_factory = sqlite3.Row
     out = run(con, save=not a.no_save)
     con.commit()
@@ -251,7 +251,7 @@ def main(argv=None):
               f"{c['skipped']} skipped")
     for l in out["link_coverage"]:
         print(f"      link {l['kind']:<30} {l['linked']}/{l['eligible']}")
-    print("cut-over ready" if out["cutover_ready"] else "NOT ready for cut-over")
+    print("all independent checks pass" if out["cutover_ready"] else "independent checks open (data-quality items, see Health)")
     return 0 if out["cutover_ready"] else 1
 
 

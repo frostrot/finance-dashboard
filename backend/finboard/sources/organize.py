@@ -8,7 +8,8 @@ import imaplib
 import json
 import re
 
-from ..core.db import ROOT, get_state, set_state
+from ..core.config import ROOT
+from ..store.pipeline import get_state, set_state
 from .gmail import KEYCHAIN_SERVICE, _hdr, candidate_uids, classify_uids, mailboxes, secret
 
 # Fast path only: mail from these is finance without reading it. Anything else is judged by content (core.mailclass),

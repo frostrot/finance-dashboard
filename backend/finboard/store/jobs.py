@@ -1,32 +1,21 @@
-"""v3 capture jobs (python -m finboard.v3 <job>), each logged in `runs` and holding the pipeline lock.
+"""Jobs (python -m finboard <job>), each logged in `runs`.
 
     live      latest prices for held instruments       history   full price history
     mail      Gmail capture + process                  sms       Messages capture + process
-    organize  Gmail labels                             inbox     documents (v3/inbox.py)
-    resolve   derived ledger (one transaction)         snapshot  analytics snapshot (finboard.analytics, if present)
-    watch     real-time watcher (always on)
-    verify    analytics acceptance checks              tick      live mail sms organize inbox resolve snapshot
+    organize  Gmail labels                             inbox     documents (store/inbox.py)
+    resolve   derived ledger (one transaction)         snapshot  today's valuation (analytics.materialize)
+    verify    acceptance checks (analytics.verify)     seed      import a trade-log spreadsheet [path.xlsx]
+    rescan    re-classify the last N days of Gmail     watch     real-time SMS/Gmail (finboard/watch.py)
+    tick      live mail sms organize inbox resolve snapshot
     nightly   history + tick + verify
-The Gmail/SMS capture modules call `finboard.pipeline.capture/process`; for the length of a v3 job those names point
-at v3/store.py (a temporary shim: at the v2 removal step the capture modules import v3 directly)."""
+Only jobs that rewrite facts or the ledger (inbox, resolve, seed) hold pipeline_lock(<db>.lock); capture writes each
+message atomically and price fetches are network-bound, so neither blocks the watcher (N7)."""
 import contextlib
 import datetime as dt
 import traceback
 
 PLANS = {"tick": ["live", "mail", "sms", "organize", "inbox", "resolve", "snapshot"],
          "nightly": ["history", "live", "mail", "sms", "organize", "inbox", "resolve", "snapshot", "verify"]}
-
-
-@contextlib.contextmanager
-def v3_capture():
-    from .. import pipeline as v2
-    from . import store
-    saved = v2.capture, v2.process
-    v2.capture, v2.process = store.capture, store.process
-    try:
-        yield
-    finally:
-        v2.capture, v2.process = saved
 
 
 def _log(con, job, ok, detail, started):
@@ -43,8 +32,14 @@ def one(con, name):
         return prices.backfill(con) or "ok"
     if name in ("mail", "sms", "organize"):
         from ..sources import gmail, organize, sms
-        with v3_capture():
-            return {"mail": gmail.run, "sms": sms.run, "organize": organize.run}[name](con)
+        return {"mail": gmail.run, "sms": sms.run, "organize": organize.run}[name](con)
+    if name == "seed":
+        from ..sources import importer
+        return importer.run(con, ARGS[0] if ARGS else None)
+    if name == "rescan":
+        from ..sources import gmail, organize
+        days = int(ARGS[0]) if ARGS else 30
+        return {"organize": organize.rescan(con, days), "mail": gmail.rescan(con, days)}
     if name == "inbox":
         return inbox.run(con)
     if name == "resolve":
@@ -62,7 +57,7 @@ def one(con, name):
     raise SystemExit(__doc__)
 
 
-LOCKED = {"inbox", "resolve"}     # read-modify-write of facts/ledger. Capture (mail, sms, organize) only appends raw messages
+LOCKED = {"inbox", "resolve", "seed"}     # read-modify-write of facts/ledger. Capture (mail, sms, organize) only appends raw messages
                                  # and per-message facts atomically, and live/history are network-bound: no lock (N7)
 COALESCE_S = 30
 
@@ -117,19 +112,6 @@ class Coalescer:
                 self.timer = None
 
 
-def watch():
-    """The real-time watcher (finboard/watch.py) on the v3 DB: capture without the lock, resolves coalesced and locked."""
-    import contextlib
-    from .. import pipeline as v2, watch as w
-    from . import pipeline
-    w.connect = pipeline.connect
-    w.pipeline_lock = lambda *a, **k: contextlib.nullcontext()
-    v2.resolve = co = Coalescer()
-    watch_requests(co)
-    with v3_capture():
-        return w.run_forever()
-
-
 def resolve_requested(con):
     return con.execute("SELECT 1 FROM state WHERE k='resolve_requested'").fetchone() is not None
 
@@ -160,11 +142,16 @@ def watch_requests(co, every=3.0, path=None, stop=None):
     return t
 
 
+ARGS = []
+
+
 def run(job, args=()):
     from ..core.lock import pipeline_lock
     from .pipeline import connect
     if job == "watch":
-        return watch()
+        from ..watch import run_forever
+        return run_forever()
+    ARGS[:] = list(args)
     for name in PLANS.get(job, [job]):
         lock = pipeline_lock(_db()) if name in LOCKED else contextlib.nullcontext()
         with lock:

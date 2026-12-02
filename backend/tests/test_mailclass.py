@@ -89,11 +89,9 @@ def test_card_bill_paid_via_any_app(sender, subject, body, account, amount, ref)
 
 
 def test_app_payment_gives_way_to_issuer_alert(tmp_path, monkeypatch):
-    from finboard.core import db
-    from finboard.core.ingest import dedupe_statements
-    from finboard.pipeline import capture, process
-    monkeypatch.setattr(db, "DB_PATH", tmp_path / "t.db")
-    con = db.connect()
+    from finboard.store import pipeline
+    from finboard.store.store import capture, process
+    con = pipeline.connect(tmp_path / "t.db")
     app = ("hello@payfast.example", "your credit card bill payment was successful",
            "Your credit card payment was successful Kotak Bank •••• 1234 amount paid ₹500.00 UTR No.: AB12CD34EF56GH78")
     issuer = ("alerts@kotakbank.example", "Payment received on your card",
@@ -101,10 +99,11 @@ def test_app_payment_gives_way_to_issuer_alert(tmp_path, monkeypatch):
     for i, (sender, subject, body) in enumerate((app, issuer)):         # issuer reports it 2 minutes after the app
         capture(con, f"<m{i}@x>", "email", NOW + dt.timedelta(minutes=2 * i), sender, subject, body)
         process(con, f"<m{i}@x>", "email", NOW + dt.timedelta(minutes=2 * i), sender, subject, body)
-    rows = lambda: [r["merchant"] for r in con.execute("SELECT merchant FROM txns WHERE account='Kotak CC xx1234'")]
-    assert len(rows()) == 2
-    dedupe_statements(con)
-    assert len(rows()) == 1 and not rows()[0].startswith("Card payment via")
+    assert con.execute("SELECT COUNT(*) FROM txn_fact").fetchone()[0] == 2            # both observations are facts
+    pipeline.resolve(con)
+    rows = [r[0] for r in con.execute("SELECT merchant_raw FROM v_ledger WHERE account_key='card:kotak:1234'")]
+    assert len(rows) == 1 and not rows[0].startswith("Card payment via")           # the issuer's row; the app confirms it
+    assert con.execute("SELECT COUNT(*) FROM v_provenance WHERE role='confirmation'").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("handle,body", [

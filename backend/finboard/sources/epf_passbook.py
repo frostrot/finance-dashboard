@@ -48,19 +48,3 @@ def parse(text, fname):
                          "kind": "closing", "fy_end": d(close.group(1))})
     return {"member": key, "fy": fy.group(0) if fy else None, "rows": rows, "balances": balances,
             "transfer_in": "TRANSFER IN" in text}
-
-
-def store(con, parsed, fname):
-    con.execute("""CREATE TABLE IF NOT EXISTS epf_passbook (member TEXT, kind TEXT, date TEXT, due_month TEXT, wage_month TEXT,
-                   wages REAL, ee REAL, er REAL, eps REAL, para TEXT, source TEXT,
-                   PRIMARY KEY (member, kind, date, due_month, ee, er))""")
-    for r in parsed["rows"]:
-        con.execute("INSERT OR REPLACE INTO epf_passbook VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (r["member"], r["kind"], r["date"], r.get("due_month"), r.get("wage_month"), r.get("wages"),
-                     r["ee"], r["er"], r["eps"], r.get("para"), fname))
-    for b in parsed["balances"]:
-        con.execute("INSERT OR REPLACE INTO epf(source_ref,date,member,balance,contribution,month) VALUES(?,?,?,?,?,?)",
-                    (f"passbook:{fname}:{b['kind']}", b["date"], b["member"], b["balance"], None, f"passbook-{b['kind']}"))
-    con.commit()
-    return {"member": parsed["member"], "fy": parsed["fy"], "contributions": sum(1 for r in parsed["rows"] if r["kind"] == "contribution"),
-            "claims": sum(1 for r in parsed["rows"] if r["kind"] == "claim")}

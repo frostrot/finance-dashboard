@@ -57,11 +57,12 @@ example = json.load(open(${JSON.stringify(join(repo, "config.example.json"))}))
 example.update({"primary_accounts": {"Axis": "9999"}, "category_rules": [], "self_patterns": ["^JANE DOE"]})
 example.setdefault("analytics", {}).setdefault("goals", {})["fire"] = {"monthly_passive_income": 500000}
 cfg.write_text(json.dumps(example))
-from finboard.core import config, db
+import os
+from finboard.core import config
 config.CONFIG = cfg
-db.DB_PATH = tmp / "s.db"
+os.environ["FINBOARD_DB"] = str(tmp / "s.db")
 import synthetic
-synthetic.build(db.DB_PATH).close()
+synthetic.build(tmp / "s.db").close()
 from finboard.api import server
 c = server.app.test_client()
 real = c.get("/api/overview", headers={"Host": "127.0.0.1:8765"}).get_json()

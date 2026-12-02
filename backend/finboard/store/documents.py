@@ -7,7 +7,7 @@ payload shapes (all JSON):
                    credit_limit}, total_due}
   bank_balance    {account, ts, balance}
   exchange / tradebook / cas_mf   {rows: [{asset, cls, date, side, units, price, amount?, trade_id?, platform?}],
-                   assets: [...]}  (applied to trades by resolve: v3/authority.py)
+                   assets: [...]}  (applied to trades by resolve: store/authority.py)
   cas_demat       {scope, as_of, rows: [{asset, isin, name, units, source, broker}]}
   epf_passbook    output of sources/epf_passbook.parse()
   nps_statement   {date, units: {scheme: units}, nav: {...}, value, contributed, pran?}
@@ -126,7 +126,7 @@ def expand(con, did):
             con.execute("""INSERT INTO holding_snapshot(document_id, account_id, instrument_id, instrument_hint, isin, as_of, units, scope)
                            VALUES(?,?,?,?,?,?,?,?)""",
                         (did, aid, iid, r.get("name") or r.get("asset"), r.get("isin"), p["as_of"], r["units"], p.get("scope", "depository")))
-    # exchange, tradebook, cas_mf, seed_sheet: applied to the trade ledger by resolve (v3/authority.py, v3/invest.py)
+    # exchange, tradebook, cas_mf, seed_sheet: applied to the trade ledger by resolve (store/authority.py, store/invest.py)
     return did
 
 

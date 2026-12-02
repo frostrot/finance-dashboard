@@ -1,7 +1,7 @@
-"""Old (v2) vs new (v3) on independent totals. Reports counts and percentages only (never raw personal values), so
+"""Old (v2) vs new (store) on independent totals. Reports counts and percentages only (never raw personal values), so
 its output can be pasted into docs.
 
-    python -m finboard.v3 compare <old_v2.db> [<new_v3.db>]
+    python -m finboard.store compare <old_v2.db> [<new_v3.db>]
 """
 import sqlite3
 from collections import defaultdict

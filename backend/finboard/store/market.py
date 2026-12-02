@@ -1,5 +1,5 @@
-"""Instrument resolution and market prices for v3 (ports of v2 resolve_mf / SymbolMap / price_on / split_events onto
-instrument ids). Network access only for public price/master data, cached in price / split_event / data/ref."""
+"""Instrument resolution and market prices (resolve_mf, SymbolMap, price_on, split_events, feed calibration) on
+instrument ids. Network access only for public price/master data, cached in price / split_event / data/ref."""
 import csv
 import datetime as dt
 import io

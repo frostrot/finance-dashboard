@@ -14,13 +14,11 @@ from ..analytics.accounts import accounts, liabilities
 from ..analytics.periods import add_months, month_keys, resolve as resolve_period
 from ..analytics.taxonomy import RAIL_LABELS, Taxonomy, settings as load_settings
 from . import rules, schemas
-from ..core import db as v2db
 from ..core.config import ROOT, load_config
 
 app = Flask(__name__, static_folder=None)
-# The built React bundle (`npm run build` in frontend/). Without a build, frontend/legacy is served if present.
+# The built React bundle (`npm run build` in frontend/). Without a build, a static "UI not built" page is served.
 DIST = ROOT / "frontend" / "dist"
-LEGACY = ROOT / "frontend" / "legacy"
 
 _cache = {}
 _lock = threading.Lock()
@@ -39,7 +37,8 @@ def port():
 def _plain_connect():
     """A plain connection to the configured database file. No DDL runs here: the schema owner creates the schema."""
     import sqlite3
-    con = sqlite3.connect(v2db.DB_PATH, timeout=30, check_same_thread=False)
+    from ..store.pipeline import db_path
+    con = sqlite3.connect(str(db_path()), timeout=30, check_same_thread=False)
     con.row_factory = sqlite3.Row
     return con
 
@@ -51,8 +50,8 @@ def schema_version(con):
     return con.execute("PRAGMA user_version").fetchone()[0]
 
 
-# Endpoints that work on any database (the legacy UI's /api/all needs the v2 schema; see legacy_all()).
-SCHEMA_FREE = {"/api/health", "/api/all"}
+# Endpoints that work before the schema exists.
+SCHEMA_FREE = {"/api/health"}
 
 
 @app.before_request
@@ -73,7 +72,7 @@ def guard():
         missing = store.missing(connect())
         if missing:
             return jsonify({"error": "schema unavailable", "missing": missing,
-                            "hint": "this endpoint needs the v3 database (docs/SCHEMA.md); the v2 database only serves /api/all"}), 503
+                            "hint": "run python -m finboard resolve (docs/SCHEMA.md)"}), 503
 
 
 def _clean(o):
@@ -198,45 +197,6 @@ def api_version():
     return respond("Version", {"ledger_version": store.ledger_version(c.con), "feeds": feeds, "oldest_feed": o,
                                "oldest_feed_at": feeds[o]["at"] if o else None,
                                "generated": dt.datetime.now().isoformat(timespec="seconds")})
-
-
-@app.get("/api/all")
-def api_all():
-    """TEMPORARY (RULINGS C21): the legacy UI's single payload, computed by the v2 analytics on a v2 database.
-    Delete with analytics/legacy_v2 at the UI cut-over."""
-    if schema_version(connect()) == 3:
-        return jsonify({"error": "legacy endpoint: this is a v3 database, use the endpoints in docs/API.md"}), 410
-    return ok(cached("legacy_all", PORTFOLIO_TTL, legacy_all))
-
-
-def legacy_all():
-    import json as _json
-    from .. import pipeline
-    from ..analytics.legacy_v2 import cashflow as v2cash, portfolio as v2port
-    con = v2db.connect()
-    p = v2port.compute(con)
-    cf = v2cash.compute(con)
-    hist = list(cached("legacy_hist", HISTORY_TTL, lambda: v2port.history(con, step_days=7)))
-    if hist:
-        hist[-1] = {**hist[-1], "date": today().isoformat(), "value": p["investments"], "invested": p["invested"],
-                    "classes": {c["class"]: c["value"] for c in p["classes"]}}
-    runs = [dict(r) for r in con.execute(
-        "SELECT job, MAX(finished) finished, ok FROM runs r WHERE id IN (SELECT MAX(id) FROM runs GROUP BY job) GROUP BY job")]
-    fails = [dict(r) for r in con.execute(
-        "SELECT job, finished, substr(detail,1,600) detail FROM runs WHERE ok=0 ORDER BY id DESC LIMIT 5")]
-    unparsed = [dict(r) for r in con.execute("SELECT received, sender, subject, snippet FROM unparsed ORDER BY received DESC LIMIT 40")]
-    rec = con.execute("SELECT v FROM state WHERE k='reconciliation'").fetchone()
-    health = {
-        "runs": runs, "failures": fails, "unparsed": unparsed,
-        "unparsed_count": con.execute("SELECT COUNT(*) n FROM unparsed").fetchone()["n"],
-        "gmail_last_sync": v2db.get_state(con, "gmail_last_sync"), "gmail_configured": bool((load_config().get("gmail") or {}).get("user")),
-        "reconciliation": _json.loads(rec["v"]) if rec else None,
-        "latest_price_date": con.execute("SELECT MAX(date) d FROM prices").fetchone()["d"],
-        "trade_sources": [dict(r) for r in con.execute("SELECT source, COUNT(*) n, MAX(date) last FROM trades GROUP BY source")],
-        "coverage": pipeline.coverage(con), "documents": pipeline.documents(con),
-    }
-    return {"portfolio": p, "cashflow": cf, "history": hist, "health": health,
-            "generated": dt.datetime.now().isoformat(timespec="seconds")}
 
 
 @app.get("/api/meta")
@@ -567,16 +527,13 @@ def api_system():
 UNBUILT = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>finboard: UI not built</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem">
-<h1>UI not built</h1><p>The API is running on the v3 database, but there is no UI build.</p>
+<h1>UI not built</h1><p>The API is running, but there is no UI build.</p>
 <p>Run <code>cd frontend &amp;&amp; npm run build</code>, then reload.</p></body></html>"""
 
 
 def _web():
-    """v3 database: the new UI (frontend/dist), or None when it isn't built (RULINGS N1: never the legacy UI on v3).
-    v2 database: the legacy UI, which only needs /api/all."""
-    if schema_version(connect()) == 3:
-        return DIST if (DIST / "index.html").exists() else None
-    return LEGACY if (LEGACY / "index.html").exists() else DIST
+    """The UI build (frontend/dist), or None when it isn't built."""
+    return DIST if (DIST / "index.html").exists() else None
 
 
 def _unbuilt():

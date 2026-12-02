@@ -8,8 +8,7 @@ import sqlite3
 from pathlib import Path
 
 from ..core import parsers
-from ..core.db import get_state, set_state
-from ..core.ingest import store
+from ..store.pipeline import get_state, set_state
 
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 APPLE_EPOCH = 978307200
@@ -83,7 +82,7 @@ def _ref(guid, rowid):
 def _known(con, rowid, received, body):
     """Already captured under a legacy ROWID ref or after a cursor reset? Always requires the same text: after a
     chat.db rebuild ROWIDs restart, so a legacy 'sms:<rowid>' ref alone may belong to a different, older message."""
-    return bool(con.execute("SELECT 1 FROM raw_messages WHERE channel='sms' AND body=? AND (ref=? OR substr(received,1,19)=?)",
+    return bool(con.execute("SELECT 1 FROM raw_message WHERE channel='sms' AND body=? AND (ref=? OR substr(received,1,19)=?)",
                             (body, f"sms:{rowid}", received.isoformat(timespec="seconds"))).fetchone())
 
 
@@ -122,7 +121,7 @@ def run(con):
     rows = sc.execute("""SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id, m.guid FROM message m
                          JOIN handle h ON h.ROWID = m.handle_id
                          WHERE m.ROWID > ? AND m.is_from_me = 0 ORDER BY m.ROWID""", (last,)).fetchall()
-    from ..pipeline import capture, process
+    from ..store.store import capture, process
     stats = {"scanned": 0}
     if last and get_state(con, "sms_content_rescan") != CONTENT_RESCAN:
         # one-time per classifier version: re-judge every past SMS, so messages an older filter dropped are captured.

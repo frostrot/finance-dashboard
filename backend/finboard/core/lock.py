@@ -6,14 +6,13 @@ downloads): the watcher waits on it.
 """
 import contextlib
 import fcntl
-import os
 from pathlib import Path
 
 
 def lock_path(db_path=None):
     if db_path is None:
-        from .db import DB_PATH
-        db_path = os.environ.get("FINBOARD_DB") or os.environ.get("FIN_DB") or DB_PATH
+        from ..store.pipeline import db_path as default
+        db_path = default()
     return Path(str(db_path) + ".lock")
 
 

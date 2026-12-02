@@ -3,8 +3,10 @@
     python -m finboard watch          (launchd agent com.finboard.watch, always on)
 
 Cheap change checks only: the highest message ROWID in the Messages database (read-only) and Gmail's UIDNEXT for
-All Mail over one kept-open IMAP connection per mailbox. When something is new it runs the normal sources
-(sms / mail + organize) and then resolve, under the same lock as the 5-minute tick, which stays as the fallback.
+All Mail over one kept-open IMAP connection per mailbox. When something is new it captures it (no lock: capture only
+appends messages and per-message facts, atomically) and asks for a resolve, which runs under the per-database lock and
+is coalesced: at most one per 30 s plus one at the end of a burst. A resolve requested by the API (a new category rule)
+is served the same way. The 5-minute tick stays as the fallback.
 """
 import datetime as dt
 import imaplib
@@ -14,8 +16,7 @@ import sys
 import time
 import traceback
 
-from .core.db import connect, get_state
-from .core.lock import pipeline_lock
+from .store.pipeline import connect, get_state
 
 SMS_EVERY, MAIL_EVERY = 3, 30
 
@@ -79,8 +80,10 @@ class MailWatch:
 
 
 def run_forever():
-    from .pipeline import resolve
     from .sources import gmail, organize, sms
+    from .store.jobs import Coalescer, watch_requests
+    resolve = Coalescer()
+    watch_requests(resolve)
     mail = MailWatch()
     last_mail = 0.0
     log("watching SMS every", SMS_EVERY, "s and Gmail every", MAIL_EVERY, "s")
@@ -89,19 +92,16 @@ def run_forever():
         try:
             did = {}
             if sms_pending(con):
-                with pipeline_lock():
-                    did["sms"] = sms.run(con)
+                did["sms"] = sms.run(con)
             if time.monotonic() - last_mail >= MAIL_EVERY:
                 last_mail = time.monotonic()
                 if mail.pending(con):
-                    with pipeline_lock():
-                        did["mail"] = gmail.run(con)
-                        did["organize"] = organize.run(con)
+                    did["mail"] = gmail.run(con)
+                    did["organize"] = organize.run(con)
             changed = any(isinstance(v, dict) and any(isinstance(x, dict) and (x.get("seen") or x.get("labelled"))
                                                       or (k == "scanned" and x) for k, x in v.items()) for v in did.values())
             if changed:                               # a personal SMS or a non-finance mail only moves the cursor
-                with pipeline_lock():
-                    resolve(con)
+                did["resolve"] = resolve()
                 _record(con, "watch", did)
                 log("ingested", did)
         except Exception:

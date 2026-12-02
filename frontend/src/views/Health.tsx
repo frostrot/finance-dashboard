@@ -31,7 +31,7 @@ export default function Health() {
         {(() => { const m = d.overview.metrics.find(x => x.id === "categorised_share"); return m ? <Stat label="Spend with a real category" value={pct(typeof m.value === "number" ? m.value : null, 0)} note="categorise the rest in one click" to="/review" /> : null; })()}
         <Stat label="Not understood" value={String(sys.unparsed_count)} note="messages kept for a parser" onClick={() => document.getElementById("unparsed")?.scrollIntoView({ behavior: "smooth" })} />
         <Stat label="Checks" value={sys.verify ? `${num(sys.verify, "passed") ?? 0} pass · ${num(sys.verify, "failed") ?? 0} fail` : "not run"} toneOf={hs.verifyFailed ? -1 : sys.verify ? 1 : null}
-          note={sys.verify ? "statements vs ledger" : "run: python -m finboard.v3 verify"} onClick={() => document.getElementById("verify")?.scrollIntoView({ behavior: "smooth" })} />
+          note={sys.verify ? "statements vs ledger" : "run: python -m finboard verify"} onClick={() => document.getElementById("verify")?.scrollIntoView({ behavior: "smooth" })} />
       </div>
 
       <Section title="Coverage by month" note="A month is complete only when every active account has data for it. Gaps name the silent accounts.">

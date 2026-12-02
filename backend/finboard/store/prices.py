@@ -1,4 +1,4 @@
-"""Market prices for v3 instruments (the fetchers are sources/prices.py; this module only stores by instrument id)."""
+"""Market prices for instruments (the fetchers are sources/prices.py; this module only stores by instrument id)."""
 import datetime as dt
 import time
 

@@ -3,7 +3,7 @@
   1. seed sheet rows                       (optional bootstrap; documents below override it)
   2. trade alerts                          (broker / crypto mails with a price, NPS contributions)
   3. evidence                              (CDSL demat movements, MF allotments, RTA statements): match, correct, add
-  4. authoritative documents               (exchange alerts, tradebooks, MF registrar CAS: v3/authority.py)
+  4. authoritative documents               (exchange alerts, tradebooks, MF registrar CAS: store/authority.py)
   5. depository holdings                   (stocks corrected to the latest CDSL/NSDL statement)
   -- cash classification runs here (cash.classify needs these trades) --
   6. SIP inference from bank debits, 7. EPF, 8. confirmed balances (config), 9. bank-only investments (config)

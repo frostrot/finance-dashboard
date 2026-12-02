@@ -1,6 +1,6 @@
 """Build a v3 database from a v2 one: carry over sources and non-derivable rows, then rebuild everything derived.
 
-    python -m finboard.v3 migrate <old_v2.db> <new_v3.db> [--seed path.xlsx]
+    python -m finboard.store migrate <old_v2.db> <new_v3.db> [--seed path.xlsx]
 
 Never writes to the old file (opened read-only). What is carried over, and why:
   raw_messages                      -> raw_message (immutable capture; timestamps normalised to 19 chars)
@@ -48,27 +48,8 @@ def _state(old, k):
 
 
 def seed_rows_xlsx(path):
-    """Rows of a trade-log spreadsheet, the same way sources/importer.py reads them."""
-    import warnings
-    import openpyxl
-    from ..sources.importer import _imp, canonical
-    warnings.filterwarnings("ignore")
-    wb = openpyxl.load_workbook(path, data_only=True)
-    sheet = _imp().get("sheet", "Trade_SIP_Log")
-    ws = wb[sheet] if sheet in wb.sheetnames else wb.worksheets[0]
-    out = []
-    for rownum, r in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
-        date, cls, name, typ, units, price, amount = r[:7]
-        if not date or not name:
-            continue
-        if isinstance(date, dt.datetime):
-            date = date.date()
-        cls, name = canonical(cls, name)
-        units, amount = float(units or 0), float(amount or 0)
-        price = float(price) if isinstance(price, (int, float)) else (amount / units if units else 0)
-        out.append({"row": rownum, "date": date.isoformat(), "asset_class": cls, "asset": name, "type": typ, "units": units,
-                    "price": price, "amount": amount})
-    return out
+    from ..sources.importer import rows
+    return rows(path)
 
 
 def migrate(old_path, new_path, seed_path=None, log=print):

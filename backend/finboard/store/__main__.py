@@ -1,16 +1,17 @@
-"""v3 entry point (its own DB file, its own jobs; v2 code paths are untouched):
+"""finboard: python -m finboard <job> [args]
 
-    python -m finboard.v3 migrate <old_v2.db> <new_v3.db> [--seed trades.xlsx]
-    python -m finboard.v3 rebuild            facts from sources, then resolve (FINBOARD_DB = the v3 file)
-    python -m finboard.v3 resolve            derived ledger from facts (one transaction)
-    python -m finboard.v3 replay [sender]    re-parse captured messages, then resolve
-    python -m finboard.v3 compare <old_v2.db> [<new_v3.db>] [--gate [--allow-held N]]   old vs new (counts, %); --gate exits 1
-    python -m finboard.v3 verify             analytics acceptance checks (finboard.analytics.verify) on this DB
-    python -m finboard.v3 gate <old_v2.db> [--allow-held N]   the cut-over gate: PASS/FAIL with reasons, exit 0/1
-    python -m finboard.v3 fingerprint        ledger content hash (idempotency checks)
-    python -m finboard.v3 tick|mail|sms|inbox|nightly   capture jobs against the v3 DB (see v3/jobs.py)
-Jobs that rewrite facts or the ledger (migrate, rebuild, resolve, replay, inbox) hold pipeline_lock(<db>.lock) for that
-DB file; capture and price fetches do not (N7)."""
+Jobs (store/jobs.py):  tick | nightly | live | history | mail | sms | organize | inbox | resolve | snapshot | seed [xlsx]
+                       | rescan [days] | watch
+Ledger:  rebuild               facts from sources (messages, documents, manual entries), then resolve
+         replay [sender]       re-parse captured messages with today's parsers, then resolve
+         reparse "from:x subject:y"   the same for matching captured mail
+         fingerprint           ledger content hash (idempotency checks)
+         balance <amount> [account]   a balance you saw in your banking app (manual entry)
+Checks:  verify                acceptance checks against independent truth (analytics/verify.py); exit 1 if not ready
+         gate [<old.db>]       verify's gated checks (+ old-vs-new compare when an older database is given): PASS/FAIL
+Import:  migrate <old.db> <new.db> [--seed xlsx]   build a database from a file of the previous (2026 v2) schema
+         compare <old.db> [<new.db>] [--gate [--allow-held N]]   old vs new totals (counts and % only)
+The database is FINBOARD_DB (default data/finboard.db). Jobs that rewrite facts or the ledger hold <db>.lock."""
 import json
 import sys
 
@@ -24,7 +25,7 @@ def main(argv=None):
     from . import pipeline
     if job == "migrate":
         if len(args) < 2:
-            raise SystemExit("usage: python -m finboard.v3 migrate <old_v2.db> <new_v3.db> [--seed trades.xlsx]")
+            raise SystemExit("usage: python -m finboard migrate <old_v2.db> <new_v3.db> [--seed trades.xlsx]")
         seed = args[args.index("--seed") + 1] if "--seed" in args else None
         from .migrate import migrate
         with pipeline_lock(args[1]):
@@ -47,12 +48,31 @@ def main(argv=None):
         return
     if job == "gate":
         raise SystemExit(cutover_gate(args))
+    if job == "balance":
+        if not args:
+            raise SystemExit("usage: python -m finboard balance <amount> [account label, e.g. 'HDFC Bank xx1234']")
+        from ..core.config import load_config
+        from .documents import manual_balance
+        acct = args[1] if len(args) > 1 else next((f"{b} Bank xx{n}" for b, n in (load_config().get("primary_accounts") or {}).items()), None)
+        if not acct:
+            raise SystemExit("name the account (config.json has no primary_accounts)")
+        with pipeline_lock(str(pipeline.db_path())):
+            con = pipeline.connect()
+            with pipeline.transaction(con):
+                manual_balance(con, acct, float(args[0]))
+            pipeline.resolve(con)
+        print(f"recorded {acct} = {args[0]}")
+        return
     if job == "fingerprint":
         print(pipeline.fingerprint(pipeline.connect()))
         return
     if job == "verify":
         from ..analytics import verify
-        print(json.dumps(verify.run(pipeline.connect()), default=str, indent=1))
+        raise SystemExit(verify.main(args))
+    if job == "reparse":
+        from ..sources import gmail
+        with pipeline_lock(str(pipeline.db_path())):
+            print("reparse ->", json.dumps(gmail.reparse(pipeline.connect(), " ".join(args)), default=str)[:3000])
         return
     if job in ("rebuild", "resolve", "replay"):
         with pipeline_lock(str(pipeline.db_path())):
@@ -71,17 +91,15 @@ KNOWN = {"networth_jumps": "instrument-to-price-feed mapping on fill days (DB, m
 
 
 def cutover_gate(args):
-    """Cut-over gate (RULINGS round 2 follow-up): compare --gate + every consistency check + alert_rollforward +
-    networth_today. Known data-quality items are reported, not gated. Returns the exit status."""
+    """The gate (RULINGS round 2 follow-up): every verify consistency check + alert_rollforward + networth_today, and
+    compare --gate when an older database is given. Known data-quality items are reported, not gated. Exit status."""
     from ..analytics import verify
     from . import pipeline
     from .compare import compare, gate as compare_gate
-    if not args:
-        print("usage: FINBOARD_DB=<v3.db> python -m finboard.v3 gate <old_v2.db> [--allow-held N]")
-        return 2
     allow = int(args[args.index("--allow-held") + 1]) if "--allow-held" in args else 0
+    old = [a for a in args if not a.startswith("--") and a != str(allow)]
     con = pipeline.connect()
-    reasons = [f"compare: {r}" for r in compare_gate(compare(args[0], con), allow)]
+    reasons = [f"compare: {r}" for r in compare_gate(compare(old[0], con), allow)] if old else []
     v = verify.run(con, save=False)
     for c in v["checks"]:
         gated = c["kind"] == "consistency" or c["name"] in ("alert_rollforward", "networth_today")
