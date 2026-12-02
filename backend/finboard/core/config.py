@@ -12,7 +12,17 @@ DATA = ROOT / "data"
 def load_config():
     if not CONFIG.exists():
         raise SystemExit(f"{CONFIG} not found. Run scripts/setup.sh (it copies config.example.json).")
-    return json.loads(CONFIG.read_text())
+    return strip_comments(json.loads(CONFIG.read_text()))
+
+
+def strip_comments(v):
+    """Drop every key starting with '_' (documentation such as "_comment"), at any depth, so code never reads a
+    comment as data (e.g. as an asset class in target_allocation)."""
+    if isinstance(v, dict):
+        return {k: strip_comments(x) for k, x in v.items() if not (isinstance(k, str) and k.startswith("_"))}
+    if isinstance(v, list):
+        return [strip_comments(x) for x in v if not (isinstance(x, dict) and set(x) <= {k for k in x if str(k).startswith("_")})]
+    return v
 
 
 def institution_tz():

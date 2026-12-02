@@ -477,3 +477,10 @@ def test_the_same_document_under_another_name_is_stored_once(con):
     authority.save(con, "export.csv", "tradebook", rows)
     authority.save(con, "abc123_export.csv", "tradebook", rows)
     assert con.execute("SELECT COUNT(*) FROM document WHERE kind='tradebook'").fetchone()[0] == 1
+
+
+def test_config_comments_never_reach_code():
+    from finboard.core.config import strip_comments
+    c = strip_comments({"_comment": "x", "target_allocation": {"_comment": "e.g.", "Stocks": 0.5},
+                        "bank_investments": [{"_comment": "only a comment"}, {"_c": 1, "pattern": "^X"}], "goals": {"fire": {}}})
+    assert c == {"target_allocation": {"Stocks": 0.5}, "bank_investments": [{"pattern": "^X"}], "goals": {"fire": {}}}

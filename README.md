@@ -56,8 +56,10 @@ out of the inbox. It never deletes or sends mail.
 git clone <your-fork-url> finboard && cd finboard
 scripts/setup.sh
 ```
-Creates `.venv`, installs the backend (`pip install -e backend`), installs the dashboard UI's dependencies
-(`frontend/`), installs automation deps, creates `data/` and `logs/`, copies `config.example.json` → `config.json`, and installs the privacy pre-commit hook.
+Creates `.venv`, installs the backend (`pip install -e backend`), installs and **builds** the dashboard UI
+(`frontend/dist`), installs automation deps, creates `data/` and `logs/`, copies `config.example.json` → `config.json`,
+and installs the privacy pre-commit hook. Takes about a minute on a fresh machine. No data is seeded: everything below
+comes from your own mail, SMS and statements.
 
 *Verify:* `.venv/bin/python -m pytest backend -q` → all tests pass.
 
@@ -132,8 +134,8 @@ Use your **PAN in capitals** as the password wherever a form asks you to set one
 | 3 | **Exchange trade alerts (NSE/BSE)** | Every stock trade with exchange prices, any broker | On by default (SEBI rule) for the email your broker registered. Nothing to do. |
 | 4 | **Bank account e-statement, monthly by email** | Cash, to the paisa | In each bank's net banking: e-statements / statement subscription → monthly, by email. |
 | 5 | **Credit card statements by email** | Billed amounts, dues | Usually on by default. |
-| 6 | **EPF passbook** (salaried) | Every PF contribution, transfer and balance | passbook.epfindia.gov.in → each member ID → download every year's passbook into `~/Downloads`. Again once a year. |
-| 7 | **NPS statement** (if you have NPS) | NPS units and value | Sent by the CRA quarterly; or download the transaction statement into `~/Downloads`. |
+| 6 | **EPF** (salaried) | Every PF contribution and balance | Nothing to do: EPFO's SMS (balance per member ID + each month's contribution) and yearly interest SMS keep EPF current. *Optional cross-check:* passbook.epfindia.gov.in → each member ID → download the passbook into `~/Downloads`. |
+| 7 | **NPS** (if you have NPS) | NPS contributions and value | Nothing to do: the CRA's SMS report each contribution and a quarterly investment value. *Optional:* drop the CRA transaction statement into `~/Downloads` for units per scheme. |
 | 8 | *Optional:* broker tradebook CSV | Exact fills between statements | e.g. Zerodha Console → Reports → Tradebook → CSV into `~/Downloads`. |
 
 Documents downloaded to `~/Downloads` (or `watch_folders`) are recognised by content within 5 minutes; file names

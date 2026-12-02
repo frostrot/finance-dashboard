@@ -13,12 +13,10 @@
   "document_password_templates": [],
   "_document_password_templates_comment": "extra statement-password rules for your banks, e.g. \"{N4}{id:hdfc_customer}\". Fields are listed in README step 3. Built-in rules cover the common ones.",
   "importer": {
-    "_comment": "Optional one-time import of an existing trade log: python -m finboard seed path/to/file.xlsx",
+    "_comment": "Optional one-time import of an existing trade log (columns: Date, Asset Class, Asset Name, Type, Units, Price, Total Amount): python -m finboard seed path/to/file.xlsx. Statements override it for every period they cover.",
     "file": "data/seed/trades.xlsx",
-    "sheet": "Trade_SIP_Log",
-    "us_stocks": [
-      "AAPL"
-    ],
+    "sheet": "Sheet1",
+    "us_stocks": [],
     "unlisted": [],
     "rename": {}
   },
@@ -30,7 +28,7 @@
     "_comment": "fund name in your trade log -> AMFI scheme code (search https://api.mfapi.in/mf/search?q=...). Funds found in emails/statements are resolved automatically."
   },
   "mf_aliases": {
-    "quant active": "Quant Multi Cap Fund"
+    "_comment": "optional: fund name as written in your own trade log -> official scheme name, only if the importer can't match it"
   },
   "yahoo_overrides": {
     "M&M": "M&M.NS",
@@ -55,30 +53,16 @@
     "_comment": "asset -> app/broker that holds it (statements fill most of this automatically)"
   },
   "default_platform": {
-    "Mutual Funds": "Zerodha Coin",
-    "Stocks": "Zerodha",
-    "Crypto": "CoinDCX",
-    "US Stocks": "INDmoney",
-    "Gold": "Zerodha"
+    "_comment": "optional: asset class -> app/broker to assume when no statement names one, e.g. {\"Stocks\": \"<your broker>\"}"
   },
   "ppf_rate": 0.071,
   "epf_rate": 0.0825,
   "gold_grams_per_unit": 1,
   "target_allocation": {
-    "Mutual Funds": 0.55,
-    "Stocks": 0.15,
-    "US Stocks": 0.1,
-    "Crypto": 0.05,
-    "Gold": 0.05,
-    "PPF": 0.05,
-    "Cash": 0.05
+    "_comment": "optional: your target share per asset class (fractions summing to 1), e.g. {\"Mutual Funds\": 0.6, \"Stocks\": 0.2, \"Gold\": 0.1, \"Cash\": 0.1}. Drives 'allocation vs target'."
   },
   "monthly_budget": {
-    "Food & Dining": 15000,
-    "Shopping": 15000,
-    "Groceries": 10000,
-    "Travel": 10000,
-    "Entertainment": 5000
+    "_comment": "optional: monthly budget per spending category in rupees, e.g. {\"Food & Dining\": 10000, \"Shopping\": 10000}"
   },
   "self_patterns": [
     "^YOUR NAME"
@@ -104,17 +88,23 @@
   "_category_rules_comment": "checked before the built-in rules; edits re-apply to your whole history on the next run",
   "bank_investments": [
     {
-      "pattern": "liquiloan|NDX P2P",
-      "asset": "LiquiLoans",
+      "_comment": "optional: bank debits that are investments with no statement of their own, e.g. a P2P platform",
+      "pattern": "^EXAMPLE P2P PLATFORM",
+      "asset": "Example P2P",
       "class": "P2P Lending",
-      "platform": "LiquiLoans"
+      "platform": "Example P2P"
     }
   ],
   "confirmed_balances": [],
   "_confirmed_balances_comment": "facts you assert about a platform; the ledger is reconciled to them with a labelled adjustment. e.g. {\"platform\": \"OldExchange\", \"asset\": \"*\", \"units\": 0, \"as_of\": \"2021-06-01\", \"note\": \"account closed\"} or {\"platform\": \"Binance\", \"asset\": \"BTC\", \"units\": 0.05, \"as_of\": \"2026-01-31\"}",
   "accounts": {
     "names": {},
-    "_comment": "optional: last-4 digits -> one account name (e.g. two cards sharing one statement)"
+    "_comment": "optional: last-4 digits -> one account name (e.g. two cards sharing one statement)",
+    "owners": {
+      "_comment": "optional: account key (see /api/accounts) -> 'family' for accounts whose alerts reach you but aren't yours, e.g. {\"bank:sbi:1234\": \"family\"}. Never keyed by bare last 4 digits."
+    },
+    "confirmed": [],
+    "_confirmed_comment": "account keys seen only in a single alert are 'unconfirmed' and kept out of totals until listed here or proven by a statement"
   },
   "analytics": {
     "_comment": "All optional; defaults shown. Groups re-parent categories (a category listed here leaves its default group). Account keys look like card:<issuer>:<last4> (see /api/meta).",
@@ -143,9 +133,6 @@
     "burn_months": 6,
     "rebalance_band": 0.05,
     "card_due_days": 20,
-    "card_limits": {
-      "card:example:1234": 200000
-    },
     "closed_accounts": [],
     "recurring_exclude_categories": [
       "Food & Dining",
@@ -153,6 +140,13 @@
       "Fuel",
       "Wallets & UPI apps",
       "Cash"
-    ]
-  }
+    ],
+    "people_credits": "net_against_spend",
+    "_people_credits_comment": "money received from people: 'net_against_spend' (reimbursements) or 'income'",
+    "goals": {
+      "_comment": "optional: set fire.monthly_passive_income (today's rupees) to enable the Financial independence page; swr, inflation, real_return, target_year, birth_year/target_age are optional",
+      "fire": {}
+    }
+  },
+  "household": false
 }
