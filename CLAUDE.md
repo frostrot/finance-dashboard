@@ -5,12 +5,15 @@ Guidance for Claude (and humans) working in this repo.
 ## Setup / run
 Follow README.md "Setup". Key commands:
 - tests: `.venv/bin/python -m pytest backend -q`
-- one pipeline cycle: `.venv/bin/python -m finboard tick`
+- one pipeline cycle: `.venv/bin/python -m finboard tick` (all jobs: `python -m finboard`; the database is `FINBOARD_DB`,
+  default `data/finboard.db`; work on a scratch copy with `sqlite3 data/finboard.db ".backup /tmp/x.db"` +
+  `FINBOARD_DB=/tmp/x.db`)
+- rebuild everything derived from sources: `python -m finboard rebuild`; checks: `python -m finboard verify` / `gate`
 - API + UI (foreground): `.venv/bin/python -m finboard.api.server` → http://127.0.0.1:8765
-- services: `scripts/install-services.sh` (re-run after code changes to restart them)
-- UI build: `cd frontend && npm ci && npm run build` (writes `frontend/dist`, which the server then serves instead of
-  `frontend/legacy`: a cut-over step; to verify without switching the live UI, build with `--outDir` elsewhere and use
-  `npx vite preview`). Dev: `npm run dev` → :5173, proxies /api to :8765. Tests: `npm test`.
+- services: `scripts/install-services.sh [--db PATH]` (renders the launchd plists and restarts them; re-run after code
+  changes)
+- UI build: `cd frontend && npm ci && npm run build` (writes `frontend/dist`, which the server serves; without it the
+  server shows a "UI not built" page). Dev: `npm run dev` → :5173, proxies /api to :8765. Tests: `npm test`.
 - UI typecheck: `cd frontend && npm run typecheck`
 - UI check: `cd automation && node tools/console-errors.mjs http://127.0.0.1:8765/` (visits every page; silent = clean) and
   `node tools/screenshot.mjs http://127.0.0.1:8765/ /tmp/ui.png [tab|/route] [dark]` (`VIEWPORT=390x844` for phone).
@@ -36,13 +39,18 @@ Follow README.md "Setup". Key commands:
   work for a user with different banks, brokers and no seed sheet; add a synthetic test in another bank's wording.
 
 ## Conventions
-- Sources only **capture and process** (`pipeline.capture/process`). Every derived step lives in `pipeline.resolve()`;
-  never call derived steps from a source module.
-- A document that states trades as fact becomes a `trade_documents` row (`core/authority.py`), never ad-hoc trade inserts.
+- Storage is `backend/finboard/store/` and its contract is docs/SCHEMA.md (layers, keys, views). Sources only
+  **capture** messages (`store.store.capture/process`) or **save documents** (`store.documents.save`); every derived step
+  lives in `store.pipeline.resolve()`. Never write ledger tables (`txn`, `trade`, `link`, ...) from anywhere else.
+- A document that states trades as fact is a `document` row (kinds `exchange`, `tradebook`, `cas_mf`) applied by
+  `store/authority.py`, never ad-hoc trade inserts. Parsers in `sources/` return data; they never touch the database.
+- Money is integer paise (`*_p`) everywhere, views included; analytics converts to rupees at the API boundary.
+- Ledger rows have deterministic ids (`uid`); links, provenance and URLs use them. Analytics reads only the views in
+  docs/SCHEMA.md §5 (through `analytics/store.py`).
 - Merge on the strongest key that exists (network reference, document hash, instrument + date) before any fuzzy key.
 - Parsers return lists of dicts with a `kind`; unrecognised money-like messages go to `unparsed`, never silently dropped.
 - Derived data must be idempotent: recompute from stored source rows each run (see docs/ARCHITECTURE.md).
 - Matching between sources is one-to-one and follows the precedence table in docs/ARCHITECTURE.md.
-- Before changing a parser, check the real distribution of formats (the `unparsed` and `missed` tables), then add a
+- Before changing a parser, check the real distribution of formats (`v_unparsed`, `v_sender_coverage`), then add a
   synthetic test for every new wording.
 - Validate money logic against an independent truth (a statement balance, a CAS, a tradebook), not just "looks right".

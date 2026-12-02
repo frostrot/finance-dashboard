@@ -31,7 +31,7 @@ Steps marked **USER** need a human (passwords, 2FA, macOS permission dialogs). A
 | [uv](https://docs.astral.sh/uv/) (`brew install uv`) | creates the venv and fetches Python | recommended |
 | Node 18+ (Node 20+ recommended) | builds the dashboard UI (`frontend/`, React + Vite) | yes |
 | A Chromium browser (Brave/Chrome) | optional browser automation and UI screenshots | optional |
-| `sqlite3` CLI (preinstalled on macOS) | `scripts/set-balance.sh` | yes |
+| `sqlite3` CLI (preinstalled on macOS) | backups and scratch copies (`.backup`) | yes |
 
 ## Access you will grant
 
@@ -105,8 +105,10 @@ Without it, history builds from your email, SMS, statements and broker exports i
 ```sh
 scripts/install-services.sh
 ```
-Installs three launchd agents: `com.finboard.server` (dashboard and API, always on), `com.finboard.tick` (every 5
-minutes) and `com.finboard.nightly` (02:30). The first tick reads **all** past matching mail, which can take 5-15 minutes.
+Installs four launchd agents, all on the same database (`data/finboard.db`, or `--db PATH`): `com.finboard.server`
+(dashboard and API, always on), `com.finboard.watch` (new SMS within seconds, new mail within ~30 s), `com.finboard.tick`
+(every 5 minutes, the fallback) and `com.finboard.nightly` (02:30). The first tick reads **all** past matching mail, which
+can take 5-15 minutes.
 
 *Verify:* `curl -s http://127.0.0.1:8765/api/health` → `{"ok": true}`, then open **http://127.0.0.1:8765**.
 
@@ -145,18 +147,13 @@ period they cover.
 
 ### Dashboard UI (build and development)
 The UI lives in `frontend/` (React, TypeScript, Vite, Framer Motion; design brief in [docs/DESIGN.md](docs/DESIGN.md)).
-The server serves `frontend/dist` when it exists, otherwise the previous UI (`frontend/legacy`). Building dist is the
-cut-over step for the new UI, so do it once the backend API it reads (docs/API.md) is live:
+`scripts/setup.sh` builds it into `frontend/dist`, which the server serves. Rebuild after UI changes:
 ```sh
 cd frontend && npm ci && npm run build      # typecheck + tests + bundle + guard; writes frontend/dist
 npm test                                    # unit tests only
 npm run validate:mock                       # demo data vs the backend's response schemas (docs/API.md)
 ```
-At cut-over, `frontend/scripts/cutover.sh <scratch API url>` does the UI part of the runbook in order: checks,
-a scratch build verified against the migrated database (console errors, screenshots), then, after you confirm,
-removes the previous UI (`frontend/index.html`, `src/app.js`, `styles.css`, `config.js`, `frontend/legacy/`) and
-builds `frontend/dist`.
-To try a build without switching the live UI, build elsewhere and preview it:
+To try a build without replacing the served one, build elsewhere and preview it:
 `npx vite build --outDir /tmp/finboard-ui && npx vite preview --outDir /tmp/finboard-ui --port 8797`.
 For UI development, run the dev server with hot reload; it proxies `/api` to the running server on 8765:
 ```sh
@@ -182,7 +179,8 @@ count as saved, not spent), and known balances (`confirmed_balances`).
 - Dashboard: http://127.0.0.1:8765 (Overview, Investments, Cash flow, Accounts, Activity; Data health from the sync pill)
 - **Data health** (`/health`): job health, emails/SMS no parser understood, holdings vs depository statement
 - Keyboard: `1`-`5` switch pages, `6` data health, `/` search activity, `t` theme, `Esc` closes a detail panel
-- Manual run: `.venv/bin/python -m finboard tick` (jobs: `live mail sms organize inbox resolve history snapshot tick nightly seed replay reparse`)
+- Manual run: `.venv/bin/python -m finboard tick` (run `python -m finboard` for every job: capture, `resolve`, `rebuild`,
+  `replay`, `reparse`, `verify`, `gate`, `seed`, `balance`, ...)
 - After a parser fix, re-run it over already-captured mail (no download): `.venv/bin/python -m finboard reparse "from:example-exchange.com"`,
   or everything with `.venv/bin/python -m finboard replay`
 - Email trails can be incomplete (deleted mails, withdrawals with no email). State known facts in `config.json`
@@ -206,12 +204,13 @@ entries with `security delete-generic-password -s finboard-gmail -a <email>` (an
 ## Project layout
 ```
 backend/finboard/
-  pipeline.py  capture -> process -> resolve -> replay: the whole flow in one file
-  core/        config, database, parsers/ (wording per area), ingest (storage, dedupe), authority (trade documents), reconcile
-  sources/     gmail, sms, inbox (PDF/CSV), statements, tradebook, organize (Gmail labels), prices, importer
-  analytics/   portfolio (FIFO, XIRR, tax, history), cashflow (income, spend, subscriptions, balances)
-  api/         Flask JSON API; also serves the frontend
-  cli.py       python -m finboard <job>
+  store/       the database (docs/SCHEMA.md): schema, capture, documents, resolve (cash, trades, cards, links), jobs
+  core/        config, lock, mail classification, parsers/ (wording per area; text in, records out)
+  sources/     gmail, sms, organize (Gmail labels), intake + inbox (documents), statements/tradebook/epf (document
+               parsers), prices (public price feeds), importer (seed spreadsheet)
+  analytics/   read-only views of the ledger: portfolio (FIFO, XIRR, tax), cash flow, recurring, goals, verify
+  api/         Flask JSON API (docs/API.md); also serves frontend/dist
+  watch.py     real-time watcher; python -m finboard <job> is the single entry point
 backend/tests/ parser tests on synthetic samples
 frontend/      dashboard UI: React + TypeScript + Vite (src/views, components, charts, api); built to frontend/dist
 automation/    Playwright runner driving your Chromium browser (login once, run tasks headless)

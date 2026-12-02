@@ -234,4 +234,4 @@ v3 database it serves `frontend/dist` when built.
 ## 4. Where the numbers come from
 Definitions and formulas: docs/DATA_PLAN.md section 4. Storage: docs/SCHEMA.md. Derived tables written by analytics
 during resolve: `networth_daily`, `recurring_stream`, `recurring_member` (RULINGS C24). Acceptance checks:
-`python -m finboard.v3 verify` (results on `/api/system`).
+`python -m finboard verify` (results on `/api/system`).

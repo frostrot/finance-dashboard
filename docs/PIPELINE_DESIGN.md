@@ -1,5 +1,8 @@
 # Pipeline design v2: canonical sources, one fact store, explicit keys
 
+> Historical design notes (2026-11). The implemented storage design is [SCHEMA.md](SCHEMA.md); the current flow is
+> [ARCHITECTURE.md](ARCHITECTURE.md).
+
 Status: **implemented** (phases 1-4 and 6); phase 5 was dropped after measurement (below).
 
 ## 1. Problems with v1 (measured on a real installation)

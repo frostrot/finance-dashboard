@@ -193,7 +193,7 @@ below are now implemented unless marked.
 | should | allocation drift and rebalance amounts; SIP discipline; tax harvesting view | done |
 | should | recurring streams with status, price changes, forecast | done (materialised) |
 | should | card due dates, minimum due, limits, utilisation | done in API; **parsers must fill due date / min due / limit** (MAIN, SCHEMA §8) |
-| should | acceptance checks vs independent truth | done (`analytics/verify.py`, `python -m finboard.v3 verify`) |
+| should | acceptance checks vs independent truth | done (`analytics/verify.py`, `python -m finboard verify`) |
 | could | loan balances and amortisation | not started: needs loan statements as a document kind |
 | could | goals (target amount and date, required monthly saving) | not started: needs a config shape and a UI page |
 | could | merchant aliasing UI (merge two merchants) and per-transaction category override | not started: needs a manual-entry kind in SCHEMA |
@@ -249,7 +249,7 @@ Expected differences by design (to be stated in every v2-vs-v3 compare/verify re
 - **C18:** family accounts are excluded from net worth and cash flow by default.
 - **C15:** card `paid` comes from card-side credits, so cycles that v2 linked from the bank side may change status.
 
-Acceptance at cut-over: `python -m finboard.v3 verify` on the migrated database, with every failure explained.
+Acceptance at cut-over: `python -m finboard verify` on the migrated database, with every failure explained.
 
 ### 9.1 Round 2 (N2, N3): independent verify on a fresh scratch migration (provisional)
 

@@ -1,68 +1,89 @@
 # Architecture
 
-## Pipeline (one `tick`, every 5 minutes)
-```
-live      prices for held assets (AMFI, Yahoo, CoinGecko, IBJA, npsnav)
-mail      Gmail IMAP, incremental by UID      ─┐  capture: raw_messages (once, immutable)
-sms       Messages chat.db, incremental        ├─ process: parsers -> store() -> txns / evidence / epf / nach ...
-organize  Gmail: Finance label + archive       │
-inbox     documents (mail attachments, ~/Downloads, recognised by content) -> trade_documents, statements
-resolve   pipeline.resolve(): the ONLY place derived data is computed, in this order:
-            evidence -> card statements -> NACH fill -> bank statements -> one txn per network reference
-            -> categories -> trade documents (exchange, tradebook, MF registrar CAS) -> SIP inference
-            -> EPF -> confirmed balances -> bank-only investments
-snapshot  daily net-worth snapshot
-```
-`reparse` / `replay` re-run today's parsers over `raw_messages` (no download), then `resolve`.
-Design rationale and roadmap: [PIPELINE_DESIGN.md](PIPELINE_DESIGN.md).
+finboard is one SQLite file (`data/finboard.db`, WAL), one Python package (`backend/finboard`) and one UI bundle
+(`frontend/dist`). Data flows in one direction:
 
-## Storage (`data/finance.db`, SQLite WAL)
-| table | contents |
-|---|---|
-| `raw_messages` | every captured email/SMS, raw (the replay source) |
-| `trade_documents` | authoritative trade documents (exchange alerts, tradebooks, MF registrar CAS) with their date windows |
-| `trades` | investment ledger (Buy/Sell/SIP/Bonus/Split/Interest), with `source` provenance |
-| `txns` | bank and card transactions, with `source` (gmail/sms/statement/bank_statement/nach) |
-| `evidence` | investment facts from mail/SMS (demat movements, MF allotments), reconciled into `trades` |
-| `account_balances` | confirmed balances (alerts, statements, manual) and card statement dues |
-| `prices`, `fx`, `assets` | market data and pricing rules |
-| `nach`, `missed`, `unparsed`, `state`, `runs`, `snapshots` | reconciliation aids, audit, job log |
+```
+ sources (immutable)          facts (rebuilt by replay)          ledger (recomputed by resolve)        reads
+ ─────────────────────        ─────────────────────────          ──────────────────────────────        ─────
+ raw_message  (mail, SMS)  ─▶ txn_fact, evidence, nach,     ─▶   txn, trade, card_cycle          ─▶   views (v_ledger,
+ document     (statements,    balance, card_notice,              txn_source / trade_source            v_trades, ...) ─▶
+              CAS, passbooks,  valuation, epf_entry,             (provenance via `source`)            analytics ─▶ API ─▶ UI
+              tradebooks)      holding_snapshot, ...             link (settlements, transfers,
+ manual_entry, config.json                                        funding, refunds)
+```
 
-## Source precedence (same transaction seen by several sources)
-Sources report the same event differently (bank: debit date; fund house: NAV date; broker: trade date), so they
-are **merged, never summed**.
+- **Sources** are never deleted. Every email and SMS is captured once (`store/store.py: capture`). Every recognised
+  document is stored with its parsed payload (`store/documents.py: save`), so a rebuild needs no PDF and no password.
+- **Facts** are what each source says, keyed to it. Re-processing a message replaces only that message's facts.
+- **Ledger** is derived by `store/pipeline.py: resolve()` in one transaction. Rows have deterministic ids, so a resolve
+  only writes what changed, and readers see either the old ledger or the new one. `python -m finboard rebuild`
+  recreates facts and ledger from sources, and gives the same ids.
+
+The schema, every table and view, and the identity rules are in [SCHEMA.md](SCHEMA.md). This page is the flow.
+
+## Jobs (`python -m finboard <job>`)
+| job | does | lock |
+|---|---|---|
+| `watch` (always on) | new SMS within seconds, new Gmail within ~30 s; captures, then requests a resolve (coalesced: at most one per 30 s plus one at the end of a burst) | resolve only |
+| `tick` (every 5 min) | `live` prices → `mail` → `sms` → `organize` (Gmail labels) → `inbox` (documents) → `resolve` → `snapshot` | inbox, resolve |
+| `nightly` (02:30) | `history` (full price history) + tick + `verify` | as above |
+| `rebuild`, `replay`, `reparse` | re-derive facts from sources with today's parsers, then resolve | yes |
+| `verify`, `gate` | acceptance checks against independent truth (statements, CAS) | no |
+
+Only database rewrites take the per-database lock (`<db>.lock`). Network fetches (prices, IMAP) and capture never
+hold it, so the watcher is never blocked by a slow feed. A category rule saved from the UI sets
+`state.resolve_requested`; the watcher serves it through the same coalesced resolve.
+
+## Resolve: one ordered pass
+```
+accounts + categories from config   (ownership, display names, confirmation, category groups)
+cash        alerts (received order; one row per network reference; SMS/email twins merged)
+            → card statements (one line per statement across copies; matched one-to-one to alerts; billed amount adopted)
+            → NACH fill → bank statements (authoritative in their window) → one row per reference
+uids        (account, network reference, direction) or (account, date, direction, amount, first source)
+card cycles statement + reminder notices → one cycle per (card, due date)
+trades      seed sheet → trade alerts → evidence (depository movements, MF allotments)
+            → authoritative documents (exchange → tradebook → registrar CAS) → depository holdings correction
+classify    kind, category, merchant, payment rail (config rules; kind matrix per account type)
+            → SIP inference from bank debits → EPF → confirmed balances (config) → bank-only investments (config)
+links       card settlement, family / own transfers, investment funding, redemption payout, refunds
+calibration feed-to-fill price factors (corporate actions the price feed misses)
+sync        upsert by uid into the real tables; ledger_version bumps only when something changed
+materialize analytics-owned tables (net-worth series, recurring streams), from the earliest changed date
+```
+
+## Source precedence (the same event seen by several sources)
+Sources describe the same event differently (bank: debit date; fund house: NAV date; broker: trade date), so they are
+**merged, never summed**.
 
 | Domain | Highest → lowest |
 |---|---|
-| Investments | MF registrar CAS → broker tradebook → exchange trade alert → allotment email → fund-house SMS → inferred from bank debit → imported sheet |
-| Bank cash | bank account statement → SMS/email alert → NACH-count fill → manual anchor roll-forward |
-| Matching keys | bank: network reference (UPI/IMPS RRN, NEFT/RTGS UTR), else account + amount + direction + date window; trades: instrument + side + date ±4d + amount/units; documents: content hash; messages: Message-ID / SMS row |
-| Card | card statement (billed amount, incl. surcharge/markup) merged into the alert row (exact time) |
-| Holdings check | depository CAS: stocks auto-corrected; MFs flagged |
+| Investments | MF registrar CAS → broker tradebook → exchange trade alert → allotment email → fund-house SMS → inferred from a bank debit → seed spreadsheet |
+| Bank cash | bank account statement → SMS/email alert → NACH-count fill → manual balance |
+| Card | card statement (billed amount, including surcharge and markup) merged into the alert row (exact time, merchant) |
+| Holdings check | depository CAS corrects stock units; registrar CAS is exact for MF units |
 
-Rules applied everywhere:
-- **One-to-one matching.** One record explains exactly one counterpart (no N-to-1 "explanations").
-- **Authoritative windows.** Inside a statement's or tradebook's date range, ledger rows it lacks are removed and
-  rows it has but the ledger lacks are added (logged in `missed`, which shows which alert formats are missing).
-- **Idempotent.** Everything derived is recomputed from stored source rows each run; a full re-sync changes nothing.
-- **Absence is not evidence.** A missing email never deletes a trade unless an authoritative document covers that window.
+Matching keys, strongest first: bank rows use the network reference (UPI/IMPS RRN, NEFT/RTGS UTR), then account +
+amount + direction + date window. Trades use instrument + side + date ±4 days + amount/units. Documents use the
+content hash. Messages use Message-ID or the Messages guid. Rules applied everywhere:
+- **One-to-one matching.** One record explains exactly one counterpart.
+- **Authoritative windows.** Inside a statement's or tradebook's date range, the ledger is exactly the document.
+- **Absence is not evidence.** A missing email never deletes anything unless an authoritative document covers that
+  window.
+- **Provenance is kept.** Every merge leaves a `txn_source` / `trade_source` row with its role (primary, duplicate,
+  confirmed, amount, confirmation, corrected, ...).
 
-## Analytics
-Metric definitions, hierarchies and the gap list: [DATA_PLAN.md](DATA_PLAN.md). API contract: [API.md](API.md).
-- `store.py`: the only reader of storage (schema v3 views); `REQUIRED` lists every view/column used (503 if missing)
-- `portfolio.py`: valuation engine: FIFO lots, splits/bonuses, XIRR, realised gains by FY, tax-if-sold-today,
-  EPF/NPS/PPF valuation, historical valuation from actual past prices (split-adjustment undone, anchored to fills)
-- `frame.py` (ledger rows with stable `{key,label}` dimensions, filters, facets), `cashflow.py` (monthly series,
-  per-account month completeness), `hierarchy.py` (trees with comparisons, integer-paise sums), `recurring.py`,
-  `investments.py` (net-worth tree, uniform XIRR, allocation, SIPs, contributions, tax), `accounts.py` (balances,
-  card cycles, liabilities), `summary.py` (headline metrics with formulas, attention, review queue)
-- `materialize.py`: writes `networth_daily` and `recurring_stream` inside resolve; `verify.py`: acceptance checks
-- `legacy_v2/`: TEMPORARY v2 analytics for `/api/all` and v2 jobs; deleted at cut-over
+## Analytics and API
+`analytics/` reads the views only (through `analytics/store.py`) and owns valuation and statistics: FIFO lots, XIRR,
+tax estimates, the net-worth series, recurring payments, goals and the `verify` checks. Money stays in integer paise
+until the API boundary. `api/server.py` serves the JSON API ([API.md](API.md)) and the UI bundle, on 127.0.0.1 only
+(Host header checked, no CORS).
 
 ## Adding a data source
-1. Parse it into the existing record kinds (`txn`, `card_statement`, `mf`, `demat`, `trade`, `nps`, ...) in
-   `core/parsers.py` or a new module in `sources/`.
-2. Call `core.ingest.store()`; dedupe and precedence are handled downstream.
-3. If it's authoritative (a statement/export), store its rows and re-apply them after each sync, like
-   `sources/statements.py::reapply_bank_statements` and `sources/tradebook.py::reapply_all`.
-4. Add synthetic tests.
+1. A message format: add a parser in `core/parsers/` that returns records with a `kind`, plus a synthetic test.
+   `store/store.py` turns records into facts.
+2. A document format: parse it in `sources/` (text in, rows out), then route it in `store/inbox.py` to
+   `documents.save(kind, ...)`. Its facts come from `store/documents.py: expand`, and trade documents are applied by
+   `store/authority.py`.
+3. Never write ledger tables directly. Resolve derives them.

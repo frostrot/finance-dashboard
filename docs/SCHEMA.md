@@ -1,15 +1,15 @@
-# Storage schema v3: sources, facts, ledger, links
+# Storage schema: sources, facts, ledger, links
 
-Status: **in progress.** The DDL, views and pipeline are in `backend/finboard/v3/` (`schema.py` is the source of truth
-for every table and view below). v3 has its own entry point (`python -m finboard.v3 <job>`) and its own database file
-(`data/finboard.db`, or `FINBOARD_DB`). The live system still runs v2 on `data/finance.db` until the cut-over in §9.
-The v2 code paths are untouched and never branch on v3.
+Status: **live.** The DDL, views and pipeline are in `backend/finboard/store/` (`schema.py` is the source of truth for
+every table and view below; `PRAGMA user_version` = 3, and `schema_meta` holds a fingerprint of the DDL, so a changed
+schema upgrades once on the next connect). Entry point: `python -m finboard <job>`. Database: `data/finboard.db`, or
+`FINBOARD_DB`.
 
 ## 1. Principles
 
 1. **Three layers, one direction.** Sources are immutable and never deleted by a rebuild. Facts record what each
    source says and are rebuilt by replaying the sources through today's parsers. The ledger has one row per real event
-   and is recomputed by `resolve()`. `python -m finboard.v3 rebuild` re-creates the facts, then resolves.
+   and is recomputed by `resolve()`. `python -m finboard rebuild` re-creates the facts, then resolves.
 2. **Integer keys and foreign keys everywhere.** Fact and ledger rows hold ids, not free-text account, merchant or
    asset strings. The raw text from a source is kept once, next to the resolved id (`merchant_raw`, `description`).
 3. **Money is exact.** Every rupee amount is an INTEGER in paise, in `*_p` columns, in tables and in views alike.
@@ -25,7 +25,7 @@ The v2 code paths are untouched and never branch on v3.
    known; a name is only an alias. People are keyed by their UPI handle, so two people with the same name stay
    distinct. Categories are unique on (parent, name). Ids survive rebuilds.
 8. **One transaction per resolve, upserted by uid.** Resolve runs as `BEGIN IMMEDIATE … COMMIT`, with a SAVEPOINT
-   per step. It builds the new ledger in TEMP tables that shadow the real ones, then upserts by uid (`v3/sync.py`):
+   per step. It builds the new ledger in TEMP tables that shadow the real ones, then upserts by uid (`store/sync.py`):
    vanished rows are deleted, changed rows are updated in place, and unchanged rows are untouched. A resolve with no
    new input writes nothing and leaves `state.ledger_version` unchanged. `state.ledger_changed_since` gives the
    earliest changed date, for incremental `networth_daily`. With WAL, readers see the whole old ledger or the whole
@@ -78,7 +78,7 @@ replay. **L** = ledger, recomputed by resolve. **A** = analytics-derived (define
 | table | key columns | notes |
 |---|---|---|
 | `raw_message` | `id`, `ref` UNIQUE (opaque: email Message-ID, `sms:<Messages guid>`, older `sms:<rowid>`), `channel`, `mailbox`, `received` (19-char CHECK), `sender`, `subject`, `body`, `captured` | Every email and SMS, stored once and never changed. A compatibility view `raw_messages` serves the capture modules. |
-| `document` | `id`, `doc_key` UNIQUE, `kind` (CHECK list), `file_name`, `sha1`, `received`, `sender`, `subject`, `account_id`, `platform`, `date_from`, `date_to`, `payload` JSON, `added` | One row per parsed statement, CAS, tradebook, passbook or seed sheet. `payload` holds the parsed rows, so a rebuild needs no PDF and no password (shapes are listed in `v3/documents.py`). |
+| `document` | `id`, `doc_key` UNIQUE, `kind` (CHECK list), `file_name`, `sha1`, `received`, `sender`, `subject`, `account_id`, `platform`, `date_from`, `date_to`, `payload` JSON, `added` | One row per parsed statement, CAS, tradebook, passbook or seed sheet. `payload` holds the parsed rows, so a rebuild needs no PDF and no password (shapes are listed in `store/documents.py`). |
 | `manual_entry` | `id`, `kind` (balance/trade/valuation), `account_id`, `instrument_id`, `as_of`, `amount_p`, `units`, `note` | Facts only the user knows. |
 | `state` | `k`, `v` | Sync cursors, plus `ledger_version` and `ledger_resolved_at`. |
 | `runs` | `id`, `job`, `started`, `finished`, `ok`, `detail` | Job log. |
@@ -132,7 +132,8 @@ replay. **L** = ledger, recomputed by resolve. **A** = analytics-derived (define
 | `networth_daily` | `date` PK, `invested_value_p`, `cost_p`, `contributions_p`, `cash_p`, `card_outstanding_p`, `total_p`, `by_class` JSON |
 | `recurring_stream` | `stream_key` PK, `direction`, `type`, `merchant_id`, `merchant_label`, `category_id`, `account_id`, `rail`, `period`, `period_days`, `amount_p`, `last_amount_p`, `amount_change_p`, `count`, `first_date`, `last_date`, `next_date`, `status` (active late stopped), `monthly_equiv_p`, `computed_at` |
 | `recurring_member` | `stream_key`, `txn_uid` (PK both) |
-| `price` | `instrument_id`, `date`, `price` (INR per unit) |
+| `price` | `instrument_id`, `date`, `price` (INR per unit, as the feed gave it) |
+| `price_factor` | `instrument_id`, `date_from`, `date_to`, `factor`, `fills` (derived by resolve: feed-to-fill calibration) |
 | `fx` | `pair`, `date`, `rate` |
 | `split_event` | `instrument_id`, `date`, `checked` (cache of split dates) |
 
@@ -173,7 +174,7 @@ refund. `v_kind_violations` lists anything else.
 | `v_spending` | spend or refund (refund negative), internal excluded, included accounts only | `id, uid, date, month, account_id, account, category_group_id, category_group, category_id, category, merchant_id, merchant, amount_p, rail, essential` |
 | `v_trades` | trade | `id, uid, date, instrument_id, instrument_key, instrument, asset_class, sub_class, isin, account_id, platform_key, platform, owner, included, type, units, signed_units, price, amount_p, origin, estimated, note, funded_by_txn_id, sources` |
 | `v_holdings` | (platform, instrument) with units > 0 | `account_id, account_key, platform, instrument_id, instrument_key, instrument, asset_class, sub_class, units, last_price, price_date, liquid` (no cost or value: FIFO and valuation belong to analytics) |
-| `v_prices` | price | `instrument_id, instrument_key, instrument, date, price` |
+| `v_prices` | price | `instrument_id, instrument_key, instrument, date, price` (calibrated, see §9), `feed_price` |
 | `v_valuations` | dated EPF/NPS/PPF value | `instrument_id, instrument_key, instrument, asset_class, account_id, platform, as_of, units, value_p, contributed_p, kind, detail` |
 | `v_card_cycles` | card statement | `cycle_id, cycle_uid, account_id, account_key, card, owner, included, closed, statement_date, start_date (statement_date, else due_date − 20 days), notices, due_date, total_due_p, min_due_p, credit_limit_p, paid_p, paid_date, payments, linked_payments, paid_from, next_statement_date, status (paid partial unknown unpaid open)`. Use `start_date` for ordering and windows: `statement_date` is NULL for a reminder-only cycle |
 | `v_balance_history` | balance anchor | `account_id, account_key, account, type, owner, included, closed, ts, balance_p, kind` |
@@ -216,17 +217,16 @@ SELECT role, source_kind, source_key, received, sender, subject, file_name FROM 
 
 ## 7. Commands
 ```
-python -m finboard.v3 migrate <old_v2.db> <new_v3.db> [--seed trades.xlsx]   build a v3 file from a v2 file (old opened read-only)
-python -m finboard.v3 rebuild | resolve | replay [sender]                       derived data (FINBOARD_DB = the v3 file)
-python -m finboard.v3 compare <old_v2.db> [<new_v3.db>]                         old vs new totals (counts and % only)
-python -m finboard.v3 verify                                                     analytics acceptance checks (finboard.analytics.verify)
-python -m finboard.v3 tick | nightly | live | history | mail | sms | organize | inbox | watch
+python -m finboard rebuild | resolve | replay [sender] | reparse "from:x"   derived data from sources
+python -m finboard verify | gate                                            checks against independent truth
+python -m finboard balance <amount> [account]                              a manual balance (scripts/set-balance.sh)
+python -m finboard seed [trades.xlsx]                                       a seed spreadsheet as a document
+python -m finboard tick | nightly | live | history | mail | sms | organize | inbox | snapshot | watch
+python -m finboard migrate <old.db> <new.db> [--seed xlsx]                  import a file of the previous schema
 ```
-Jobs that rewrite facts or the ledger (`migrate`, `rebuild`, `resolve`, `replay`, `inbox`) hold
-`pipeline_lock(<db file>)`, i.e. `<db>.lock`. Capture (`mail`, `sms`, `organize`: each message's facts are written in
-one transaction) and the network-bound price jobs take no lock. The watcher resolves at most once per 30 s, plus once
-at the end of a burst (N7). A `state.resolve_requested` flag (set by `POST /api/rules/category`) is served through the
-same coalesced, locked resolve, which clears the flag in its own transaction if the value is unchanged.
+Only jobs that rewrite facts or the ledger hold `<db>.lock`. Capture (each message's facts are written in one
+transaction) and network-bound price jobs never take it. The watcher resolves at most once per 30 s, plus once at the
+end of a burst, and serves `state.resolve_requested` (set by `POST /api/rules/category`) the same way.
 
 ## 8. Not derivable: what must be kept
 
@@ -241,104 +241,30 @@ same coalesced, locked resolve, which clears the flag in its own transaction if 
 | dimension ids | dimension tables | URLs and config references. |
 | rules | `config.json` | Re-applied every resolve. |
 
-Migration limits (v2 kept less than v3 needs): v2 deleted parsed card-statement lines once they had been merged into
-an alert, so migrated card statements carry only their surviving lines (`payload.partial = true`). The fix is to
-re-import the PDFs from `data/processed` with v3's inbox. v2 kept only the latest reconciliation snapshot of
-depository and registrar holdings.
+## 9. Operations
+- **Services:** `scripts/install-services.sh [--db PATH]` renders the four launchd plists (server, watch, tick, nightly)
+  from `deploy/launchd/*.template` with `FINBOARD_DB`. It renders all of them first, then reloads each, and reports
+  any that failed to load. `--out DIR` renders without loading (a dry run).
+- **Scratch work:** `sqlite3 data/finboard.db ".backup /tmp/x.db"`, then `FINBOARD_DB=/tmp/x.db python -m finboard ...`.
+  The lock file follows the database, so a scratch run never blocks the live pipeline.
+- **Gate before a release:** `python -m finboard gate` prints PASS or FAIL with reasons and exits 0 or 1. It passes when
+  every `consistency` check passes, plus `alert_rollforward` (≥ 80% of alert-balance pairs within ₹1) and
+  `networth_today`. `networth_jumps`, `cas_pre_correction` and `card_cycle_identity` are reported as known
+  data-quality items.
+- **Feed calibration:** `price_factor` (derived by resolve) scales the price feed inside a holding period where every
+  fill differs from the feed by the same factor: a bonus, rights issue or demerger the feed does not undo. `v_prices`
+  exposes the calibrated `price` and the raw `feed_price`.
 
-## 9. Cut-over runbook (C16, N1)
-
-Every step can be checked before the next. The v2 file is never modified, so rollback is always available.
-
-1. **Build and check the new UI** against a migrated scratch copy, while v2 keeps running:
-   ```
-   sqlite3 data/finance.db ".backup /tmp/fb/v2.db"
-   python -m finboard.v3 migrate /tmp/fb/v2.db /tmp/fb/v3.db --seed data/seed/<sheet>.xlsx
-   FINBOARD_DB=/tmp/fb/v3.db python -m finboard.api.server --port 8796 &   # scratch API on the migrated copy
-   frontend/scripts/cutover.sh http://127.0.0.1:8796    # typecheck, tests, mock contract, build, console-errors, screenshots
-   ```
-   Stop if any check fails.
-2. **Gate the data:** `FINBOARD_DB=/tmp/fb/v3.db python -m finboard.v3 gate /tmp/fb/v2.db --allow-held 1` must print
-   PASS and exit 0. The gate is `compare --gate` plus every verify `consistency` check, `alert_rollforward` and
-   `networth_today`. The one allowed held-instrument difference is the NPS contribution in §10. `networth_jumps`,
-   `cas_pre_correction` and `card_cycle_identity` are printed as known data-quality items with an owner. They do not
-   block cut-over.
-3. **Stop the writers:** `launchctl bootout gui/$(id -u)/com.finboard.watch`, then the same for `com.finboard.tick`
-   and `com.finboard.nightly`. The server stays up on v2.
-4. **Final migrate:**
-   ```
-   sqlite3 data/finance.db ".backup data/finance.v2-final.db"
-   python -m finboard.v3 migrate data/finance.v2-final.db data/finboard.db --seed data/seed/<sheet>.xlsx
-   FINBOARD_DB=data/finboard.db python -m finboard.v3 gate data/finance.v2-final.db --allow-held 1
-   ```
-   `migrate` holds `data/finboard.db.lock`.
-5. **Switch** all four services together. The plists are rendered from templates, so nothing is hand-edited:
-   ```
-   scripts/install-services.sh --stack v3 --db data/finboard.db
-   ```
-   Every plist now runs `-m finboard.v3 <job>` (the server runs `finboard.api.server`) with `FINBOARD_DB=data/finboard.db`.
-6. **Check after the switch:**
-   - `curl -s -H 'Host: evil.example' http://127.0.0.1:8765/api/version` returns 400.
-   - `curl -s http://127.0.0.1:8765/api/version` returns the ledger version.
-   - `curl -s http://127.0.0.1:8765/` returns the new app shell.
-   - `cd automation && node tools/console-errors.mjs http://127.0.0.1:8765/` prints nothing.
-   - On a v3 database without `frontend/dist`, the server must answer 503 ("UI not built: run npm run build"), never
-     the legacy UI (server change owned by DATA).
-7. **Roll back** at any time before step 8:
-   ```
-   scripts/install-services.sh --stack v2 --db data/finance.db
-   ```
-   v2 resumes on its own, untouched and writable file. Its Gmail and SMS cursors re-capture anything that arrived in
-   the meantime. The rendering was checked on a scratch copy: `--out DIR` renders without launchctl, and the v2
-   rendering equals the installed plists apart from the explicit `FINBOARD_DB` (the same file v2 used by default).
-8. **Remove v2**, after a clean week:
-   - modules: `core/db.py`, `core/ingest.py`, `core/reconcile.py`, `core/authority.py`, `pipeline.py` (move
-     `worth_reviewing` and `coverage` into v3), `analytics/legacy_v2/` and its imports in `cli.py` and
-     `sources/inbox.py`, `/api/all`, the legacy UI (`frontend/scripts/cutover.sh` step 3), the v2 parts of
-     `sources/inbox.py`, `sources/statements.py` (keep the parsers, drop the storage calls), `sources/tradebook.py`
-     (`rows_to_doc`, `ingest_file`, `isin_map`), `sources/epf_passbook.store`, `sources/importer.run`, and the v2
-     storage parts of `sources/prices.py`;
-   - the shims: `v3/jobs.v3_capture`, the watcher patching in `v3/jobs.watch`, and `v3/inbox._capture_v2_storage`,
-     after pointing `gmail.py`, `sms.py`, `watch.py` and `statements.py` at v3 directly;
-   - tests: `test_pipeline.py` and `test_authority.py`;
-   - rename `backend/finboard/v3/` to `backend/finboard/store/`, make `python -m finboard` the v3 entry, drop the
-     `--stack` option and the `raw_messages` view, and archive `data/finance.v2-final.db`.
-
-## 10. Migration validation (scratch copy of the live v2 file, 2026-12-02)
+## 10. History
+The previous schema (2026, "v2": free-text `txns`/`trades` tables, provenance as concatenated strings) ran until
+2026-12-03. Its data was imported with `python -m finboard migrate`, behind a gate comparing old and new on every
+measure. Everything not derivable was carried over: raw messages, parsed documents, manual balances, the seed sheet,
+prices and cursors. The v2 code was then removed. Results of the import (counts and percentages only):
 
 | measure | result |
 |---|---|
-| migrate, end to end | 21 s (about 10.8k messages replayed, 170 documents) |
-| resolve with no new input | 2.2 s; 0 rows written; `ledger_version` unchanged |
-| resolve then rebuild | identical ledger fingerprint; 0 uids change (txn, trade, card_cycle) |
-| compare `--gate --allow-held 1` | pass |
-
-`verify` (DATA's checks; DATA is changing `card_cycles` to use `start_date`):
-
-| check | pass / fail / skipped |
-|---|---|
-| bank statement roll-forward | 295 / 0 |
-| MF units vs registrar CAS | 13 / 0 |
-| demat units vs depository CAS | 30 / 0 |
-| net worth today | 1 / 0 |
-| CAS before correction | 32 / 11 |
-| card cycle identity | 18 / 63 / 14 |
-| alert roll-forward | 0 / 1 / 2 (77.1% of pairs within ₹1; the threshold is 80%) |
-| net-worth day-on-day jumps | 1 / 35 / 2 (N2, owned by DATA) |
-
-v2 → v3:
-
-| measure | result | explanation |
-|---|---|---|
-| cash rows | +0.2% | +67 rows from messages v2 captured but never ledgered. 0 v2 alerts lost. Statement lines are matched one-to-one to these new alerts. |
-| debit / credit sums | +0.5% / +2.3% | The newly parsed messages; rows on unconfirmed accounts are excluded from totals. |
-| trades | 776 → 772 | v2 duplicated config bank-rule (P2P) trades (10 rows for 5 debits). +1 NPS contribution v2 never parsed. |
-| held units | 34 of 35 equal | The NPS contribution above (allowed by the gate). |
-| holdings value at the same prices | 0.0% in every class | |
-| trades without a platform | 68.9% → 0% | |
-| latest bank balances / card dues | equal by value / 5 of 5 | One account's label gained its last4. |
-| accounts | 13 bank/card; 1 split card merged (config names two last4s alike); 5 unconfirmed (single alerts or unknown last4), excluded from totals; the configured family account is excluded (household=false) | N4, C18 |
-| card cycles | 186 notices → 100 cycles; 1.1% of consecutive cycles under 25 days apart; 100% have a due date | C15 |
-| unparsed | 542 → 807 | Messages v2 never reviewed (raw backfill) are now queued. |
-| kind violations | 0 | C25 |
-| months with no rows inside an account's span | 24 | `v_month_coverage` |
+| cash rows | +0.2% (messages v2 had captured but never ledgered); 0 v2 alerts lost |
+| trades | v2's duplicated bank-rule trades removed; units equal for every held instrument except one contribution v2 never parsed |
+| holdings value at the same prices | 0.0% difference in every class |
+| card dues / bank balances | equal |
+| card statement lines | re-imported PDFs merged one-to-one into alerts; the same line in two documents is one row |
