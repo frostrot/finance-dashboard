@@ -35,9 +35,11 @@ export const useTxns = (filters: Filters, opts: TxnOpts = {}) => {
 };
 export const useTree = (kind: "spending" | "income", o: TreeOpts) => useSourced(`${kind}|${JSON.stringify(o)}`, (s, sig) => s.tree(kind, o, sig));
 export const useCashflow = (o: CashflowOpts) => useSourced(`cashflow|${JSON.stringify(o)}`, (s, sig) => s.cashflow(o, sig));
-export const useNetworth = () => useSourced("networth", (s, sig) => s.networth(sig));
+export const useNetworth = (includeClosed = false) => useSourced(`networth|${includeClosed}`, (s, sig) => s.networth(sig, includeClosed));
 export const useHistory = (step: "day" | "week" | "month" = "week") => useSourced(`history|${step}`, (s, sig) => s.history(step, undefined, sig));
-export const useInvestments = (by: "class" | "platform" | "instrument") => useSourced(`inv|${by}`, (s, sig) => s.investments(by, sig));
+export const useInvestments = (by: "class" | "platform" | "instrument", includeClosed = false) => useSourced(`inv|${by}|${includeClosed}`, (s, sig) => s.investments(by, sig, includeClosed));
+/** accounts including closed ones (the snapshot holds the default, closed-hidden list) */
+export const useAccountsWithClosed = (on: boolean) => useSourced(on ? "accounts|closed" : null, (s, sig) => s.accounts(sig, true));
 export const useHolding = (instrument: string | null) => useSourced(instrument ? `holding|${instrument}` : null, (s, sig) => s.holding(instrument!, sig));
 export const useTax = () => useSourced("tax", (s, sig) => s.tax(sig));
 export const useRecurring = () => useSourced("recurring", (s, sig) => s.recurring({}, sig));

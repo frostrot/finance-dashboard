@@ -1,7 +1,10 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Link, useLocation } from "wouter";
-import { useFire, useHistory } from "../api/client";
+import { useAccountsWithClosed, useFire, useHistory } from "../api/client";
+import { ClosedToggle } from "../components/Closed";
 import { FiProgress } from "../components/FiProgress";
+import { GettingStarted } from "../components/GettingStarted";
+import { hasData, isSetupKind, setupSteps } from "../lib/setup";
 import { useData, type Snapshot } from "../api/DataContext";
 import type { Metric } from "../api/types";
 import { AreaStack } from "../charts/AreaStack";
@@ -12,7 +15,7 @@ import { Icon, type IconName } from "../components/icons";
 import { Table } from "../components/Table";
 import { Card, ChartCard, CountUp, Delta, Page, Section, Segmented, Stat } from "../components/ui";
 import { classColor, classRank, SERIES } from "../lib/colors";
-import { daysUntil, full, inr, monthLong, monthShort, pct, signed, signedPct, when } from "../lib/format";
+import { daysUntil, full, inr, isIncomplete, monthLong, monthShort, pct, signed, signedPct, when } from "../lib/format";
 import { healthStatus } from "../lib/health";
 import { linkHref } from "../lib/links";
 import { href } from "../lib/url";
@@ -23,7 +26,7 @@ const RANGES: { value: Range; label: string; days: number }[] = [
 ];
 
 export const monthNote = (s: { status: string; gaps?: { label: string | null; key: string | null }[] }) =>
-  s.status === "partial" ? "month in progress" : s.status === "gaps" ? `no data from ${(s.gaps || []).map(g => g.label || g.key).join(", ") || "some accounts"}` : s.status === "missing" ? "no data this month" : undefined;
+  s.status === "before_data" ? undefined : s.status === "partial" ? "month in progress" : s.status === "gaps" ? `no data from ${(s.gaps || []).map(g => g.label || g.key).join(", ") || "some accounts"}` : s.status === "missing" ? "no data this month" : undefined;
 
 /** A metric's value in its unit, with the formula and inputs one hover away ("every number is traceable"). */
 export function metricValue(m: Metric) {
@@ -42,15 +45,19 @@ export default function Overview() {
   const metrics = ov.metrics.filter(m => m.id !== "net_worth");
   const link: Record<string, string> = { savings_rate_12m: "/cashflow", savings_rate_month: "/cashflow", burn: "/cashflow", essential_burn: "/cashflow", runway_months: "/accounts", liquid_assets: "/accounts",
     emergency_cover: "/accounts", card_outstanding: "/accounts#cards", xirr: "/investments", invested_share_12m: "/investments", committed_monthly: "/cashflow#recurring", categorised_share: "/activity?category=none" };
+  const fire = useFire();
+  const steps = setupSteps(d, fire.data);
+  const ready = hasData(d);        // first run: hide sections that could only show ₹0 until data arrives
   return (
     <Page>
+      <GettingStarted steps={steps} />
       <Hero d={d} />
-      <Trend />
-      <Section title="Where it sits, and this month" note="Allocation against your targets, and how this month’s cash flow is pacing.">
+      {ready && <Trend />}
+      {ready && <Section title="Where it sits, and this month" note="Allocation against your targets, and how this month’s cash flow is pacing.">
         <div className="grid g-2"><Allocation d={d} /><ThisMonth d={d} /></div>
-      </Section>
-      <Attention d={d} />
-      <div className="hide-phone">
+      </Section>}
+      {(ready || d.overview.attention.some(a => !isSetupKind(a.kind)) || d.overview.upcoming.length > 0) && <Attention d={d} />}
+      {ready && <div className="hide-phone">
       <Section title="Key numbers" note="Hover any number for its formula and inputs.">
         <div className="grid g-stats">
           {(allMetrics ? metrics : metrics.slice(0, 6)).map(m => (
@@ -64,16 +71,16 @@ export default function Overview() {
       </Section>
       <Section title="Accounts" note="Balance per bank account and amount due per card. Compare each with its bank app."
         actions={<Link href="/accounts" className="link">All accounts <Icon name="arrowRight" size={14} /></Link>}>
-        <Card><div className="table-wrap"><AccountsTable accounts={d.accounts.accounts} /></div></Card>
+        <OverviewAccounts d={d} />
       </Section>
-      </div>
+      </div>}
     </Page>
   );
 }
 
 function FiCard() {
   const f = useFire();
-  if (!f.data && f.error) return (
+  if ((f.data && !f.data.configured) || (!f.data && f.error)) return (
     <Link href="/goal" className="fi-card" aria-label="Set a financial-independence goal">
       <span className="eyebrow">Goal · Financial independence</span>
       <span className="attn-text">No goal set yet.<small>Add the monthly passive income you want (today’s ₹) to config.json to see progress and a projection.</small></span>
@@ -83,7 +90,7 @@ function FiCard() {
   return (
     <Link href="/goal" className="fi-card" aria-label="Goal: financial independence">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}><span className="eyebrow">Goal · Financial independence</span><Icon name="arrowRight" size={14} className="attn-go" /></div>
-      <FiProgress g={f.data} />
+      {f.data.configured && <FiProgress g={f.data} />}
     </Link>
   );
 }
@@ -149,11 +156,13 @@ function Trend() {
 function Allocation({ d }: { d: Snapshot }) {
   const [, navigate] = useLocation();
   const [hover, setHover] = useState<string | null>(null);
-  const al = [...d.overview.allocation].sort((a, b) => classRank(a.class) - classRank(b.class));
+  // a class with nothing held and no target says nothing; targets (and their ticks) only when configured
+  const al = [...d.overview.allocation].filter(a => a.value >= 1 || a.target != null).sort((a, b) => classRank(a.class) - classRank(b.class));
+  const hasTargets = al.some(a => a.target != null);
   const max = Math.max(0.01, ...al.map(a => Math.max(a.pct, a.target || 0))) * 1.08;
   const go = (k: string) => navigate(k === "Cash" ? "/accounts" : href("/investments", { class: k }));
   return (
-    <Card title="Allocation vs target" note="Bar = actual share · tick = target (target_allocation in config.json). Click a class to open it.">
+    <Card title={hasTargets ? "Allocation vs target" : "Allocation"} note={hasTargets ? "Bar = actual share · tick = your target. Click a class to open it." : "Share of each asset class. Click a class to open it."}>
       <div className={`segbar ${hover ? "has-hover" : ""}`} role="list" aria-label="Allocation">
         {al.filter(a => a.pct > 0).map(a => (
           <button key={a.class} role="listitem" style={{ flex: a.pct, background: classColor(a.class) }} title={`${a.class}: ${pct(a.pct, 1)} · ${inr(a.value)}`}
@@ -173,7 +182,7 @@ function Allocation({ d }: { d: Snapshot }) {
 function ThisMonth({ d }: { d: Snapshot }) {
   const [, navigate] = useLocation();
   const tm = d.overview.this_month;
-  const ser = d.overview.series.slice(-6);
+  const ser = d.overview.series.filter(s => s.status !== "before_data").slice(-6);
   if (!tm) return <Card title="This month"><div className="empty">No bank or card transactions yet. Connect Gmail (see README) and this fills in automatically.</div></Card>;
   const budgets = (d.meta.settings.monthly_budget || {}) as Record<string, number>;
   const budget = Object.values(budgets).reduce((a, b) => a + (Number(b) || 0), 0);
@@ -182,7 +191,7 @@ function ThisMonth({ d }: { d: Snapshot }) {
   const ref = tm.avg_spend;
   const row = d.overview.series.find(s => s.month === tm.month);
   return (
-    <Card title="This month" note={`Day ${tm.days_elapsed} of ${tm.days_in_month}${row && row.status !== "complete" ? ` · ${monthNote(row)}` : ""}`}
+    <Card title="This month" note={`Day ${tm.days_elapsed} of ${tm.days_in_month}${row && isIncomplete(row.status) ? ` · ${monthNote(row)}` : ""}`}
       actions={<Link href={href("/cashflow", { month: tm.month })} className="link">Details <Icon name="arrowRight" size={14} /></Link>}>
       <div className="month-stats">
         <div><span>Income</span><b className="tnum">{inr(tm.income)}</b></div>
@@ -195,7 +204,7 @@ function ThisMonth({ d }: { d: Snapshot }) {
         {ref ? <b style={{ left: `${ref / scale * 100}%` }} title={`Usual month ${inr(ref)}`} /> : null}
       </div>
       <div className="stat-note" style={{ marginBottom: 18 }}>
-        {early ? "Solid = spent so far (projection starts on the 5th)" : "Solid = spent · hatched = projected month-end"}{ref ? <> · tick = usual month {inr(ref)}</> : null}{budget ? <> · budgets total {inr(budget)}</> : null}
+        {early ? "Solid = spent so far (projection starts on the 5th)" : "Solid = spent · hatched = projected month-end"}{ref ? <> · tick = your usual {inr(ref)}{tm.avg_basis ? <span className="faint"> ({tm.avg_basis.replace(/^your usual:\s*/, "")})</span> : null}</> : null}{budget ? <> · budgets total {inr(budget)}</> : null}
       </div>
       <GroupedBars height={150} onSelect={m => navigate(href("/cashflow", { month: m }))} hint="Click to open this month"
         cats={ser.map(x => ({ key: x.month, label: monthLong(x.month), short: monthShort(x.month), status: x.status, note: monthNote(x) }))}
@@ -224,7 +233,7 @@ function Attention({ d }: { d: Snapshot }) {
   const items: Item[] = [];
   // RULINGS N9: warnings first, then by money impact; repeated kinds collapse into one line
   const byKind = new Map<string, typeof ov.attention>();
-  for (const a of ov.attention) byKind.set(a.kind, [...(byKind.get(a.kind) || []), a]);
+  for (const a of ov.attention) if (!isSetupKind(a.kind)) byKind.set(a.kind, [...(byKind.get(a.kind) || []), a]);
   for (const [kind, list] of byKind) {
     const to = (l: (typeof list)[number]) => (kind === "categorise" ? "/review" : linkHref(l.link));
     if (list.length > 2 && GROUP_LABEL[kind]) {
@@ -271,3 +280,15 @@ function Attention({ d }: { d: Snapshot }) {
 }
 
 
+
+/** Accounts with the same closed-rows toggle as every other list (include_closed). */
+function OverviewAccounts({ d }: { d: Snapshot }) {
+  const [show, setShow] = useState(false);
+  const all = useAccountsWithClosed(show);
+  return (
+    <Card>
+      <div className="table-wrap"><AccountsTable accounts={show && all.data ? all.data.accounts : d.accounts.accounts} /></div>
+      <ClosedToggle hidden={d.accounts.hidden_closed} show={show} toggle={() => setShow(v => !v)} noun="closed accounts" />
+    </Card>
+  );
+}

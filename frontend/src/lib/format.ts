@@ -60,3 +60,6 @@ export function timeAgo(ts: string | null | undefined): string {
 export const titleCase = (s: string) => s.toLowerCase().replace(/\b([a-z])/g, c => c.toUpperCase());
 /** whole days from today to a YYYY-MM-DD date (negative = past) */
 export const daysUntil = (date: string) => Math.round((new Date(date.slice(0, 10) + "T00:00:00").getTime() - new Date(new Date().toDateString()).getTime()) / 864e5);
+/** A month to hatch and explain: in progress, missing an account, or missing entirely. `before_data` (before the
+ *  ledger's first row) has nothing missing and is not plotted at all. */
+export const isIncomplete = (status: string) => status === "partial" || status === "gaps" || status === "missing";

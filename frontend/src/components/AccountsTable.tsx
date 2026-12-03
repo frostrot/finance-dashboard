@@ -1,20 +1,29 @@
 import { useLocation } from "wouter";
 import type { Account } from "../api/types";
 import { num, str } from "../api/types";
-import { paisa, when } from "../lib/format";
+const short = (d: string) => new Date(d.slice(0, 10) + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+import { full, paisa, when } from "../lib/format";
 import { Table, type Col } from "./Table";
 
 /** How a balance was derived, so it can be checked against the bank app. */
 export function accountBasis(r: Account): string {
-  if (r.account_type === "card")
-    return r.statement_date
-      ? `${paisa(r.billed || 0)} billed on ${r.statement_date} + ${paisa(r.unbilled || 0)} spent since`
-      : `${paisa(r.unbilled || 0)} from alerts (no statement yet)`;
+  if (r.account_type === "card") {
+    const since = `${full(r.unbilled || 0)} spent since`;
+    if (!r.statement_date) return `${full(r.unbilled || 0)} from alerts (no statement yet)`;
+    const stmt = r.statement_due ?? r.billed ?? 0, left = r.billed ?? 0, paidOn = str(r, "paid_date");
+    // a paid statement reads as paid, never as "₹0.00 billed"; only an unpaid balance is shown as due
+    if (statementPaid(r) && left < 1) return `Statement ${full(stmt)} (${short(r.statement_date)}) paid${paidOn ? ` ${short(paidOn)}` : ""} · ${since}`;
+    if (left >= 1) return `${full(left)} due${r.due_date ? ` ${short(r.due_date)}` : ""}${(r.paid || 0) >= 1 ? ` · ${full(r.paid)} paid so far` : ""} · ${since}`;
+    return `No statement balance (${short(r.statement_date)}) · ${since}`;
+  }
   const a = r.anchor;
   if (!a) return "from alerts only";
   const n = num(a, "txns_since") || 0, kind = str(a, "kind");
   return `${paisa(num(a, "balance"))} on ${(str(a, "ts") || "").slice(0, 10)} ${kind === "statement" ? "statement" : kind || "balance"}` + (n ? ` + ${n} alert${n > 1 ? "s" : ""} since` : "");
 }
+/** One rule everywhere: a statement is paid when nothing of it is left to pay (cycle status, or billed ≈ 0). */
+export const statementPaid = (r: { cycle_status?: string | null; billed?: number | null; statement_due?: number | null }) =>
+  /paid|settled/i.test(r.cycle_status || "") || ((r.billed ?? 0) < 1 && (r.statement_due ?? 0) >= 1);
 export const accountValue = (r: Account) => (r.account_type === "card" ? (r.billed || 0) + (r.unbilled || 0) || r.balance : r.balance);
 /** account pages are addressed by stable key, never by display name (RULINGS C27) */
 export const accountHref = (key: string | null | undefined) => (key ? `/accounts/${encodeURIComponent(key)}` : "/accounts");

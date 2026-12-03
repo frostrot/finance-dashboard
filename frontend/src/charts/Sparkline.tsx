@@ -2,7 +2,7 @@ import { area, line, curveMonotoneX } from "d3-shape";
 import { scaleLinear, scaleTime } from "d3-scale";
 import { useId, useState, type PointerEvent } from "react";
 import { dateLong, num } from "../lib/format";
-import { Tip, useWidth } from "./common";
+import { padDomain, Tip, useWidth } from "./common";
 
 /** Price history with a soft area, hover readout and an optional reference line (average cost). */
 export function Sparkline({ data, height = 140, refValue, refLabel = "Avg cost", color = "var(--accent)" }: {
@@ -16,7 +16,7 @@ export function Sparkline({ data, height = 140, refValue, refLabel = "Avg cost",
   const ds = data.map(d => new Date(d.date + "T00:00:00"));
   const vals = data.map(d => d.price).concat(refValue ? [refValue] : []);
   const x = scaleTime().domain([ds[0], ds[ds.length - 1]]).range([m.l, W - m.r]);
-  const y = scaleLinear().domain([Math.min(...vals) * 0.98, Math.max(...vals) * 1.02]).range([H - m.b, m.t]);
+  const y = scaleLinear().domain(padDomain(Math.min(...vals) * 0.98, Math.max(...vals) * 1.02)).range([H - m.b, m.t]);
   const ln = line<{ price: number }>().x((_, i) => x(ds[i])).y(d => y(d.price)).curve(curveMonotoneX)(data) || "";
   const ar = area<{ price: number }>().x((_, i) => x(ds[i])).y0(H).y1(d => y(d.price)).curve(curveMonotoneX)(data) || "";
   const move = (e: PointerEvent<SVGRectElement>) => {

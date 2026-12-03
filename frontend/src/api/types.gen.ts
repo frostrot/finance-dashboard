@@ -27,6 +27,7 @@ export interface Account {
 
 export interface Accounts {
   accounts: Account[];
+  hidden_closed: number;
   totals: Record<string, number>;
 }
 
@@ -35,6 +36,7 @@ export interface Allocation {
   band: number;
   rows: AllocationRow[];
   targets_sum: number;
+  has_targets: boolean;
   untargeted: string[];
   max_drift: number | null;
 }
@@ -169,6 +171,7 @@ export interface Feed {
 }
 
 export interface FireGoal {
+  configured: true;
   monthly_passive_income: number;
   swr: number;
   inflation: number;
@@ -188,6 +191,17 @@ export interface FireGoal {
   projection: ProjectionPoint[];
   assumptions: Assumption[];
   formulas: Record<string, string>;
+}
+
+export interface FireGoalSetup {
+  configured: false;
+  setup: Record<string, unknown>;
+}
+
+export interface GmailState {
+  connected: boolean;
+  addresses: string[];
+  last_error: string | null;
 }
 
 export interface GoalItem {
@@ -227,6 +241,13 @@ export interface Holding {
   prices: PricePoint[];
 }
 
+export interface IdentityState {
+  pan: boolean;
+  name: boolean;
+  dob: boolean;
+  pran: boolean;
+}
+
 export interface Insight {
   level: string;
   text: string;
@@ -235,6 +256,7 @@ export interface Insight {
 export interface Liabilities {
   cards: Card[];
   loans: Loan[];
+  hidden_closed: number;
   totals: Record<string, unknown>;
 }
 
@@ -313,14 +335,14 @@ export interface MonthRow {
   payroll_invested: number;
   unallocated: number;
   txn_count: number;
-  status: "complete" | "partial" | "gaps" | "missing";
+  status: "complete" | "partial" | "gaps" | "missing" | "before_data";
   gaps: Ref[];
 }
 
 export interface MonthStatus {
   month: string;
   rows?: number | null;
-  status: "complete" | "partial" | "gaps" | "missing";
+  status: "complete" | "partial" | "gaps" | "missing" | "before_data";
   gaps: Ref[];
 }
 
@@ -386,6 +408,7 @@ export interface NetworthTree {
   label: string;
   drill?: Record<string, unknown> | null;
   children?: NetworthNode[] | null;
+  hidden_closed: number;
   assets: number;
   liabilities: number;
   investments: number;
@@ -420,6 +443,13 @@ export interface Period {
 export interface PricePoint {
   date: string;
   price: number;
+}
+
+export interface ProfileState {
+  self_names: string[];
+  employer: string | null;
+  family_accounts: string[];
+  fire_monthly_income: number | null;
 }
 
 export interface ProjectionPoint {
@@ -470,6 +500,7 @@ export interface ReturnRow {
 export interface Returns {
   group_by: "class" | "platform" | "instrument";
   rows: ReturnRow[];
+  hidden_closed: number;
   total: Record<string, unknown>;
 }
 
@@ -509,6 +540,39 @@ export interface RuleResult {
   poll: string;
 }
 
+export interface SetupGmailResult {
+  ok: boolean;
+  address: string;
+  error: string | null;
+}
+
+export interface SetupIdentityResult {
+  ok: boolean;
+  stored: string[];
+  error: string | null;
+}
+
+export interface SetupOk {
+  ok: boolean;
+}
+
+export interface SetupState {
+  first_run: boolean;
+  steps: SetupStep[];
+  gmail: GmailState;
+  identity: IdentityState;
+  sms: SmsState;
+  profile: ProfileState;
+  statements: StatementStep[];
+  sync: SyncState;
+}
+
+export interface SetupStep {
+  key: "welcome" | "gmail" | "identity" | "sms" | "profile" | "statements" | "sync";
+  done: boolean;
+  optional: boolean;
+}
+
 export interface SipMonth {
   month: string;
   amount: number;
@@ -540,6 +604,13 @@ export interface Sips {
   consistency_12m: number | null;
 }
 
+export interface SmsState {
+  forwarding_seen: boolean;
+  full_disk_access: boolean;
+  python_path: string;
+  last_checked: string;
+}
+
 export interface Source {
   role: string;
   source_kind: string | null;
@@ -559,6 +630,21 @@ export interface Split {
 export interface SplitRow {
   month: string;
   values: Record<string, number>;
+}
+
+export interface StatementField {
+  label: string;
+  value: string;
+}
+
+export interface StatementStep {
+  key: string;
+  label: string;
+  why: string;
+  link: string;
+  fields: StatementField[];
+  requested: boolean;
+  received: boolean;
 }
 
 export interface Stream {
@@ -589,6 +675,16 @@ export interface Stream {
   annual: number;
   txn_uids: string[];
   filters: Record<string, string | number>;
+}
+
+export interface SyncState {
+  state: "idle" | "running" | "done" | "error";
+  phase: string | null;
+  progress: number;
+  messages: number;
+  transactions: number;
+  started_at: string | null;
+  error: string | null;
 }
 
 export interface System {
@@ -641,6 +737,7 @@ export interface ThisMonth {
   invested: number;
   projected_spend: number;
   avg_spend: number | null;
+  avg_basis: string | null;
   days_elapsed: number;
   days_in_month: number;
 }

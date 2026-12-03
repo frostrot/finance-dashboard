@@ -5,7 +5,12 @@ import type {
   Accounts, Allocation, Cashflow, Holding, Liabilities, Meta, NetworthHistory, NetworthTree, Overview, Recurring,
   Returns, Review, System, Tax, Tree, TxnDetail, TxnList, Version,
 } from "./types.gen";
-import type { FireGoal, RuleResult } from "./types.gen";
+import type { FireGoal, FireGoalSetup, RuleResult } from "./types.gen";
+import type { SetupGmailResult, SetupIdentityResult, SetupOk, SetupState, SmsState } from "./types.gen";
+/** POST /api/setup/identity body (api/setup.py): any subset; values go to Keychain and are never echoed back. */
+export interface IdentityInput { pan?: string; name?: string; dob?: string; pran?: string }
+/** POST /api/setup/profile body (api/setup.py): writes config.json. */
+export interface ProfileInput { self_names?: string[]; employer?: string | null; family_accounts?: string[]; fire_monthly_income?: number | null }
 /** POST /api/rules/category body (backend/finboard/api/rules.py). */
 export interface CategoryRule { pattern?: string; merchant_id?: number; category: string; group?: string }
 
@@ -21,25 +26,34 @@ export interface DataSource {
   meta(signal?: AbortSignal): Promise<Meta>;
   system(signal?: AbortSignal): Promise<System>;
   overview(period?: string, signal?: AbortSignal): Promise<Overview>;
-  networth(signal?: AbortSignal): Promise<NetworthTree>;
+  /** lists hide closed rows (₹0, nothing held) and report `hidden_closed`; includeClosed brings them back */
+  networth(signal?: AbortSignal, includeClosed?: boolean): Promise<NetworthTree>;
   history(step?: "day" | "week" | "month", from?: string, signal?: AbortSignal): Promise<NetworthHistory>;
   cashflow(o: CashflowOpts, signal?: AbortSignal): Promise<Cashflow>;
   tree(kind: "spending" | "income", o: TreeOpts, signal?: AbortSignal): Promise<Tree>;
   txns(filters: Filters, opts?: TxnOpts, signal?: AbortSignal): Promise<TxnList>;
   txn(id: number, signal?: AbortSignal): Promise<TxnDetail>;
-  investments(groupBy: "class" | "platform" | "instrument", signal?: AbortSignal): Promise<Returns>;
+  investments(groupBy: "class" | "platform" | "instrument", signal?: AbortSignal, includeClosed?: boolean): Promise<Returns>;
   holding(instrument: string, signal?: AbortSignal): Promise<Holding>;
   allocation(signal?: AbortSignal): Promise<Allocation>;
   tax(signal?: AbortSignal): Promise<Tax>;
   recurring(o?: { status?: string; days?: number }, signal?: AbortSignal): Promise<Recurring>;
-  accounts(signal?: AbortSignal): Promise<Accounts>;
+  accounts(signal?: AbortSignal, includeClosed?: boolean): Promise<Accounts>;
   liabilities(signal?: AbortSignal): Promise<Liabilities>;
   /** Merchants behind spend with no real category, biggest first, each with a suggested config rule (REVIEW-2 N6). */
   review(period?: string, top?: number, signal?: AbortSignal): Promise<Review>;
-  /** The FIRE goal: progress, projection and every assumption (user goal, RULINGS round 2). */
-  fire(signal?: AbortSignal): Promise<FireGoal>;
+  /** The FIRE goal: progress, projection and every assumption; or, when none is configured, how to set one. */
+  fire(signal?: AbortSignal): Promise<FireGoal | FireGoalSetup>;
   /** Append a category rule to config.json; resolve then runs in the background (watch /api/version). */
   addRule(rule: CategoryRule): Promise<RuleResult>;
+  /** First-run setup (wizard): state, and the steps that store secrets in Keychain or settings in config.json. */
+  setup(signal?: AbortSignal): Promise<SetupState>;
+  setupGmail(address: string, appPassword: string): Promise<SetupGmailResult>;
+  setupIdentity(v: IdentityInput): Promise<SetupIdentityResult>;
+  setupSmsCheck(): Promise<SmsState>;
+  setupProfile(v: ProfileInput): Promise<SetupOk>;
+  setupStatement(key: string, requested: boolean): Promise<SetupOk>;
+  setupSync(): Promise<SetupOk>;
 }
 
 /** The household view (include_family=1) applies to every request. */

@@ -23,27 +23,44 @@ async function get<T>(path: string, params: Params = {}, signal?: AbortSignal): 
 
 const f = (filters?: Filters): Params => ({ ...(filters || {}) });
 
+/** Same-origin JSON POST (the server rejects other content types and origins). Secrets go only in the body. */
+async function post<T>(path: string, body: unknown): Promise<T> {
+  const r = await fetch(`/api/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), cache: "no-store" });
+  let out: Record<string, unknown> = {};
+  try { out = await r.json(); } catch { /* not JSON */ }
+  if (r.status === 503) throw new Unavailable(String(out.error || "schema unavailable"));
+  if (!r.ok) throw new ApiError(String(out.error || (r.status === 404 ? "This step isn’t available on this server yet" : `HTTP ${r.status}`)), r.status);
+  return out as T;
+}
+
 export const httpSource: DataSource = {
   kind: "http",
   version: s => get("version", {}, s),
   meta: s => get("meta", {}, s),
   system: s => get("system", {}, s),
   overview: (period, s) => get("overview", { period }, s),
-  networth: s => get("networth", {}, s),
+  networth: (s, closed) => get("networth", { include_closed: closed ? 1 : undefined }, s),
   history: (step, from, s) => get("networth/history", { step, from }, s),
   cashflow: (o, s) => get("cashflow", { period: o.period, compare: o.compare, split: o.split, top: o.top, ...f(o.filters) }, s),
   tree: (kind, o, s) => get(kind, { period: o.period, compare: o.compare, levels: o.levels, top: o.top, ...f(o.filters) }, s),
   txns: (filters, o = {}, s) => get("txns", { ...f(filters), limit: o.limit, offset: o.offset, sort: o.sort, dir: o.dir, facets: o.facets === false ? "0" : "1" }, s),
   txn: (id, s) => get(`txns/${id}`, {}, s),
-  investments: (group_by, s) => get("investments", { group_by }, s),
+  investments: (group_by, s, closed) => get("investments", { group_by, include_closed: closed ? 1 : undefined }, s),
   holding: (instrument, s) => get("investments/holding", { instrument }, s),
   allocation: s => get("investments/allocation", {}, s),
   tax: s => get("investments/tax", {}, s),
   recurring: (o = {}, s) => get("recurring", { status: o.status, days: o.days }, s),
-  accounts: s => get("accounts", {}, s),
+  accounts: (s, closed) => get("accounts", { include_closed: closed ? 1 : undefined }, s),
   liabilities: s => get("liabilities", {}, s),
   review: (period, top, s) => get("review/uncategorised", { period, top }, s),
   fire: s => get("goals/fire", {}, s),
+  setup: s => get("setup", {}, s),
+  setupGmail: (address, app_password) => post("setup/gmail", { address, app_password }),
+  setupIdentity: v => post("setup/identity", v),
+  setupSmsCheck: () => post("setup/sms/check", {}),
+  setupProfile: v => post("setup/profile", v),
+  setupStatement: (key, requested) => post("setup/statements", { key, requested }),
+  setupSync: () => post("setup/sync", {}),
   async addRule(rule) {
     // same-origin JSON POST; the server rejects other content types and origins (docs/API.md)
     const r = await fetch("/api/rules/category", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rule) });

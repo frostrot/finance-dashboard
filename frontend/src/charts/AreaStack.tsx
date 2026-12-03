@@ -5,7 +5,7 @@ import { useId, useMemo, useState, type KeyboardEvent, type PointerEvent } from 
 import type { HistoryPoint } from "../api/types";
 import { classColor } from "../lib/colors";
 import { dateLong, inr } from "../lib/format";
-import { Tip, useWidth, type TipRow } from "./common";
+import { moneyMax, Tip, uniqueTicks, useWidth, type TipRow } from "./common";
 
 /** Net worth over time: investments stacked by asset class, with the capital-invested line.
  *  Hover = crosshair readout of every class; click a band = drill into that class. */
@@ -26,7 +26,7 @@ export function AreaStack({ rows, keys, height = 320, focus, onPick }: {
     const stacks = keys.map(() => [] as [number, number][]);
     rows.forEach((r, i) => { let base = 0; keys.forEach((k, j) => { const v = Math.max(0, r.classes[k] || 0); stacks[j][i] = [base, base + v]; base += v; }); });
     const tot = rows.map((_, i) => (keys.length ? stacks[keys.length - 1][i][1] : 0));
-    const max = Math.max(...tot, ...rows.map(r => r.invested || 0)) * 1.06;
+    const max = moneyMax(Math.max(0, ...tot, ...rows.map(r => r.invested || 0)) * 1.06);
     const x = scaleTime().domain([dates[0], dates[n - 1]]).range([m.l, W - m.r]);
     const y = scaleLinear().domain([0, max]).nice(4).range([H - m.b, m.t]);
     const ar = area<[number, number]>().x((_, i) => x(dates[i])).y0(d => y(d[0])).y1(d => y(d[1])).curve(curveMonotoneX);
@@ -36,7 +36,7 @@ export function AreaStack({ rows, keys, height = 320, focus, onPick }: {
 
   if (!geo) return <div className="empty">Not enough history yet.</div>;
   const { dates, stacks, tot, x, y } = geo;
-  const ticks = y.ticks(4);
+  const ticks = uniqueTicks(y.ticks(4), t => inr(t, 1));
   const xt = x.ticks(W < 520 ? 4 : 7);
   const spanDays = (dates[n - 1].getTime() - dates[0].getTime()) / 864e5;
   const fmtX = (d: Date) => spanDays > 730 ? String(d.getFullYear()) : d.toLocaleDateString("en-IN", { month: "short", year: "2-digit" });

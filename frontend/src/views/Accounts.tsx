@@ -3,8 +3,11 @@ import { useTxns } from "../api/client";
 import { useData, type Snapshot } from "../api/DataContext";
 import type { Account, Card as CardRow, Liabilities } from "../api/types";
 import { num } from "../api/types";
-import { AccountsTable, accountBasis, accountHref, accountKey, accountValue } from "../components/AccountsTable";
+import { AccountsTable, accountBasis, accountHref, accountKey, accountValue, statementPaid } from "../components/AccountsTable";
 import { BarList } from "../components/BarList";
+import { ClosedToggle } from "../components/Closed";
+import { useAccountsWithClosed } from "../api/client";
+import { useState } from "react";
 import { Table } from "../components/Table";
 import { Card, Page, Pill, Section, Stat } from "../components/ui";
 import { dateLong, full, inr, paisa, pct, when } from "../lib/format";
@@ -14,8 +17,12 @@ export default function Accounts() {
   const [, navigate] = useLocation();
   const { data, household, setHousehold } = useData();
   const d = data as Snapshot;
-  const accts = d.accounts.accounts, lt = d.liabilities.totals;
-  const banks = accts.filter(a => a.account_type !== "card"), cards = accts.filter(a => a.account_type === "card");
+  const lt = d.liabilities.totals;
+  // closed accounts (₹0, nothing open) are left out by the API; include_closed shows them (totals are unaffected)
+  const [showClosed, setShowClosed] = useState(false);
+  const withClosed = useAccountsWithClosed(showClosed);
+  const shown = showClosed && withClosed.data ? withClosed.data.accounts : d.accounts.accounts;
+  const banks = shown.filter(a => a.account_type !== "card"), cards = shown.filter(a => a.account_type === "card");
   const cash = d.accounts.totals.cash ?? banks.reduce((a, b) => a + b.balance, 0), dues = num(lt, "card_outstanding") ?? cards.reduce((a, c) => a + accountValue(c), 0);
   const runway = d.overview.metrics.find(m => m.id === "runway_months"), burn = d.overview.metrics.find(m => m.id === "burn");
   const cur = d.overview.this_month?.month || d.meta.today.slice(0, 7);
@@ -38,7 +45,8 @@ export default function Accounts() {
         <Liability l={d.liabilities} />
       </Section>
       <Section title="All balances" note="Balance per bank account and amount due per card, with subtotals.">
-        <Card><div className="table-wrap"><AccountsTable accounts={accts} /></div></Card>
+        <Card><div className="table-wrap"><AccountsTable accounts={shown} /></div>
+          <ClosedToggle hidden={d.accounts.hidden_closed} show={showClosed} toggle={() => setShowClosed(v => !v)} noun="closed accounts" /></Card>
       </Section>
       <Section title="Spend by card or account" note="This month. Click one to explore its spending.">
         <div className="grid g-2">
@@ -80,7 +88,7 @@ function Liability({ l }: { l: Liabilities }) {
 }
 
 function DueBadge({ c }: { c: CardRow }) {
-  if (c.cycle_status === "paid") return <Pill kind="ok">paid{c.paid_from ? ` from ${c.paid_from}` : ""}</Pill>;
+  if (statementPaid(c)) return <Pill kind="ok">paid{c.paid_from ? ` from ${c.paid_from}` : ""}</Pill>;
   const n = c.days_to_due;
   if (n == null) return null;
   if (n < 0 || c.overdue_risk) return <Pill kind="bad">{n < 0 ? "overdue" : "at risk"}</Pill>;
@@ -106,7 +114,7 @@ function AccountTile({ a }: { a: Account }) {
         {a.stale && <span className="pill warn">stale · {a.days_since_update}d</span>}
       </div>
       <div>
-        <div className="acct-meta" style={{ marginBottom: 2 }}>{card ? "Total due" : "Balance"}</div>
+        <div className="acct-meta" style={{ marginBottom: 2 }}>{card ? "Outstanding" : "Balance"}</div>
         <div className="acct-bal">{paisa(accountValue(a))}</div>
       </div>
       <div className="acct-basis">{accountBasis(a)}{!card && drift != null && drift > 1 ? ` · roll-forward drift ${inr(drift)}` : ""}</div>

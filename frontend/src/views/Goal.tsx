@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useFire } from "../api/client";
 import type { Assumption, GoalItem } from "../api/types";
+import { field, str } from "../api/types";
 import { FiProgress } from "../components/FiProgress";
 import { ProjectionChart } from "../charts/ProjectionChart";
 import { Table } from "../components/Table";
@@ -24,22 +25,31 @@ export function fmtAssumption(a: Assumption): string {
 
 export default function Goal() {
   const f = useFire();
-  const g = f.data;
+  const goal = f.data;
+  const g = goal && goal.configured ? goal : null;
   const [money, setMoney] = useState<"today" | "future">("today");
   const points = useMemo(() => (g?.projection || []).map(p => ({ year: p.year, corpus: money === "today" ? p.corpus_today : p.corpus_nominal, target: money === "today" ? p.target_today : p.target_nominal })), [g, money]);
-  if (!g) return (
-    <Page crumbs={[{ label: "Overview", to: "/" }, { label: "Financial independence" }]} eyebrow="Goal" title="Financial independence"
-      lede="Set the monthly passive income you want to live on, in today’s money, and this page shows how far you are, when you get there at your current pace, and every assumption behind it.">
-      {f.error ? (
-        <div className="card" style={{ maxWidth: 720 }}>
-          <div className="card-title">Set a goal</div>
-          <p className="card-note" style={{ marginBottom: 12 }}>Add this to config.json (the amount is per month, in today’s rupees). Everything else has a sensible default you can change later.</p>
-          <pre className="log">{`"analytics": {\n  "goals": {\n    "fire": { "monthly_passive_income": 500000 }\n  }\n}`}</pre>
-          <p className="faint" style={{ fontSize: 12.5, marginTop: 10 }}>Server said: {f.error}</p>
-        </div>
-      ) : <div className="empty">Loading…</div>}
-    </Page>
-  );
+  if (!g) {
+    // not configured (FireGoalSetup): the API says where and how to set it
+    const setup = goal && !goal.configured ? goal.setup : null;
+    // the API sends the snippet as a JSON object (or a string); show it ready to paste into config.json
+    const raw = field<unknown>(setup, "snippet");
+    const snippet = typeof raw === "string" ? raw : raw ? JSON.stringify(raw, null, 2) : `{ "analytics": { "goals": { "fire": { "monthly_passive_income": 100000 } } } }`;
+    return (
+      <Page crumbs={[{ label: "Overview", to: "/" }, { label: "Financial independence" }]} eyebrow="Goal" title="Financial independence"
+        lede="Set the monthly passive income you want to live on, in today’s money, and this page shows how far you are, when you get there at your current pace, and every assumption behind it.">
+        {setup || f.error ? (
+          <div className="card" style={{ maxWidth: 720 }}>
+            <div className="card-title">Set a goal</div>
+            <p className="card-note" style={{ marginBottom: 12 }}>{str(setup, "explanation") || "Add this to config.json (the amount is per month, in today’s rupees). Everything else has a sensible default you can change later."}</p>
+            <pre className="log">{snippet}</pre>
+            {str(setup, "config_path") && <p className="faint" style={{ fontSize: 12.5, marginTop: 10 }}>Setting: <code>{str(setup, "config_path")}</code></p>}
+            {f.error && <p className="faint" style={{ fontSize: 12.5, marginTop: 10 }}>Server said: {f.error}</p>}
+          </div>
+        ) : <div className="empty">Loading…</div>}
+      </Page>
+    );
+  }
   const fiYear = g.fi_date ? Number(g.fi_date.slice(0, 4)) : null;
   return (
     <Page crumbs={[{ label: "Overview", to: "/" }, { label: "Financial independence" }]} eyebrow="Goal" title="Financial independence"

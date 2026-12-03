@@ -10,6 +10,8 @@ import type { CashflowOpts, DataSource, Filters, TreeOpts, TxnOpts } from "./sou
 import type { CategoryRule } from "./source";
 import type { Feed, FireGoal, RuleResult } from "./types.gen";
 import type { Review } from "./types.gen";
+import type { SetupState } from "./types.gen";
+import type { IdentityInput, ProfileInput } from "./source";
 import { ApiError } from "./errors";
 
 // ------------------------------------------------------------------ helpers
@@ -58,10 +60,11 @@ const ACCTS = [
   { key: "bank:example:1234", label: "Example Bank xx1234", type: "bank" as const, balance: 412345.67, stale: false },
   { key: "bank:second:5678", label: "Second Bank xx5678", type: "bank" as const, balance: 158220.1, stale: false },
   { key: "bank:old:9012", label: "Old Bank xx9012", type: "bank" as const, balance: 2310, stale: true },
+  { key: "bank:closed:3456", label: "Closed Bank xx3456", type: "bank" as const, balance: 0, stale: true },
   { key: "card:example:4321", label: "Example CC xx4321", type: "card" as const, balance: 0, stale: false },
   { key: "card:rewards:8765", label: "Rewards CC xx8765", type: "card" as const, balance: 0, stale: false },
 ];
-const [BANK, BANK2, OLD, CARD, CARD2] = ACCTS;
+const [BANK, BANK2, OLD, CLOSED, CARD, CARD2] = ACCTS;
 const acctRef = (a: (typeof ACCTS)[number]): Ref => ref(a.key, a.label);
 
 const MERCHANTS: { m: string; cat: string; lo: number; hi: number; perMonth: number; card?: boolean }[] = [
@@ -143,6 +146,7 @@ const INSTRUMENTS: Inst[] = [
   { key: "US000EX00001", label: "Example US Total Market ETF", cls: "US Stocks", platform: P("example global app", "Example Global App"), sip: 6000, start: 4, drift: 0.13, vol: 0.18, p0: 18000 },
   { key: "CRYPTO:BTC", label: "Bitcoin", cls: "Crypto", platform: P("example exchange", "Example Exchange"), sip: 1500, start: 8, drift: 0.14, vol: 0.5, p0: 2500000 },
   { key: "IN000SGB0001", label: "Sovereign Gold Bond (Example)", cls: "Gold", platform: P("example broker", "Example Broker"), sip: 4000, start: 0, drift: 0.13, vol: 0.12, p0: 5000 },
+  { key: "INF000EX0099", label: "Example Liquid Fund", cls: "Mutual Funds", platform: P("old mf app", "Old MF App"), sip: 5000, start: 0, drift: 0.065, vol: 0.01, p0: 1000 },
   { key: "PPF:PPF", label: "PPF", cls: "PPF", platform: P("example bank", "Example Bank"), sip: 12500, start: 0, drift: 0.071, vol: 0, p0: 1, unitless: true },
   { key: "EPF:EPF", label: "EPF", cls: "EPF", platform: P("epfo", "EPFO"), sip: 14000, start: 0, drift: 0.0825, vol: 0, p0: 1, unitless: true },
 ];
@@ -170,6 +174,12 @@ function buildInvest() {
       const unitPrice = ins.unitless ? 1 : px;
       trades.push({ id: tid, uid: `tr-${tid++}`, date, type: ins.cls === "Mutual Funds" ? "SIP" : "Buy", units: amt / unitPrice, price: unitPrice, amount: amt,
         instrument: ref(ins.key, ins.label), asset_class: ins.cls, platform: ins.platform, origin: ins.cls === "Mutual Funds" ? "cas" : "tradebook", estimated: false, funded_by_txn_id: null });
+    }
+    if (ins.label === "Example Liquid Fund") {      // bought for six months on an app since closed, then sold out
+      const kept = trades.filter(t => t.instrument.key === ins.key);
+      for (const t of kept.slice(6)) trades.splice(trades.indexOf(t), 1);
+      const units = kept.slice(0, 6).reduce((a, t) => a + t.units, 0), date = `${monthAdd(START, 7)}-10`, px = priceOn(s, date);
+      trades.push({ id: tid, uid: `tr-${tid++}`, date, type: "Sell", units, price: px, amount: units * px, instrument: ref(ins.key, ins.label), asset_class: ins.cls, platform: ins.platform, origin: "cas", estimated: false, funded_by_txn_id: null });
     }
     if (ins.label === "EXAMPLEIT") {
       const date = localIso(addDays(TODAY, -200)), px = priceOn(s, date);
@@ -240,8 +250,8 @@ function build() {
   const stmtDate = localIso(addDays(TODAY, -Math.max(3, TODAY.getDate() - 2)));
   const lastTs = (k: string) => ledger.find(t => t.account.key === k)?.ts || `${today}T00:00:00`;
   const cardSpentSince = (k: string) => ledger.filter(t => t.account.key === k && t.ts > stmtDate && t.direction === "debit").reduce((a, t) => a + t.amount, 0);
-  const banks: Account[] = [BANK, BANK2, OLD].map(a => {
-    const ts = a === OLD ? `${localIso(addDays(TODAY, -420))}T18:05:00` : lastTs(a.key);
+  const banks: Account[] = [BANK, BANK2, OLD, CLOSED].map(a => {
+    const ts = a === OLD || a === CLOSED ? `${localIso(addDays(TODAY, -420))}T18:05:00` : lastTs(a.key);
     const since = ledger.filter(t => t.account.key === a.key && t.ts.slice(0, 10) > stmtDate).length;
     return { account_id: ACCTS.indexOf(a) + 1, account_key: a.key, account: a.label, account_type: "bank", owner: "self", balance: a.balance, as_of: ts, ts,
       days_since_update: Math.round((TODAY.getTime() - new Date(ts.slice(0, 10)).getTime()) / 864e5), stale: a.stale,
@@ -269,7 +279,8 @@ function build() {
     months.push({ month: m, rows, status: m === CUR ? "partial" : rows === 0 ? "missing" : gap ? "gaps" : "complete", gaps: gap ? [acctRef(BANK2)] : [] });
   }
   const monthStatus = (m: string) => months.find(x => x.month === m) || { month: m, rows: 0, status: "missing" as const, gaps: [] };
-  return { ledger, trades, prices, pos, hold, investments, invested, banks, cardRows, cash, cardOut, months, monthStatus, today, ltDays };
+  const closedPos = pos.filter(p => p.trades.length && p.lots.reduce((a, l) => a + l.units, 0) < 1e-9);
+  return { ledger, trades, prices, pos, hold, closedPos, investments, invested, banks, cardRows, cash, cardOut, months, monthStatus, today, ltDays };
 }
 let cache: ReturnType<typeof build> | null = null;
 const db = () => (cache ||= build());
@@ -418,7 +429,7 @@ function perf(hs: ReturnType<typeof db>["hold"], extraFlows: [Date, number][] = 
     day_change: hs.reduce((a, h) => a + h.day, 0), st_gain: hs.reduce((a, h) => a + h.st, 0), lt_gain: hs.reduce((a, h) => a + h.lt, 0), count: hs.length,
     first_flow: hs.map(h => h.first).sort()[0] || null };
 }
-function networth(): NetworthTree {
+function networth(includeClosed = false): NetworthTree {
   const d = db();
   const byClass = new Map<string, typeof d.hold>();
   for (const h of d.hold) byClass.set(h.p.ins.cls, [...(byClass.get(h.p.ins.cls) || []), h]);
@@ -447,7 +458,13 @@ function networth(): NetworthTree {
   const cardsNode: NetworthNode = { id: "Credit cards", level: "class", key: "Credit cards", label: "Credit cards", value: -d.cardOut, liability: true, drill: { page: "accounts" },
     children: d.cardRows.map(c => ({ id: `Credit cards/${c.account_key}`, level: "account", key: c.account_key!, label: c.account, value: -c.outstanding, liability: true, as_of: c.as_of, stale: c.stale, drill: { account: c.account_key }, children: null })) };
   const all = perf(d.hold);
+  const closedPlatforms = returns("platform", true).rows.filter(r => r.value === 0);
+  if (includeClosed) for (const cp of closedPlatforms) {
+    const p = d.closedPos.find(x => x.ins.platform.key === cp.key)!;
+    classes.find(c => c.key === p.ins.cls)?.children?.push({ id: `${p.ins.cls}/${cp.key}`, level: "platform", key: cp.key, label: cp.label, value: 0, invested: 0, gain: 0, share: 0, share_total: 0, drill: { class: p.ins.cls, platform: cp.key }, children: [] });
+  }
   return { id: "total", level: "total", key: "total", label: "Net worth", ...all, value: assets - d.cardOut, drill: null, children: [...classes, cashNode, cardsNode],
+    hidden_closed: includeClosed ? 0 : closedPlatforms.length,
     assets, liabilities: d.cardOut, investments: d.investments, cash: d.cash, day_change: all.day_change, asof: localTs(NOW) };
 }
 function history(): NetworthHistory {
@@ -470,8 +487,14 @@ function history(): NetworthHistory {
   }
   return { points, step: "week", materialized: true, classes: [...new Set(INSTRUMENTS.map(i => i.cls))] };
 }
-function returns(by: "class" | "platform" | "instrument"): Returns {
+function returns(by: "class" | "platform" | "instrument", includeClosed = false): Returns {
   const d = db();
+  // closed: a platform or instrument with nothing left (docs/API.md "Closed items"); classes here always hold something
+  const openPlatforms = new Set(d.hold.map(h => h.p.ins.platform.key));
+  const closedRows: ReturnRow[] = by === "class" ? [] : by === "instrument"
+    ? d.closedPos.map(p => ({ key: p.ins.key, label: p.ins.label, value: 0, invested: 0, gain: 0, gain_pct: null, xirr: xirr([...p.flows, [TODAY, 0]]), xirr_basis: PERF_BASIS, annualised: true, xirr_reliable: true, share: 0,
+        class: p.ins.cls, platform: p.ins.platform, units: 0, price: null, avg_cost: 0, held_days: 0, stale: false, held: false }))
+    : [...new Map(d.closedPos.filter(p => !openPlatforms.has(p.ins.platform.key)).map(p => [p.ins.platform.key!, { key: p.ins.platform.key!, label: p.ins.platform.label!, value: 0, invested: 0, gain: 0, gain_pct: null, xirr: null, xirr_basis: PERF_BASIS, annualised: true, xirr_reliable: false, share: 0 } as ReturnRow])).values()];
   const groups = new Map<string, typeof d.hold>();
   const keyF = (h: (typeof d.hold)[number]) => by === "class" ? h.p.ins.cls : by === "platform" ? h.p.ins.platform.key! : h.p.ins.key;
   for (const h of d.hold) groups.set(keyF(h), [...(groups.get(keyF(h)) || []), h]);
@@ -483,7 +506,7 @@ function returns(by: "class" | "platform" | "instrument"): Returns {
       avg_cost: h.p.ins.unitless ? h.cost : h.cost / h.units, held_days: Math.round((TODAY.getTime() - new Date(h.first).getTime()) / 864e5), stale: h.stale, held: true };
   }).sort((a, b) => b.value - a.value);
   const t = perf(d.hold);
-  return { group_by: by, rows, total: { value: t.value, invested: t.invested, gain: t.gain, gain_pct: t.gain_pct, xirr: t.xirr, day_change: t.day_change, xirr_basis: PERF_BASIS, xirr_reliable: true } };
+  return { group_by: by, rows: includeClosed ? [...rows, ...closedRows] : rows, hidden_closed: includeClosed ? 0 : closedRows.length, total: { value: t.value, invested: t.invested, gain: t.gain, gain_pct: t.gain_pct, xirr: t.xirr, day_change: t.day_change, xirr_basis: PERF_BASIS, xirr_reliable: true } };
 }
 function holding(key: string): Holding {
   const d = db();
@@ -525,7 +548,7 @@ function allocation(): Allocation {
     const pct = (c.allocation_pct as number) ?? 0, target = (c.target as number | null) ?? null, drift = target != null ? pct - target : null;
     return { class: c.label, value: c.value, pct, target, drift, off_target: drift != null && Math.abs(drift) > 0.05, rebalance_amount: drift != null ? -drift * n.assets : null };
   });
-  return { total: n.assets, band: 0.05, rows, targets_sum: rows.reduce((a, r) => a + (r.target || 0), 0), untargeted: rows.filter(r => r.target == null).map(r => r.class), max_drift: Math.max(...rows.map(r => Math.abs(r.drift || 0))) };
+  return { total: n.assets, band: 0.05, has_targets: rows.some(r => r.target != null), rows, targets_sum: rows.reduce((a, r) => a + (r.target || 0), 0), untargeted: rows.filter(r => r.target == null).map(r => r.class), max_drift: Math.max(...rows.map(r => Math.abs(r.drift || 0))) };
 }
 
 // ------------------------------------------------------------------ recurring, accounts
@@ -554,14 +577,16 @@ function recurring(): Recurring {
   return { streams, materialized: true, upcoming, summary: { active: streams.length, stopped: 0, committed_monthly_out: out.reduce((a, s) => a + s.monthly_equiv, 0), recurring_monthly_in: 185000 * 1.27,
     by_type: Object.fromEntries([...new Set(out.map(s => s.type))].map(t => [t, out.filter(s => s.type === t).reduce((a, s) => a + s.monthly_equiv, 0)])), price_changes: [{ merchant: "EXAMPLE STREAMING", from: 499, to: 649 }] } };
 }
-function accounts(): Accounts {
+function accounts(includeClosed = false): Accounts {
   const d = db();
+  const isClosed = (a: Account) => a.stale && Math.abs(a.balance) < 1;
   const cards: Account[] = d.cardRows.map(({ outstanding: _o, due_date_estimated: _e, days_to_due: _d, overdue_risk: _r, limit: _l, utilisation: _u, ...a }) => a);
-  return { accounts: [...d.banks, ...cards], totals: { cash: d.cash, card_outstanding: d.cardOut, cash_stale: d.banks.filter(b => b.stale).reduce((a, b) => a + b.balance, 0), stale_accounts: d.banks.filter(b => b.stale).length } };
+  const all = [...d.banks, ...cards];
+  return { accounts: includeClosed ? all : all.filter(a => !isClosed(a)), hidden_closed: includeClosed ? 0 : all.filter(isClosed).length, totals: { cash: d.cash, card_outstanding: d.cardOut, cash_stale: d.banks.filter(b => b.stale).reduce((a, b) => a + b.balance, 0), stale_accounts: d.banks.filter(b => b.stale).length } };
 }
 function liabilities(): Liabilities {
   const d = db();
-  return { cards: d.cardRows, totals: { card_outstanding: d.cardOut, card_billed: d.cardRows.reduce((a, c) => a + (c.billed || 0), 0), card_unbilled: d.cardRows.reduce((a, c) => a + (c.unbilled || 0), 0), monthly_emi: 18450, stale_cards: 0,
+  return { cards: d.cardRows, hidden_closed: 0, totals: { card_outstanding: d.cardOut, card_billed: d.cardRows.reduce((a, c) => a + (c.billed || 0), 0), card_unbilled: d.cardRows.reduce((a, c) => a + (c.unbilled || 0), 0), monthly_emi: 18450, stale_cards: 0,
     utilisation: d.cardOut / d.cardRows.reduce((a, c) => a + (c.limit || 0), 0) },
     loans: [{ key: "debit:m900:bank:example:1234:monthly", name: "Car loan EMI (Example Bank)", emi: 18450, period: "monthly", next: localIso(addDays(TODAY, 9)), status: "active", since: localIso(addDays(TODAY, -400)), payments: 13, account: acctRef(BANK) }] };
 }
@@ -618,7 +643,7 @@ function overview(period = "12m"): Overview {
     net_worth: { value: d.investments + d.cash - d.cardOut, investments: d.investments, cash: d.cash, card_outstanding: d.cardOut, invested: d.invested, gain: d.investments - d.invested, xirr: inv.xirr,
       day_change: inv.day_change, investments_30d_ago: d.investments * 0.985, investments_change_30d: d.investments * 0.015, contributions_30d: 96000 },
     metrics,
-    this_month: { month: CUR, spend: cur.spend, income: cur.income, invested: cur.invested, projected_spend: days >= 5 ? cur.spend / days * dim : cur.spend, avg_spend: burn, days_elapsed: days, days_in_month: dim },
+    this_month: { month: CUR, spend: cur.spend, income: cur.income, invested: cur.invested, projected_spend: days >= 5 ? cur.spend / days * dim : cur.spend, avg_spend: burn, avg_basis: full.length ? `your usual: average of the last ${Math.min(3, full.length)} complete months` : null, days_elapsed: days, days_in_month: dim },
     series,
     allocation: [...byClass].map(([c, v]) => ({ class: c, value: v, pct: v / assets, target: target[c] ?? null, drift: target[c] != null ? v / assets - target[c] : null })),
     movers: catNow.filter(c => !c.others).slice(0, 3).map(c => ({ category: ref(c.key, c.label), this_month: c.value, avg_to_date: (c.compare?.prev?.value ?? 0), delta: c.compare?.prev?.delta ?? 0, filters: { category: c.key, month: CUR } })),
@@ -756,7 +781,7 @@ function fire(): FireGoal {
   const A = (key: string, label: string, value: unknown, unit: string, source: "config" | "default", explanation: string) =>
     ({ key, label, value, unit, source, config_path: `analytics.goals.fire.${key}`, explanation });
   return {
-    monthly_passive_income: monthly, swr, inflation, real_return: realReturn,
+    configured: true, monthly_passive_income: monthly, swr, inflation, real_return: realReturn,
     target_corpus_today: targetToday, target_corpus_future: years == null ? null : targetToday * Math.pow(1 + inflation, years),
     investable_now: investable, breakdown: { included, excluded }, progress: investable / targetToday,
     trailing_12m_net_investing: monthlyInvest, window: { from: since.slice(0, 7), to: monthAdd(CUR, -1), months: 12 },
@@ -778,6 +803,87 @@ function fire(): FireGoal {
   };
 }
 
+// ------------------------------------------------------------------ first-run setup (wizard)
+// Holds only presence flags and public settings; secrets passed to it are checked for shape and discarded.
+const SETUP: SetupState = {
+  first_run: false,
+  steps: [],
+  gmail: { connected: false, addresses: [], last_error: null },
+  identity: { pan: false, name: false, dob: false, pran: false },
+  sms: { forwarding_seen: false, full_disk_access: false, python_path: "/Users/jane/finboard/.venv/bin/python3.12", last_checked: "" },
+  profile: { self_names: [], employer: null, family_accounts: [], fire_monthly_income: null },
+  statements: [
+    { key: "cas_mf", label: "Mutual fund statement (CAS)", why: "Every mutual fund you hold, whichever app you bought it on, with exact units.", link: "https://www.camsonline.com/Investors/Statements/Consolidated-Account-Statement",
+      fields: [{ label: "Statement type", value: "Detailed (includes transaction listing)" }, { label: "Period", value: "Specific: 01-01-1990 to today" }, { label: "Folio listing", value: "Transacted and non-transacted" }, { label: "Email", value: "the Gmail you connected" }, { label: "Password", value: "your PAN, in capitals" }], requested: false, received: false },
+    { key: "depository", label: "Depository statement (NSDL / CDSL)", why: "Stocks, ETFs, bonds and gold bonds across all your demat accounts.", link: "https://www.cdslindia.com/CAS/LoginCAS.aspx",
+      fields: [{ label: "Frequency", value: "Monthly, by email" }, { label: "Email", value: "the address your broker has on file" }], requested: false, received: false },
+    { key: "bank_statement", label: "Bank e-statements", why: "Your bank balance to the paisa, including transactions that never sent an alert.", link: "",
+      fields: [{ label: "Where", value: "Net banking → e-statements / statement subscription" }, { label: "Frequency", value: "Monthly, by email" }], requested: false, received: false },
+  ],
+  sync: { state: "idle", phase: null, progress: 0, messages: 0, transactions: 0, started_at: null, error: null },
+};
+let syncStarted = 0;
+// demo: ?firstrun=1 starts the mock as a brand-new install, so the wizard opens instead of the dashboard
+try { if (new URLSearchParams(location.search).get("firstrun") === "1") SETUP.first_run = true; } catch { /* no location (tests) */ }
+function setupState(): SetupState {
+  if (SETUP.sync.state === "running") {
+    const t = (Date.now() - syncStarted) / 12000;
+    const phases = ["Reading past mail", "Reading SMS", "Opening statements", "Building your ledger", "Valuing investments"];
+    SETUP.sync = { ...SETUP.sync, progress: Math.min(1, t), phase: phases[Math.min(phases.length - 1, Math.floor(t * phases.length))], messages: Math.round(Math.min(1, t) * 2480), transactions: Math.round(Math.min(1, t) * 1630) };
+    if (t >= 1) { SETUP.sync = { ...SETUP.sync, state: "done", phase: "Done", progress: 1 }; SETUP.first_run = false; }
+  }
+  const st = SETUP;
+  st.steps = [
+    { key: "welcome", done: true, optional: false },
+    { key: "gmail", done: st.gmail.connected, optional: false },
+    { key: "identity", done: st.identity.pan && st.identity.name && st.identity.dob, optional: false },
+    { key: "sms", done: st.sms.full_disk_access, optional: true },
+    { key: "profile", done: st.profile.self_names.length > 0, optional: true },
+    { key: "statements", done: st.statements.every(x => x.requested || x.received), optional: true },
+    { key: "sync", done: st.sync.state === "done", optional: false },
+  ];
+  return JSON.parse(JSON.stringify(st));
+}
+const ok = () => ({ ok: true });
+function setupGmail(address: string, appPassword: string) {
+  if (!/^[^@\s]+@(gmail|googlemail)\.com$/i.test(address.trim())) throw new ApiError("That doesn’t look like a Gmail address.", 400);
+  const pw = appPassword.replace(/\s+/g, "");
+  if (!/^[a-z]{16}$/i.test(pw)) { SETUP.gmail.last_error = "Google rejected the login"; throw new ApiError("Google didn’t accept that app password. It is 16 letters; copy it again from the App passwords page.", 400); }
+  SETUP.gmail = { connected: true, addresses: [...new Set([...SETUP.gmail.addresses, address.trim().toLowerCase()])], last_error: null };
+  return { ok: true, address: address.trim().toLowerCase(), error: null };
+}
+function setupIdentity(v: IdentityInput) {
+  const stored: string[] = [];
+  if (v.pan != null) { if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(v.pan.trim().toUpperCase())) throw new ApiError("A PAN is 5 letters, then 4 digits, then 1 letter.", 400); SETUP.identity.pan = true; stored.push("pan"); }
+  if (v.name != null) { if (v.name.trim().length < 2) throw new ApiError("Enter your name as it is printed on statements.", 400); SETUP.identity.name = true; stored.push("name"); }
+  if (v.dob != null) { if (!/^\d{4}-\d{2}-\d{2}$/.test(v.dob)) throw new ApiError("Enter your date of birth.", 400); SETUP.identity.dob = true; stored.push("dob"); }
+  if (v.pran) { if (!/^\d{12}$/.test(v.pran.trim())) throw new ApiError("A PRAN is 12 digits.", 400); SETUP.identity.pran = true; stored.push("pran"); }
+  return { ok: true, stored, error: null };
+}
+function setupSmsCheck() {
+  // the demo grants access on the second check, to show the live re-check
+  SETUP.sms = { ...SETUP.sms, full_disk_access: !!SETUP.sms.last_checked, forwarding_seen: !!SETUP.sms.last_checked, last_checked: localTs(new Date()) };
+  return { ...SETUP.sms };
+}
+function setupProfile(v: ProfileInput) {
+  SETUP.profile = { self_names: v.self_names ?? SETUP.profile.self_names, employer: v.employer ?? SETUP.profile.employer,
+    family_accounts: v.family_accounts ?? SETUP.profile.family_accounts, fire_monthly_income: v.fire_monthly_income ?? SETUP.profile.fire_monthly_income };
+  return ok();
+}
+function setupStatement(key: string, requested: boolean) {
+  const st = SETUP.statements.find(x => x.key === key);
+  if (!st) throw new ApiError("Unknown statement.", 400);
+  st.requested = requested;
+  if (requested && key === "cas_mf") setTimeout(() => { st.received = true; }, 4000);   // the demo "receives" the CAS shortly after
+  return ok();
+}
+function setupSync() {
+  if (!SETUP.gmail.connected) throw new ApiError("Connect Gmail first.", 400);
+  syncStarted = Date.now();
+  SETUP.sync = { state: "running", phase: "Starting", progress: 0, messages: 0, transactions: 0, started_at: localTs(new Date()), error: null };
+  return ok();
+}
+
 // ------------------------------------------------------------------ the source
 export const mockSource: DataSource = {
   kind: "mock",
@@ -785,7 +891,7 @@ export const mockSource: DataSource = {
   meta: () => wait(meta()),
   system: () => wait(system()),
   overview: period => wait(overview(period)),
-  networth: () => wait(networth()),
+  networth: (_s, closed) => wait(networth(closed)),
   history: () => wait(history()),
   cashflow: o => wait(cashflow(o)),
   tree: (kind, o) => wait(tree(kind, o)),
@@ -808,16 +914,23 @@ export const mockSource: DataSource = {
       ...(t.origin !== "bank_statement" ? [{ role: "confirmed_by", source_kind: "statement", channel: "email", received: `${t._month}-28T09:00:00`, sender: "statements@example-bank.test", subject: "Monthly statement", file_name: "statement.pdf" }] : []),
     ] });
   },
-  investments: by => wait(returns(by)),
+  investments: (by, _s, closed) => wait(returns(by, closed)),
   holding: k => wait(holding(k)),
   allocation: () => wait(allocation()),
   tax: () => wait(tax()),
   recurring: () => wait(recurring()),
-  accounts: () => wait(accounts()),
+  accounts: (_s, closed) => wait(accounts(closed)),
   liabilities: () => wait(liabilities()),
   review: (period, top) => wait(review(period, top)),
   fire: () => wait(fire()),
   addRule: rule => { try { return wait(addRule(rule), 300); } catch (e) { return Promise.reject(e); } },
+  setup: () => wait(setupState(), 60),
+  setupGmail: (a, p) => { try { return wait(setupGmail(a, p), 900); } catch (e) { return Promise.reject(e); } },
+  setupIdentity: v => { try { return wait(setupIdentity(v), 300); } catch (e) { return Promise.reject(e); } },
+  setupSmsCheck: () => wait(setupSmsCheck(), 600),
+  setupProfile: v => wait(setupProfile(v), 300),
+  setupStatement: (k, r) => { try { return wait(setupStatement(k, r), 150); } catch (e) { return Promise.reject(e); } },
+  setupSync: () => { try { return wait(setupSync(), 300); } catch (e) { return Promise.reject(e); } },
 };
 
 /** Every mock response, for scripts/validate-mock.mjs (checks them against the backend's pydantic models). */
@@ -834,5 +947,7 @@ export async function fixtures(): Promise<[string, unknown][]> {
     ["Returns", await s.investments("class")], ["Returns", await s.investments("platform")], ["Returns", await s.investments("instrument")],
     ["Holding", await s.holding(inst)], ["Allocation", await s.allocation()], ["Tax", await s.tax()], ["Recurring", await s.recurring()],
     ["Accounts", await s.accounts()], ["Liabilities", await s.liabilities()], ["Review", await s.review()], ["FireGoal", await s.fire()],
+    ["Returns", await s.investments("platform", undefined, true)], ["Returns", await s.investments("instrument", undefined, true)], ["Accounts", await s.accounts(undefined, true)],
+    ["NetworthTree", await s.networth(undefined, true)], ["SetupState", await s.setup()],
   ];
 }

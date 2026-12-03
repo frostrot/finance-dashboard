@@ -3,7 +3,7 @@ import { scaleLinear } from "d3-scale";
 import { motion, useReducedMotion } from "motion/react";
 import { useState, type PointerEvent } from "react";
 import { pct } from "../lib/format";
-import { Tip, useWidth } from "./common";
+import { Tip, uniqueTicks, useWidth } from "./common";
 
 /** Single-series line (e.g. savings rate). Gaps where a value is undefined. Crosshair + tooltip. */
 export function LineChart({ points, height = 200, format = (v: number) => pct(v, 0), color = "var(--s1)", label = "Value", selected, onSelect }: {
@@ -29,7 +29,7 @@ export function LineChart({ points, height = 200, format = (v: number) => pct(v,
   return (
     <div className="chart" ref={ref} style={{ height: H }}>
       <svg width={W} height={H} role="img" aria-label={`${label} by month`}>
-        {y.ticks(4).map(t => (
+        {uniqueTicks(y.ticks(4), format).map(t => (
           <g key={t}>
             <line className={t === 0 ? "base-line" : "grid-line"} x1={m.l} x2={W - m.r} y1={y(t)} y2={y(t)} />
             <text x={W - m.r + 8} y={y(t) + 4}>{format(t)}</text>

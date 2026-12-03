@@ -2,6 +2,8 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { MotionConfig, motion } from "motion/react";
 import { Link, Route, Switch, useLocation } from "wouter";
 import { DataProvider, useData } from "./api/DataContext";
+import type { SetupState } from "./api/types";
+import { dataSource } from "./api/source";
 import { Icon, type IconName } from "./components/icons";
 import { freshness, healthStatus } from "./lib/health";
 import { spring } from "./lib/motion";
@@ -14,6 +16,7 @@ const Accounts = lazy(() => import("./views/Accounts"));
 const AccountDetail = lazy(() => import("./views/AccountDetail"));
 const Activity = lazy(() => import("./views/Activity"));
 const Health = lazy(() => import("./views/Health"));
+const Setup = lazy(() => import("./views/Setup"));
 const Goal = lazy(() => import("./views/Goal"));
 const Review = lazy(() => import("./views/Review"));
 
@@ -41,6 +44,9 @@ function useTheme() {
 
 function Shell() {
   const [loc, navigate] = useLocation();
+  const [setup, setSetup] = useState<SetupState | null>(null);
+  const [setupDismissed, setSetupDismissed] = useState(false);
+  useEffect(() => { dataSource().then(s => s.setup()).then(setSetup).catch(() => setSetup(null)); }, []);
   const { data, error, unavailable, refreshing, source, household, setHousehold } = useData();
   const [theme, toggleTheme] = useTheme();
   const [scrolled, setScrolled] = useState(false);
@@ -71,6 +77,11 @@ function Shell() {
   const oldest = fr?.oldest;
   const pillLevel = error || unavailable ? "bad" : !hs ? "warn" : [hs.level, oldest?.level || "ok"].includes("bad") ? "bad" : [hs.level, oldest?.level].includes("warn") ? "warn" : "ok";
   const pillTitle = error || (fr ? `Freshness: ${fr.feeds.map(f => `${f.label} ${f.last ? timeAgo(f.last) : "never"}`).join(" · ")}. Click for data health.` : "Loading");
+  // first run (RULINGS round 3): the setup wizard replaces the dashboard until Gmail is connected and data exists;
+  // /setup reopens it any time (from Data health)
+  if (loc.startsWith("/setup") || (setup?.first_run && !setupDismissed))
+    return <Suspense fallback={<div className="boot"><div className="boot-mark" /></div>}><Setup firstRun={!!setup?.first_run && !loc.startsWith("/setup")} onDone={() => setSetupDismissed(true)} /></Suspense>;
+
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>

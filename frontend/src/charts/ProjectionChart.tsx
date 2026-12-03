@@ -3,7 +3,7 @@ import { scaleLinear } from "d3-scale";
 import { motion, useReducedMotion } from "motion/react";
 import { useState, type PointerEvent } from "react";
 import { inr } from "../lib/format";
-import { Tip, useWidth } from "./common";
+import { moneyMax, Tip, uniqueTicks, useWidth } from "./common";
 
 export interface ProjPoint { year: number; corpus: number; target: number }
 
@@ -15,7 +15,7 @@ export function ProjectionChart({ points, fiYear, height = 300, unitLabel }: { p
   if (points.length < 2) return <div className="empty">Not enough data to project.</div>;
   const m = { l: 8, r: 64, t: 16, b: 28 }, H = height;
   const x = scaleLinear().domain([points[0].year, points[points.length - 1].year]).range([m.l, W - m.r]);
-  const y = scaleLinear().domain([0, Math.max(...points.map(p => Math.max(p.corpus, p.target))) * 1.05]).nice(4).range([H - m.b, m.t]);
+  const y = scaleLinear().domain([0, moneyMax(Math.max(0, ...points.map(p => Math.max(p.corpus, p.target))) * 1.05)]).nice(4).range([H - m.b, m.t]);
   const corpusLine = line<ProjPoint>().x(p => x(p.year)).y(p => y(p.corpus)).curve(curveMonotoneX)(points) || "";
   const corpusArea = area<ProjPoint>().x(p => x(p.year)).y0(H - m.b).y1(p => y(p.corpus)).curve(curveMonotoneX)(points) || "";
   const targetLine = line<ProjPoint>().x(p => x(p.year)).y(p => y(p.target)).curve(curveMonotoneX)(points) || "";
@@ -30,7 +30,7 @@ export function ProjectionChart({ points, fiYear, height = 300, unitLabel }: { p
   return (
     <div className="chart" ref={ref} style={{ height: H }}>
       <svg width={W} height={H} role="img" aria-label={`Projected investments vs the financial-independence target, ${unitLabel}${fiYear ? `; target reached in ${fiYear}` : ""}`}>
-        {y.ticks(4).map(t => (
+        {uniqueTicks(y.ticks(4), t => inr(t, 1)).map(t => (
           <g key={t}><line className={t === 0 ? "base-line" : "grid-line"} x1={m.l} x2={W - m.r} y1={y(t)} y2={y(t)} />{t > 0 && <text x={W - m.r + 8} y={y(t) + 4}>{inr(t, 1)}</text>}</g>
         ))}
         {points.map((pt, i) => i % every === 0 && <text key={pt.year} x={x(pt.year)} y={H - 8} textAnchor="middle">{pt.year}</text>)}

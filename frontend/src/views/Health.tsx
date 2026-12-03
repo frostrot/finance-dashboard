@@ -1,3 +1,4 @@
+import { Link } from "wouter";
 import { useState } from "react";
 import { useData, type Snapshot } from "../api/DataContext";
 import { field, num, str } from "../api/types";
@@ -6,6 +7,9 @@ import { Table } from "../components/Table";
 import { Card, Page, Pill, Section, Stat } from "../components/ui";
 import { monthShort, num as fnum, pct, timeAgo, when } from "../lib/format";
 import { freshness, healthStatus } from "../lib/health";
+import { useFire } from "../api/client";
+import { GettingStarted } from "../components/GettingStarted";
+import { setupSteps } from "../lib/setup";
 
 const KIND: Record<string, string> = { exchange: "Exchange trade alert", tradebook: "Broker tradebook", cas_mf: "MF registrar statement", cas_demat: "Depository statement", bank_statement: "Bank statement", card_statement: "Card statement" };
 type Rec = Record<string, unknown>;
@@ -18,10 +22,14 @@ export default function Health() {
   const hs = healthStatus(sys);
   const fr = freshness(d.version);
   const [snip, setSnip] = useState<number | null>(null);
+  const fire = useFire();
+  const steps = setupSteps(d, fire.data);
   const checks = (field<Rec[]>(sys.verify, "checks") || []) as Rec[];
   return (
     <Page crumbs={[{ label: "Overview", to: "/" }, { label: "Data health" }]} eyebrow="Pipeline" title="Data health"
+      actions={<Link href="/setup" className="btn ghost">Setup</Link>}
       lede={hs.level === "ok" ? "Everything is syncing, every check passes and every message was understood." : "Syncing works; a few things could use a look. Nothing is ever dropped silently."}>
+      <GettingStarted steps={steps} compact />
       {sys.sms_cursor_reset && <div className="banner" role="alert"><Icon name="alert" /> The Messages database was reset or replaced on {when(sys.sms_cursor_reset)}; SMS were rescanned from the start. Check that no messages are missing.</div>}
       <div className="grid g-stats">
         {fr.feeds.map(f => (
@@ -44,7 +52,7 @@ export default function Health() {
             ))}
           </div>
           <div className="legend" style={{ marginTop: 12, marginBottom: 0 }}>
-            {["complete", "partial", "gaps", "missing"].map(k => <span key={k} className="lg"><i className={`cov-key cov-${k}`} />{k}</span>)}
+            {["complete", "partial", "gaps", "missing", "before_data"].filter(k => k !== "before_data" || sys.months.some(m => m.status === k)).map(k => <span key={k} className="lg"><i className={`cov-key cov-${k}`} />{k === "before_data" ? "before your data" : k}</span>)}
           </div>
         </Card>
       </Section>

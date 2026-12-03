@@ -14,7 +14,7 @@ import { Table } from "../components/Table";
 import { TreeTable } from "../components/TreeTable";
 import { Card, ChartCard, Page, Pill, Section, Segmented, Stat } from "../components/ui";
 import { SERIES } from "../lib/colors";
-import { full, inr, monthLong, monthShort, monthTiny, pct, signed, tone, when } from "../lib/format";
+import { full, inr, isIncomplete, monthLong, monthShort, monthTiny, pct, signed, tone, when } from "../lib/format";
 import { linkHref } from "../lib/links";
 import { href, useQuery } from "../lib/url";
 import { monthNote } from "./Overview";
@@ -70,8 +70,10 @@ function Trend({ month, category, onMonth }: { month: string | null; category: s
   const catFacet = useTxns(category ? { category } : {}, { limit: 1 });
   const ser = useMemo(() => {
     const all = cf.data?.series || [];
-    const first = all.findIndex(x => x.txn_count || x.income || x.spend || x.invested);   // trim empty months before the data starts
-    return first < 0 ? [] : all.slice(first);
+    // never plot months before the ledger's first row (before_data), nor empty months before the data starts
+    const real = all.filter(x => x.status !== "before_data");
+    const first = real.findIndex(x => x.txn_count || x.income || x.spend || x.invested);
+    return first < 0 ? [] : real.slice(first);
   }, [cf.data]);
   const catLabel = category ? catFacet.data?.facets?.category?.find(f => f.key === category)?.label || "Category" : null;
   const cats = ser.map(x => ({ key: x.month, label: monthLong(x.month), short: ser.length > 14 ? monthTiny(x.month) : monthShort(x.month), status: x.status, note: monthNote(x) }));
@@ -83,7 +85,7 @@ function Trend({ month, category, onMonth }: { month: string | null; category: s
       { key: "invested", label: "Invested", color: SERIES.invested, values: ser.map(x => Math.max(0, x.net_invested)) },
     ];
   const legend = <div className="legend">{series.map(s => <span key={s.key} className="lg"><i style={{ background: s.color }} />{s.label}</span>)}
-    {ser.some(x => x.status !== "complete") && <span className="lg"><i style={{ background: "repeating-linear-gradient(135deg, var(--ink-3) 0 2px, transparent 2px 4px)" }} />* incomplete month (hover for why)</span>}</div>;
+    {ser.some(x => isIncomplete(x.status)) && <span className="lg"><i style={{ background: "repeating-linear-gradient(135deg, var(--ink-3) 0 2px, transparent 2px 4px)" }} />* incomplete month (hover for why)</span>}</div>;
   return (
     <Section title={category ? `${catLabel}, month by month` : "Month by month"}
       note={category ? "Spending in this category per month. Click a month to focus the breakdown and explorer below." : `Click a month to explore it below. ${cf.data?.note || "Investments come from the trade ledger, so SIPs debited without an alert still count."}`}
@@ -92,7 +94,7 @@ function Trend({ month, category, onMonth }: { month: string | null; category: s
         <ChartCard title={category ? `${catLabel} spending` : "Income, spending and investing"} legend={legend}
           chart={cf.data ? <GroupedBars cats={cats} series={series} selected={month} onSelect={onMonth} height={280} /> : <div className="empty" style={{ height: 280 }}>{cf.error || "Loading…"}</div>}
           table={<Table rows={[...ser].reverse()} label="Monthly cash flow" cols={[
-            { key: "month", label: "Month", render: r => <>{monthLong(r.month)} {r.status !== "complete" && <Pill kind="warn">{r.status}</Pill>}</> },
+            { key: "month", label: "Month", render: r => <>{monthLong(r.month)} {isIncomplete(r.status) && <Pill kind="warn">{r.status}</Pill>}</> },
             { key: "income", label: "Income", num: true, render: r => full(r.income) },
             { key: "spend", label: "Net spend", num: true, render: r => full(r.spend) },
             { key: "refunds", label: "Refunds", num: true, render: r => full(r.refunds) },
@@ -114,20 +116,21 @@ function Trend({ month, category, onMonth }: { month: string | null; category: s
 function Breakdown({ d, month, cur }: { d: Snapshot; month: string; cur: string }) {
   const [q, setQ] = useQuery();
   const view = q.view === "explore" ? "explore" : "tree";
-  const sp = useTree("spending", { period: month, compare: "prev" });
+  // "vs your usual" (the API's average of recent complete months); "% of budget" appears only where a budget is set
+  const sp = useTree("spending", { period: month, compare: "avg,prev" });
   const inc = useTree("income", { period: month, compare: "prev" });
   const status = d.meta.months.find(m => m.month === month);
-  const spRoot = useMemo(() => (sp.data ? { ...fromTree(sp.data.tree), label: "Spending" } : null), [sp.data]);
+  const spRoot = useMemo(() => (sp.data ? { ...fromTree(sp.data.tree, "avg"), label: "Spending" } : null), [sp.data]);
   const incRoot = useMemo(() => (inc.data ? { ...fromTree(inc.data.tree), label: "Income" } : null), [inc.data]);
   return (
     <Section title={`Where it went · ${monthLong(month)}`} id="explore"
-      note={<>{view === "tree" ? "Expand a group, then a category, then a merchant to see its transactions." : "Click a group, category, merchant, card or payment method to narrow everything else."} Pick another month in the chart above.{status && status.status !== "complete" && <> <Pill kind="warn">{monthNote(status)}</Pill></>}</>}
+      note={<>{view === "tree" ? "Expand a group, then a category, then a merchant to see its transactions." : "Click a group, category, merchant, card or payment method to narrow everything else."} Pick another month in the chart above.{status && isIncomplete(status.status) && <> <Pill kind="warn">{monthNote(status)}</Pill></>}</>}
       actions={<div style={{ display: "flex", gap: 14, alignItems: "center" }}><Link className="link" href="/review">Categorise unclassified spend <Icon name="arrowRight" size={14} /></Link>
         <Segmented label="View" value={view} onChange={v => setQ({ view: v === "tree" ? null : v }, { replace: true })} options={[{ value: "tree", label: "Hierarchy" }, { value: "explore", label: "Cross-filter" }]} /></div>}>
       {view === "explore" ? <Explorer cur={cur} /> : (
       <div className="grid g-2">
         <Card title="Spending" note={`Group → category → merchant → transactions · net of refunds${spRoot ? ` · total ${inr(spRoot.value)}` : ""}`}>
-          <TreeTable root={spRoot} loading={sp.loading} error={sp.error} compareLabel="vs last month" deltaGood="down" />
+          <TreeTable root={spRoot} loading={sp.loading} error={sp.error} compareLabel="vs your usual" deltaGood="down" />
         </Card>
         <Card title="Income" note={`Source → category → payer → transactions${incRoot ? ` · total ${inr(incRoot.value)}` : ""}`}>
           <TreeTable root={incRoot} loading={inc.loading} error={inc.error} param="ipath" compareLabel="vs last month" deltaGood="up" />
@@ -153,13 +156,13 @@ function Explorer({ cur }: { cur: string }) {
   const bars = (dim: string, color: string, n = 8) => (f?.[dim] || []).filter((x: Facet) => x.debit > 0).slice(0, n).map((x: Facet) => ({ key: x.key, label: x.label ?? x.key, value: x.debit, color, title: `${x.n} transactions` }));
   const keys = ["group", "category", "merchant", "account", "rail"] as const;
   const active = keys.filter(k => q[k]);
-  const months = [...(data?.meta.months || [])].reverse().filter(m => m.status !== "missing");
+  const months = [...(data?.meta.months || [])].reverse().filter(m => m.status !== "missing" && m.status !== "before_data");
   return (
     <>
       <div className="active-filters">
         <select className="select" aria-label="Month" value={month || "all"} onChange={e => setQ({ month: e.target.value === cur ? null : e.target.value }, { replace: true })}>
           <option value="all">All months</option>
-          {months.map(s => <option key={s.month} value={s.month}>{monthLong(s.month)}{s.status !== "complete" ? " *" : ""}</option>)}
+          {months.map(s => <option key={s.month} value={s.month}>{monthLong(s.month)}{isIncomplete(s.status) ? " *" : ""}</option>)}
         </select>
         {active.map(k => <button key={k} className="chip filter" onClick={() => setQ({ [k]: null }, { replace: true })} aria-label={`Remove ${FILTER_LABEL[k]} filter`}>{FILTER_LABEL[k]}: {labels.get(`${k}:${q[k]}`) || "…"} <span className="x">×</span></button>)}
         {active.length > 0 && <button className="link" onClick={() => setQ(Object.fromEntries(keys.map(k => [k, null])), { replace: true })}>Clear filters</button>}

@@ -32,7 +32,7 @@ export default function AccountDetail({ accountKey }: { accountKey: string }) {
         <div className="hero" style={{ paddingTop: 0 }}>
           <div className="hero-number" style={{ fontSize: "clamp(40px, 7vw, 72px)", marginTop: 0 }}>{paisa(accountValue(a))}</div>
           <div className="hero-sub">
-            <span>{card ? "Total due" : "Balance"} · as of {when(a.as_of || a.ts)}</span>
+            <span>{card ? "Outstanding" : "Balance"} · as of {when(a.as_of || a.ts)}</span>
             {a.stale && <Pill kind="warn">stale</Pill>}
             {card && <span>Billed <b>{paisa(a.billed || 0)}</b>{a.statement_date ? ` on ${a.statement_date}` : ""} · unbilled <b>{paisa(a.unbilled || 0)}</b></span>}
             {!card && (num(a.anchor, "error") || 0) > 1 && <span>Roll-forward drift <b>{full(num(a.anchor, "error"))}</b> (alerts don’t cover every debit)</span>}{card && a.due_date && <span>Due <b>{when(a.due_date)}</b>{a.min_due ? ` · minimum ${full(a.min_due)}` : ""}</span>}

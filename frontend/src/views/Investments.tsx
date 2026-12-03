@@ -2,10 +2,11 @@ import { useMemo, useState } from "react";
 import { useHolding, useInvestments, useNetworth, useTax } from "../api/client";
 import { useData, type Snapshot } from "../api/DataContext";
 import type { ReturnRow, TradeRow } from "../api/types";
-import { field, fromNetworth, num, refLabel, str } from "../api/types";
+import { field, fromNetworth, num, str } from "../api/types";
 import { Sparkline } from "../charts/Sparkline";
 import { Treemap, type TreemapItem } from "../charts/Treemap";
 import { BarList } from "../components/BarList";
+import { ClosedToggle } from "../components/Closed";
 import { Drawer } from "../components/Drawer";
 import { Icon } from "../components/icons";
 import { Table, type Col } from "../components/Table";
@@ -18,13 +19,19 @@ import { useQuery } from "../lib/url";
 const UNITLESS = new Set(["PPF", "EPF", "NPS"]);
 const cls = (r: ReturnRow) => str(r, "class") || "Other";
 const platformOf = (r: ReturnRow) => field<{ key: string | null; label: string | null }>(r, "platform");
+/** null when the platform is unknown (API: {key:"unknown", label:"Unknown"}); never a guess */
+const platformName = (p: { key: string | null; label: string | null } | null | undefined) => (!p || p.key === "unknown" || !p.label ? null : p.label);
+const Platform = ({ p }: { p: { key: string | null; label: string | null } | null | undefined }) => platformName(p) ? <Pill>{platformName(p)}</Pill> : <span className="unknown">Unknown</span>;
+
 
 export default function Investments() {
   const { data } = useData();
   const d = data as Snapshot;
   const [q, setQ] = useQuery();
-  const inst = useInvestments("instrument"), classes = useInvestments("class"), plats = useInvestments("platform");
-  const nw = useNetworth();
+  const [showClosed, setShowClosed] = useState(false);       // closed platforms and sold-out funds (include_closed)
+  const inst = useInvestments("instrument", showClosed), classes = useInvestments("class", showClosed), plats = useInvestments("platform", showClosed);
+  const nw = useNetworth(showClosed);
+  const toggleClosed = () => setShowClosed(v => !v);
   const cl = q.class || null, platform = q.platform || null;
   const [group, setGroup] = useState<"class" | "platform">("class");
   const all = inst.data?.rows || [];
@@ -38,11 +45,11 @@ export default function Investments() {
   const title = cl || platformLabel || "Investments";
   const crumbs = cl || platform ? [{ label: "Overview", to: "/" }, { label: "Investments", to: "/investments" }, { label: title }] : [{ label: "Overview", to: "/" }, { label: "Investments" }];
   const open = (key: string) => setQ({ holding: key });
-  const items: TreemapItem[] = rows.map(h => ({ key: h.key, label: h.label, value: h.value, cls: cls(h), platform: platformOf(h)?.label || "—", gain: h.gain ?? null, gain_pct: h.gain_pct ?? null, xirr: h.xirr ?? null }));
+  const items: TreemapItem[] = rows.filter(h => h.value >= 1).map(h => ({ key: h.key, label: h.label, value: h.value, cls: cls(h), platform: platformName(platformOf(h)) || "Unknown", gain: h.gain ?? null, gain_pct: h.gain_pct ?? null, xirr: h.xirr ?? null }));
   const classList = [...new Set(all.map(cls))].sort((a, b) => classRank(a) - classRank(b));
   const tree = useMemo(() => {
     if (!nw.data) return null;
-    const root = fromNetworth(nw.data);
+    const root = fromNetworth(nw.data);       // closed nodes are left out by the API unless include_closed
     return { ...root, label: "Net worth", children: root.children.filter(c => !c.liability) };
   }, [nw.data]);
 
@@ -78,22 +85,25 @@ export default function Investments() {
 
       {!cl && !platform && (
         <Section title="Net worth tree" note="Asset class → platform → holding. Expand a row; a holding opens its lots, trades and price history. XIRR at every level uses every flow under it.">
-          <Card><TreeTable root={tree} loading={nw.loading} error={nw.error} param="tree" compareLabel="Gain" deltaGood="up" valueLabel="Value" onInstrument={open} /></Card>
+          <Card><TreeTable root={tree} loading={nw.loading} error={nw.error} param="tree" compareLabel="Gain" deltaGood="up" valueLabel="Value" onInstrument={open} />
+            <ClosedToggle hidden={nw.data?.hidden_closed} show={showClosed} toggle={toggleClosed} noun="closed platforms and positions" /></Card>
         </Section>
       )}
 
       {!cl && !platform && (
         <Section title="Asset classes" note="XIRR uses every dated cash flow, so it is the true annualised return. Click a class to focus on it.">
-          <Card><div className="table-wrap"><ClassTable rows={classes.data?.rows || []} onRow={c => setQ({ class: c.key })} /></div></Card>
+          <Card><div className="table-wrap"><ClassTable rows={classes.data?.rows || []} onRow={c => setQ({ class: c.key })} /></div>
+            <ClosedToggle hidden={classes.data?.hidden_closed} show={showClosed} toggle={toggleClosed} noun="classes with nothing held" /></Card>
         </Section>
       )}
 
-      <HoldingsSection rows={rows} all={all} classList={classList} total={total} cl={cl} onClass={c => setQ({ class: c })} onOpen={open} />
+      <HoldingsSection rows={rows} closed={{ hidden: inst.data?.hidden_closed ?? 0, show: showClosed, toggle: toggleClosed }} all={all} classList={classList} total={total} cl={cl} onClass={c => setQ({ class: c })} onOpen={open} />
 
       <Section title="Platforms, gains and tax" id="tax">
         <div className="grid g-3">
           <Card title="By platform" note="Current value held per app. Click to filter.">
-            <BarList items={(plats.data?.rows || []).map(x => ({ key: x.key, label: x.label, value: x.value }))} selected={platform} onSelect={k => setQ({ platform: platform === k ? null : k })} />
+            <BarList items={(plats.data?.rows || []).map(x => ({ key: x.key, label: x.key === "unknown" ? "Unknown" : x.label, value: x.value }))} selected={platform} onSelect={k => setQ({ platform: platform === k ? null : k })} />
+            <ClosedToggle hidden={plats.data?.hidden_closed} show={showClosed} toggle={toggleClosed} noun="closed platforms" />
           </Card>
           <Gains />
           <TaxCard d={d} />
@@ -123,7 +133,7 @@ function ClassTable({ rows, onRow }: { rows: ReturnRow[]; onRow: (c: ReturnRow) 
 function holdingCols(total: number): Col<ReturnRow>[] {
   return [
     { key: "label", label: "Holding", render: r => <span className="cell-asset"><span className="sw" style={{ background: classColor(cls(r)) }} /><span className="name">{r.label}</span>{field(r, "stale") === true && <Pill kind="warn">stale price</Pill>}</span> },
-    { key: "platform", label: "Platform", sortValue: r => platformOf(r)?.label, render: r => <Pill>{platformOf(r)?.label || "—"}</Pill> },
+    { key: "platform", label: "Platform", sortValue: r => platformName(platformOf(r)) ?? "~", render: r => <Platform p={platformOf(r)} /> },
     { key: "units", label: "Units", num: true, extra: true, sortValue: r => num(r, "units"), render: r => UNITLESS.has(cls(r)) ? "—" : fnum(num(r, "units"), 3) },
     { key: "avg_cost", label: "Avg cost", num: true, extra: true, sortValue: r => num(r, "avg_cost"), render: r => UNITLESS.has(cls(r)) ? "—" : fnum(num(r, "avg_cost")) },
     { key: "price", label: "Price", num: true, extra: true, sortValue: r => num(r, "price"), render: r => fnum(num(r, "price")) },
@@ -142,7 +152,7 @@ function HoldingsTable({ rows, total, onRow, showExtra = false }: { rows: Return
   return <Table rows={rows} cols={holdingCols(total)} sortable sort="value" onRow={onRow} showExtra={showExtra} label="Holdings" rowKey={r => r.key} empty="Loading…" />;
 }
 
-function HoldingsSection({ rows, all, classList, total, cl, onClass, onOpen }: { rows: ReturnRow[]; all: ReturnRow[]; classList: string[]; total: number; cl: string | null; onClass: (c: string | null) => void; onOpen: (k: string) => void }) {
+function HoldingsSection({ rows, closed, all, classList, total, cl, onClass, onOpen }: { rows: ReturnRow[]; closed: { hidden: number; show: boolean; toggle: () => void }; all: ReturnRow[]; classList: string[]; total: number; cl: string | null; onClass: (c: string | null) => void; onOpen: (k: string) => void }) {
   const [more, setMore] = useState(false);
   return (
     <Section title="Holdings" note="FIFO cost basis. Click a column to sort, a row to see its lots and trades. * = under a year of history.">
@@ -151,7 +161,8 @@ function HoldingsSection({ rows, all, classList, total, cl, onClass, onOpen }: {
         {classList.filter(k => all.some(h => cls(h) === k)).map(k => <button key={k} className="chip" aria-pressed={cl === k} onClick={() => onClass(cl === k ? null : k)}><span className="sw" style={{ background: classColor(k) }} />{k}</button>)}
       </div>} title={`${rows.length} holding${rows.length === 1 ? "" : "s"}`}>
         <div className="table-wrap"><HoldingsTable rows={rows} total={total} onRow={h => onOpen(h.key)} showExtra={more} /></div>
-        <div className="card-foot"><button className="link" onClick={() => setMore(v => !v)} aria-pressed={more}>{more ? "Fewer columns" : "More columns: units, average cost, price, LT/ST gains"}</button></div>
+        <div className="card-foot"><button className="link" onClick={() => setMore(v => !v)} aria-pressed={more}>{more ? "Fewer columns" : "More columns: units, average cost, price, LT/ST gains"}</button>
+          <ClosedToggle hidden={closed.hidden} show={closed.show} toggle={closed.toggle} noun="sold-out holdings" /></div>
       </Card>
     </Section>
   );
@@ -197,7 +208,7 @@ function HoldingDrawer({ instrument, row, total, onClose }: { instrument: string
   const value = num(hr, "value"), gain = num(hr, "gain");
   return (
     <Drawer open={!!instrument} onClose={onClose} title={x?.label || row?.label || instrument || ""}
-      eyebrow={c ? <><span className="sw" style={{ background: classColor(c), marginRight: 6, verticalAlign: "-1px" }} />{c} · {refLabel(field(hr, "platform"))}</> : null}>
+      eyebrow={c ? <><span className="sw" style={{ background: classColor(c), marginRight: 6, verticalAlign: "-1px" }} />{c} · {platformName(field(hr, "platform")) ?? "Unknown platform"}</> : null}>
       {!x && !row ? <div className="empty">{h.error || "Loading…"}</div> : (
         <>
           <div className="hero-number" style={{ fontSize: 44, margin: "0 0 6px" }}>{inr(value)}</div>

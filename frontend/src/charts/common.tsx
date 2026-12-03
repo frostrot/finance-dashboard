@@ -41,3 +41,19 @@ export function niceMax(v: number) {
   const n = v / mag;
   return ([1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(s => s >= n) || 10) * mag;
 }
+
+/** Money axes never collapse: an all-zero or tiny domain gets a sane minimum (₹1k by default). */
+export function moneyMax(max: number, floor = 1000) {
+  return Number.isFinite(max) && max > floor ? max : floor;
+}
+/** Drop ticks whose formatted label repeats a previous one (e.g. ₹0.2k and ₹0.3k both shown as "₹0"). */
+export function uniqueTicks(ticks: number[], fmt: (v: number) => string) {
+  const seen = new Set<string>();
+  return ticks.filter(t => { const l = fmt(t); if (seen.has(l)) return false; seen.add(l); return true; });
+}
+/** A flat or empty series still gets a visible domain around its value. */
+export function padDomain(lo: number, hi: number): [number, number] {
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
+  if (hi - lo < Math.max(Math.abs(hi) * 0.01, 1e-9)) { const d = Math.max(Math.abs(hi) * 0.05, 1); return [lo - d, hi + d]; }
+  return [lo, hi];
+}
