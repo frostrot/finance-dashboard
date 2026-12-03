@@ -104,6 +104,12 @@ def _apply_exchange(con, doc, payload):
             f"""SELECT * FROM trade WHERE instrument_id=? AND type IN ({','.join('?' * len(typ))})
                 AND date BETWEEN date(?, '-1 day') AND date(?, '+1 day') ORDER BY id""", (iid, *typ, r["date"], r["date"]))]
         oq = sum(t["units"] for t in led)
+        plat = r.get("platform") or doc["platform"]
+        if plat:                                   # the confirmation names the broker: evidence for the platform
+            aid = E.platform_account(con, plat, r.get("cls"))
+            for t in led:
+                if t["account_id"] is None:
+                    con.execute("UPDATE trade SET account_id=? WHERE id=?", (aid, t["id"]))
         if abs(oq - r["units"]) < 1e-6:
             if any(abs((t["price"] or 0) - r["price"]) > 0.005 * r["price"] for t in led):
                 for t in led:

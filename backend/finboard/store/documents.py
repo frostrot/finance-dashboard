@@ -118,14 +118,18 @@ def expand(con, did):
                            VALUES('mf',?,?,?,?,?,?,?,?,?)""",
                         (r["date"], "Mutual Funds", r["asset"], r.get("platform"), r["direction"], r["units"], P(r.get("amount")), r.get("nav"), did))
     elif k == "cas_demat":
-        for r in p["rows"]:
+        from ..core.parsers import broker_name
+        named = {r.get("broker") or broker_name(r.get("source") or "") for r in p["rows"]} - {None}
+        only = next(iter(named)) if len(named) == 1 else None    # a statement naming one participant: rows that lost
+        for r in p["rows"]:                                       # the name (older imports) belong to it
             iid = None
             if r.get("asset"):
                 iid = E.find_instrument(con, r["asset"], r.get("isin"))
-            aid = E.platform_account(con, r["broker"], "Stocks") if r.get("broker") else None
+            broker = r.get("broker") or broker_name(r.get("source") or "") or only     # older rows kept the DP name in `source`
+            aid = E.platform_account(con, broker, "Stocks") if broker else None
             con.execute("""INSERT INTO holding_snapshot(document_id, account_id, instrument_id, instrument_hint, isin, as_of, units, scope)
                            VALUES(?,?,?,?,?,?,?,?)""",
-                        (did, aid, iid, r.get("name") or r.get("asset"), r.get("isin"), p["as_of"], r["units"], p.get("scope", "depository")))
+                        (did, aid, iid, r.get("asset") or r.get("name"), r.get("isin"), p["as_of"], r["units"], p.get("scope", "depository")))
     # exchange, tradebook, cas_mf, seed_sheet: applied to the trade ledger by resolve (store/authority.py, store/invest.py)
     return did
 

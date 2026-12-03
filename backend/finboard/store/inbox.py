@@ -67,13 +67,12 @@ def statement(con, text, meta, fname):
 def nse_trades(con, text, meta, fname):
     from collections import defaultdict
     from ..core.parsers import broker_name
-    from ..core.config import load_config
     from ..sources.statements import NSE_ROW
     rec = dt.datetime.fromisoformat(meta["received"]) if meta.get("received") else dt.datetime.now()
     m = re.search(r"for (\d{1,2}-[A-Z]{3}-\d{4})", meta.get("body", "") or "")
     day = (dt.datetime.strptime(m.group(1), "%d-%b-%Y").date() if m else rec.date()).isoformat()
     alias = SymbolMap(con).alias
-    broker = broker_name(text[:3000], meta.get("body", "") or "") or load_config().get("default_platform", {}).get("Stocks")
+    broker = broker_name(text[:3000], meta.get("body", "") or "")             # None when the document doesn't say
     groups = defaultdict(lambda: [0, 0.0])
     for r in NSE_ROW.finditer(text):
         g = groups[(alias.get(r.group("sym"), r.group("sym")), "sell" if r.group("side") == "S" else "buy")]
@@ -118,15 +117,16 @@ def cas(con, d, fname):
         smap, rows = SymbolMap(con), []
         asof = _iso(d["statement_period"]["to"])
         for acc in d["accounts"]:
-            broker = broker_name(acc.get("name") or "")
+            dp = " ".join(str(acc.get(k) or "") for k in ("name", "dp_name", "broker", "dp_id")).strip()
+            broker = broker_name(dp)
             for e in acc["equities"]:
                 name = smap.resolve(e["isin"], e.get("name") or "") if e["isin"].startswith("INE") else None
                 rows.append({"asset": name or e.get("symbol") or e.get("name") or e["isin"], "isin": e["isin"], "name": e.get("name") or "",
-                             "units": float(e["num_shares"]), "source": f"{d['file_type']} {acc['name']}", "broker": broker})
+                             "units": float(e["num_shares"]), "source": f"{d['file_type']} {acc.get('name') or dp}", "broker": broker})
             for mf in acc["mutual_funds"]:
                 iid = resolve_mf(con, mf.get("name") or mf["isin"], mf.get("amfi"), isin=mf.get("isin"))
                 rows.append({"asset": E.instrument_row(con, iid)["name"], "isin": mf.get("isin"), "units": float(mf["balance"]),
-                             "source": f"{d['file_type']} demat", "broker": broker})
+                             "source": f"{d['file_type']} {acc.get('name') or dp}", "broker": broker})
         documents.save(con, "cas_demat", fname, {"scope": "depository", "as_of": asof, "rows": rows}, asof, asof, file_name=fname)
         return {"holdings": len(rows)}
     return None

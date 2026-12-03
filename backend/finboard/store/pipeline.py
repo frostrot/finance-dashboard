@@ -161,7 +161,7 @@ def resolve(con):
             step("epf", lambda: invest.epf(con))
             step("confirmed_balances", lambda: invest.confirmed_balances(con))
             step("bank_rules", lambda: invest.bank_rules(con))
-            step("platforms", lambda: invest.platform_fallback(con))
+            step("platforms", lambda: invest.platform_evidence(con))
             step("links", lambda: links.build(con))
             step("price_factors", lambda: __import__("finboard.store.market", fromlist=["x"]).calibrate_feeds(con))
             out["sync"], since, changed = sync.apply(con)

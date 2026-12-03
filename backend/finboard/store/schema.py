@@ -345,6 +345,12 @@ CREATE TABLE IF NOT EXISTS price (
     PRIMARY KEY (instrument_id, date)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS fx (pair TEXT NOT NULL, date TEXT NOT NULL, rate REAL NOT NULL, PRIMARY KEY (pair, date)) WITHOUT ROWID;
+-- an instrument held at several depository participants: its units per broker per the latest statement (derived by
+-- resolve); v_holdings splits the ledger position by these shares
+CREATE TABLE IF NOT EXISTS platform_allocation (
+    instrument_id INTEGER NOT NULL REFERENCES instrument(id), account_id INTEGER NOT NULL REFERENCES account(id),
+    as_of TEXT NOT NULL, units REAL NOT NULL, PRIMARY KEY (instrument_id, account_id)
+);
 -- feed-to-fill calibration (derived by resolve): where every fill in a stretch differs from the feed by the same factor
 -- (a corporate action the feed does not undo: bonus, rights, demerger), the feed is scaled by it inside that stretch
 CREATE TABLE IF NOT EXISTS price_factor (
@@ -427,7 +433,13 @@ FROM price p JOIN instrument i ON i.id = p.instrument_id;
 
 DROP VIEW IF EXISTS v_holdings;
 CREATE VIEW v_holdings AS
-WITH pos AS (SELECT account_id, instrument_id, SUM(signed_units) units FROM v_trades GROUP BY account_id, instrument_id),
+WITH raw AS (SELECT account_id, instrument_id, SUM(signed_units) units FROM v_trades GROUP BY account_id, instrument_id),
+tot AS (SELECT instrument_id, SUM(units) units FROM raw GROUP BY instrument_id),
+share AS (SELECT instrument_id, account_id, units * 1.0 / SUM(units) OVER (PARTITION BY instrument_id) w FROM platform_allocation),
+pos AS (
+    SELECT * FROM raw WHERE instrument_id NOT IN (SELECT instrument_id FROM platform_allocation)
+    UNION ALL SELECT s.account_id, s.instrument_id, tot.units * s.w FROM share s JOIN tot ON tot.instrument_id = s.instrument_id
+),
 lp AS (SELECT instrument_id, MAX(date) d FROM price GROUP BY instrument_id)
 SELECT pos.account_id, a.key account_key, a.name platform, pos.instrument_id, i.key instrument_key, i.name instrument, i.asset_class,
        i.sub_class, ROUND(pos.units, 6) units, p.price last_price, lp.d price_date, i.liquid

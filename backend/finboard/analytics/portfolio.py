@@ -280,7 +280,6 @@ def compute(con=None, today=None):
     lots, realized, splits, flows, ppf_int, cls_of = replay(trades)
     pb = PriceBook(con)
     today = today or dt.date.today()
-    plat_default = c.get("default_platform", {})
     plat_trade = platforms_for(con, trades, c)
     names = {t["asset"]: t["name"] for t in trades}
     vals = defaultdict(list)
@@ -321,7 +320,7 @@ def compute(con=None, today=None):
         first_buy = min((l.date for l in ls), default=today)
         holdings.append({
             "key": a, "asset": names.get(a, a), "class": cls,
-            "platform": (plat_trade.get(a) or (plat_default.get(cls, "—"), None))[0],
+            "platform": (plat_trade.get(a) or ("Unknown", None))[0],     # evidence or config platforms only, never a default
             "platform_key": (plat_trade.get(a) or (None, None))[1],
             "units": units, "avg_cost": cost / units if units else 0, "price": px, "price_date": pdate,
             "invested": cost, "value": value, "gain": value - cost,

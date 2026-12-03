@@ -484,3 +484,26 @@ def test_config_comments_never_reach_code():
     c = strip_comments({"_comment": "x", "target_allocation": {"_comment": "e.g.", "Stocks": 0.5},
                         "bank_investments": [{"_comment": "only a comment"}, {"_c": 1, "pattern": "^X"}], "goals": {"fire": {}}})
     assert c == {"target_allocation": {"Stocks": 0.5}, "bank_investments": [{"pattern": "^X"}], "goals": {"fire": {}}}
+
+
+# ---------------------------------------------------------------- platforms come from evidence, never from a default
+def test_platform_from_depository_statement_split_and_unknown(con, monkeypatch):
+    from finboard.core import config
+    cfg = json.loads(config.CONFIG.read_text())
+    cfg.update({"default_platform": {"Stocks": "Some Default App", "Unlisted": "Some Default App"}, "platforms": {"DELTA": "Own Broker"}})
+    config.CONFIG.write_text(json.dumps(cfg))
+    seed(con, [("2026-01-05", "ALPHA", "Buy", 10, 100, "Stocks"), ("2026-01-05", "BETA", "Buy", 10, 100, "Stocks"),
+               ("2026-01-05", "GAMMA", "Buy", 10, 100, "Unlisted"), ("2026-01-05", "DELTA", "Buy", 10, 100, "Unlisted")])
+    documents.save(con, "cas_demat", "cas-feb", {"scope": "depository", "as_of": "2026-02-28", "rows": [
+        {"asset": "ALPHA", "isin": "INE000A01011", "units": 10, "source": "CDSL ZERODHA BROKING LIMITED", "broker": None},   # DP name only
+        {"asset": "BETA", "isin": "INE000B01011", "units": 6, "source": "CDSL ZERODHA BROKING LIMITED", "broker": "Zerodha"},
+        {"asset": "BETA", "isin": "INE000B01011", "units": 4, "source": "NSDL UPSTOX SECURITIES PVT LTD", "broker": None}]},
+        "2026-02-28", "2026-02-28")
+    out = pipeline.resolve(con)
+    plat = {r[0]: r[1] for r in con.execute("SELECT instrument, platform FROM v_trades")}
+    assert plat["ALPHA"] == "Zerodha"                    # the depository participant named in the statement
+    assert plat["DELTA"] == "Own Broker"                 # the person's own config statement
+    assert plat["GAMMA"] is None                         # no evidence: unknown, never the default
+    split = {r[0]: r[1] for r in con.execute("SELECT platform, units FROM v_holdings WHERE instrument='BETA'")}
+    assert split == {"Zerodha": 6.0, "Upstox": 4.0}      # held at two brokers: split by the statement's units
+    assert out["platforms"]["unknown"] == 1 and out["platforms"]["depository_split"] == 1

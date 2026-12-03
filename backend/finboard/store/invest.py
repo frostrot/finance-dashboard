@@ -7,7 +7,7 @@
   5. depository holdings                   (stocks corrected to the latest CDSL/NSDL statement)
   -- cash classification runs here (cash.classify needs these trades) --
   6. SIP inference from bank debits, 7. EPF, 8. confirmed balances (config), 9. bank-only investments (config)
-  10. platform fallback (config platforms/default_platform) for trades with no platform account
+  10. platform from evidence: depository statement, then config platforms; otherwise unknown (never a default)
 
 Every trade carries trade_source rows (which document line / message / evidence / txn made or changed it)."""
 import datetime as dt
@@ -29,10 +29,16 @@ def _source(con, raw_message_id=None, document_id=None, manual_entry_id=None, tx
     return ids.source(con, raw_message_id, document_id, line, manual_entry_id, txn_uid, rule)
 
 
+# names parsers give as `platform` that are registrars or message channels, not where a holding is kept
+NOT_A_PLATFORM = re.compile(r"^(kfintech|kfin|cams|rta|amc sms|camsonline)\b", re.I)
+
+
 def add(con, iid, date, typ, units, price, amount_p, origin, platform=None, estimated=0, note=None, role="created", **source):
     """New trade. uid = hash(origin, creating source key, instrument key, type): corrections by later documents
     (units, price, date) keep it."""
     cls, ikey = con.execute("SELECT asset_class, key FROM instrument WHERE id=?", (iid,)).fetchone()
+    if platform and NOT_A_PLATFORM.search(platform):
+        platform = None
     aid = E.platform_account(con, platform, cls) if platform else None
     sid, skey = _source(con, **source)
     u = ids.uid("trade", origin, skey, ikey, typ)
@@ -260,9 +266,18 @@ def _window_pass(con):
 
 
 # ---------------------------------------------------------------- 5. depository holdings
+def snapshot_instruments(con):
+    """Statement holdings whose instrument was first seen after the statement was stored get their id now."""
+    for h in con.execute("SELECT id, instrument_hint, isin FROM holding_snapshot WHERE instrument_id IS NULL").fetchall():
+        iid = E.find_instrument(con, h["instrument_hint"], h["isin"])
+        if iid:
+            con.execute("UPDATE holding_snapshot SET instrument_id=? WHERE id=?", (iid, h["id"]))
+
+
 def depository(con):
     """The depository statement is complete for its PAN: a stock whose ledger units differ at the statement date is
     corrected with one labelled adjustment at the statement-date close (exit/entry date unknown)."""
+    snapshot_instruments(con)
     latest = con.execute("SELECT MAX(as_of) FROM holding_snapshot WHERE scope='depository'").fetchone()[0]
     if not latest:
         return 0
@@ -329,7 +344,7 @@ def infer_sip(con):
 
     def plat(merchant, iid=None):
         b = parsers.broker_name(merchant or "")
-        return parsers.MF_PLATFORM.get(b, b) if b else fund_plat.get(iid) or E.cfg().get("default_platform", {}).get("Mutual Funds") or "Mutual funds"
+        return parsers.MF_PLATFORM.get(b, b) if b else fund_plat.get(iid)        # evidence only: the payee, or the fund's platform
     failed = [dict(r) for r in con.execute("SELECT date, amount_p FROM mf_failed ORDER BY id")]
     used_f, explained, pool, added = set(), set(), [], 0
 
@@ -429,8 +444,8 @@ def epf(con):
 
 # ---------------------------------------------------------------- 8. confirmed balances (config)
 def _effective_platform(c):
-    plat_cfg, plat_def = c.get("platforms", {}), c.get("default_platform", {})
-    return lambda name, cls, acct: acct or plat_cfg.get(name) or plat_def.get(cls)
+    plat_cfg = c.get("platforms", {})
+    return lambda name, cls, acct: acct or plat_cfg.get(name)
 
 
 def confirmed_balances(con):
@@ -480,14 +495,49 @@ def bank_rules(con):
     return n
 
 
-# ---------------------------------------------------------------- 10. platform fallback
-def platform_fallback(con):
+# ---------------------------------------------------------------- 10. platform from evidence
+def platform_evidence(con):
+    """Where a trade's holding is kept, from evidence only (never from a default):
+      1. the trade's own document or message (tradebook, contract note, broker mail): already on the trade
+      2. the depository statement: an instrument held at exactly one depository participant takes that broker; one
+         held at several is allocated per broker by the statement's units (platform_allocation, used by v_holdings)
+      3. config.json "platforms": {instrument name: platform}, the person's own statement
+      4. otherwise unknown (account NULL; the API shows "Unknown")"""
     c = E.cfg()
-    plat_cfg, plat_def = c.get("platforms", {}), c.get("default_platform", {})
-    n = 0
-    for r in con.execute("SELECT t.id, i.name, i.asset_class FROM trade t JOIN instrument i ON i.id=t.instrument_id WHERE t.account_id IS NULL").fetchall():
-        p = plat_cfg.get(r["name"]) or plat_def.get(r["asset_class"])
-        if p and not str(p).startswith("_"):
-            con.execute("UPDATE trade SET account_id=? WHERE id=?", (E.platform_account(con, p, r["asset_class"]), r["id"]))
-            n += 1
-    return n
+    plat_cfg = {k: v for k, v in (c.get("platforms") or {}).items() if not k.startswith("_")}
+    stats = {"document": con.execute("SELECT COUNT(*) FROM trade WHERE account_id IS NOT NULL").fetchone()[0],
+             "depository": 0, "depository_split": 0, "config": 0, "unknown": 0}
+    con.execute("DELETE FROM platform_allocation")
+    brokers = {}
+    for r in con.execute("""SELECT instrument_id, account_id, as_of, SUM(units) units FROM holding_snapshot
+                            WHERE scope='depository' AND instrument_id IS NOT NULL AND account_id IS NOT NULL
+                            GROUP BY instrument_id, account_id, as_of ORDER BY as_of"""):
+        brokers.setdefault(r["instrument_id"], {}).setdefault(r["account_id"], []).append((r["as_of"], r["units"]))
+    for iid, by in brokers.items():
+        if len(by) > 1:
+            latest = max(d for v in by.values() for d, _ in v)
+            for aid, v in by.items():
+                u = sum(units for d, units in v if d == latest)
+                if u > 0:
+                    con.execute("INSERT INTO platform_allocation(instrument_id, account_id, as_of, units) VALUES(?,?,?,?)",
+                                (iid, aid, latest, u))
+    for r in con.execute("""SELECT t.id, t.instrument_id, i.name, i.asset_class FROM trade t JOIN instrument i ON i.id=t.instrument_id
+                            WHERE t.account_id IS NULL ORDER BY t.id""").fetchall():
+        by = brokers.get(r["instrument_id"], {})
+        if len(by) == 1:
+            aid = next(iter(by))
+            if r["asset_class"] == "Mutual Funds":       # a broker's MF product has its own name (parsers.MF_PLATFORM)
+                from ..core.parsers import MF_PLATFORM
+                name = con.execute("SELECT name FROM account WHERE id=?", (aid,)).fetchone()[0]
+                if name in MF_PLATFORM:
+                    aid = E.platform_account(con, MF_PLATFORM[name], "Mutual Funds")
+            con.execute("UPDATE trade SET account_id=? WHERE id=?", (aid, r["id"]))
+            stats["depository"] += 1
+        elif len(by) > 1:
+            stats["depository_split"] += 1
+        elif plat_cfg.get(r["name"]):
+            con.execute("UPDATE trade SET account_id=? WHERE id=?", (E.platform_account(con, plat_cfg[r["name"]], r["asset_class"]), r["id"]))
+            stats["config"] += 1
+        else:
+            stats["unknown"] += 1
+    return stats
