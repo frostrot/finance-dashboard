@@ -21,6 +21,9 @@ given below (`→ Model`). All examples use synthetic values.
 | Errors | `{"error": "..."}` with **400** (bad parameter), **404** (unknown id/route), **410** (`/api/all` on a v3 database), **503** (schema incomplete: `{"error":"schema unavailable","missing":["v_ledger.amount_p", ...],"hint":"..."}`). In the 503 case the UI shows an explicit "unavailable" state, never zeros |
 | Database | Every endpoint except `/api/health` and `/api/all` needs the schema-v3 views (docs/SCHEMA.md). Their columns are checked on every request against `analytics/store.py` `REQUIRED` |
 | Freshness | Poll `/api/version` every 5-10 s and refetch views only when `ledger_version` changes (RULINGS C4) |
+| Closed items | `/api/networth`, `/api/investments`, `/api/accounts` and `/api/liabilities` leave out accounts, cards, platforms, classes and closed positions whose value is within ₹1 of zero with nothing open, and return `hidden_closed: N`; `include_closed=1` shows them. History, activity, realised gains and every XIRR keep their flows |
+| Unknown platform | a holding with no evidence of where it is held has platform `{key: "unknown", label: "Unknown"}` (never a guessed broker) |
+| Targets and budgets | appear only when configured: `Allocation.has_targets` false means show the actual mix only (no ticks, drift, rebalancing or attention); `TreeNode.budget` is null without `monthly_budget`; `this_month.avg_spend` is "your usual" (mean of the last 3 complete months, `avg_basis`) |
 | Household | Every endpoint accepts `include_family=1`. By default, accounts not included in my finances (owner `family` while config `household` is false) are left out of net worth, cash flow and lists |
 
 ### Conventions
@@ -119,7 +122,8 @@ The maximum number of children per node (default 8; 1-100). Keys after the top N
 Metric ids: `net_worth`, `savings_rate_month`, `savings_rate_12m`, `burn`, `essential_burn`, `liquid_assets`,
 `runway_months`, `emergency_cover` (has `status`: good, warning or critical against the configured target months),
 `investable_surplus`, `invested_share_12m`, `committed_monthly`, `card_outstanding`, `categorised_share`, `xirr`.
-Each metric carries its `formula` and `inputs`, so the UI can explain any number. Attention kinds: `card_due`,
+Each metric carries its `formula` and `inputs`, so the UI can explain any number. On a first run (no ledger rows and no trades) attention holds only setup steps instead: `setup_mail`, `setup_sms`,
+`setup_cas`, `setup_bank_statement`, each explaining itself and linking to `/health`. Otherwise attention kinds: `card_due`,
 `stale_balance`, `allocation`, `sip`, `income_late`, `price_change`, `unusual`, `emergency_fund`, `categorise`,
 `data_gap`, `stale_price`. Each has a `link` the UI can route to.
 
@@ -145,7 +149,8 @@ materialised `networth_daily` table; `materialized: false` means resolve hasn't 
 
 `series` is one `MonthRow` per month: `income, gross_spend, refunds, received_back, family_in, spend (net), essential_spend, savings,
 savings_rate, invested, redeemed, net_invested, payroll_invested, unallocated, txn_count, status, gaps`. `status` is
-`complete | partial | gaps | missing`; `gaps` lists the accounts (`Ref`) with no rows that month. Draw partial and
+`complete | partial | gaps | missing | before_data`; `gaps` lists the accounts (`Ref`) with no rows that month;
+`before_data` marks months before the ledger's first row (a new install), which have nothing missing. Draw partial and
 gap months hatched (DESIGN.md). `totals` sums the window; `compare.totals` covers the comparison window; `split` is a
 month × key matrix of gross spend: `{ by, keys: [Ref], rows: [{ month, values: {key: rupees} }] }`. With
 transaction filters, `invested`/`redeemed` still come from the trade ledger (`note` says so).
@@ -202,7 +207,9 @@ alternatives.
 | `/api/review/uncategorised` | `period`, `top` | `Review`: merchants behind spend with no real category, biggest first, with `share_of_spend`, `cumulative_share_of_unclassified` and a `suggested_rule` for config.json `category_rules` |
 
 ### Goals
-`/api/goals/fire` → `FireGoal` (404 when config `analytics.goals.fire.monthly_passive_income` is not set).
+`/api/goals/fire` → `FireGoal` (`configured: true`), or, when config `analytics.goals.fire.monthly_passive_income` is not
+set, `FireGoalSetup` `{configured: false, setup: {config_path, snippet, explanation}}` (200, so an unconfigured goal is
+not an error).
 Fields: `monthly_passive_income` (today's ₹), `swr`, `inflation`, `real_return`, `target_corpus_today` (12 × monthly
 ÷ SWR; ₹5 L/month at 3.5 % = ₹17.14 Cr), `target_corpus_future` (at the FI date), `investable_now` with
 `breakdown.included[] {key, label, value, locked}` (EPF/PPF/NPS flagged locked; included unless `include_locked` is
@@ -225,6 +232,22 @@ ledger_version, poll: "/api/version"}`.
 - config.json is written atomically, after a timestamped backup in `data/backups/`.
 - The resolve that re-applies categories runs asynchronously (state `resolve_requested`, picked up by the watcher
   under the pipeline lock). Poll `/api/version` until `ledger_version` changes.
+
+### First-run setup (no CLI)
+Works before any job has created the database. Writes use the same guard as every POST (JSON, same Origin).
+| endpoint | body | → model |
+|---|---|---|
+| `GET /api/setup` | | `SetupState {first_run, steps[{key: welcome\|gmail\|identity\|sms\|profile\|statements\|sync, done, optional}], gmail{connected, addresses, last_error}, identity{pan, name, dob, pran: presence booleans}, sms{forwarding_seen, full_disk_access, python_path, last_checked}, profile{self_names, employer, family_accounts, fire_monthly_income}, statements[{key, label, why, link, fields[{label, value}], requested, received}], sync{state: idle\|running\|done\|error, phase, progress 0..1, messages, transactions, started_at, error}}` |
+| `POST /api/setup/gmail` | `{address, app_password}` | `SetupGmailResult {ok, address, error}`: tests the IMAP login first (at most 5 tests per 10 min, else 429), then stores the app password in the Keychain and sets `gmail.user` |
+| `POST /api/setup/identity` | `{pan?, name?, dob?, pran?}` | `SetupIdentityResult {ok, stored[], error}`: validated (PAN format, DOB as DD-MM-YYYY, 12-digit PRAN), stored in the Keychain |
+| `POST /api/setup/sms/check` | `{}` | `SmsState`: live re-check of the server process's access to the Messages database |
+| `POST /api/setup/profile` | `{self_names?, employer?, family_accounts?, fire_monthly_income?}` | `SetupOk`: writes `self_patterns`, a Salary rule, `accounts.owners`, the FIRE goal |
+| `POST /api/setup/statements` | `{key, requested}` | `SetupOk`: remembers that a statement was requested |
+| `POST /api/setup/sync` | `{}` | `SetupOk`: starts the first sync in the background (one at a time); progress in `GET /api/setup` |
+
+Secrets go to the Keychain through `security -i` with the command on stdin: never in process arguments, logs or
+responses. Presence checks never read a secret back. config.json writes are atomic with a backup. Invalid input is
+400, before any network or Keychain call.
 
 ### Legacy (temporary)
 `/api/all` serves the legacy UI's payload from the v2 analytics on a **v2** database only (410 on v3). It will be

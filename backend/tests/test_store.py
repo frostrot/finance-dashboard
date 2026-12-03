@@ -507,3 +507,16 @@ def test_platform_from_depository_statement_split_and_unknown(con, monkeypatch):
     split = {r[0]: r[1] for r in con.execute("SELECT platform, units FROM v_holdings WHERE instrument='BETA'")}
     assert split == {"Zerodha": 6.0, "Upstox": 4.0}      # held at two brokers: split by the statement's units
     assert out["platforms"]["unknown"] == 1 and out["platforms"]["depository_split"] == 1
+
+
+def test_share_bought_after_statement_goes_to_the_only_demat(con):
+    seed(con, [("2026-01-05", "ALPHA", "Buy", 10, 100, "Stocks"), ("2026-03-09", "OMEGA", "Buy", 5, 200, "Stocks"),
+               ("2026-03-09", "SIGMA", "Buy", 5, 200, "Unlisted")])
+    documents.save(con, "cas_demat", "cas-feb", {"scope": "depository", "as_of": "2026-02-28", "rows": [
+        {"asset": "ALPHA", "isin": "INE000A01011", "units": 10, "source": "NSDL UPSTOX SECURITIES PVT LTD", "broker": "Upstox"}]},
+        "2026-02-28", "2026-02-28")
+    out = pipeline.resolve(con)
+    plat = {r[0]: r[1] for r in con.execute("SELECT instrument, platform FROM v_trades")}
+    assert plat["OMEGA"] == "Upstox"                     # listed shares live in a demat; the person has exactly one
+    assert plat["SIGMA"] is None                         # unlisted shares need not be in demat: still unknown
+    assert out["platforms"]["depository_only_demat"] == 1

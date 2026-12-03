@@ -289,3 +289,13 @@ def test_mf_content_router_is_linear_on_long_mails():
     assert not MF_TXN.search(long_mail)
     assert time.perf_counter() - t < 0.05
     assert MF_TXN.search("Units allotted in Folio 123 under scheme EXAMPLE FUND at NAV 10")
+
+
+@pytest.mark.parametrize("text,amount", [
+    ("Fee Reversed! Annual Fee waiver of Rs.499.00 on your ACME Bank Credit Card is reversed on 03-12-2026", 499.0),
+    ("Fee Reversed! IGST Reversal of Rs.89.82 on your ACME Bank Credit Card is reversed on 03-12-2026", 89.82),
+    ("Late payment fee reversal of INR 750.00 on your Credit Card XX1234 has been processed. Reversed amount credited.", 750.0),
+])
+def test_card_fee_reversal_sms_is_a_credit(text, amount):
+    r = parse_alert("alerts@kotak.com", "", text, NOW)[0]
+    assert (r["kind"], r["direction"], r["account_type"], r["amount"]) == ("txn", "credit", "card", amount)

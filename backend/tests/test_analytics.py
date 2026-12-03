@@ -569,3 +569,33 @@ def test_savings_rate_blank_without_real_income(con, s):
             assert x["savings_rate"] > -10                       # never the -6000x blow-up
     fake = [dict(x) for x in series]
     assert any(x["savings_rate"] is not None for x in series)
+
+
+
+def test_months_before_the_ledger_are_before_data_not_missing(con):
+    from finboard.analytics import cashflow
+    early = months_ago(20, 1).strftime("%Y-%m")
+    st = cashflow.completeness(con, [early, months_ago(GAP, 1).strftime("%Y-%m")], TODAY)
+    assert st[early]["status"] == "before_data" and st[months_ago(GAP, 1).strftime("%Y-%m")]["status"] == "missing"
+
+
+def test_no_allocation_drift_before_anything_is_invested():
+    from finboard.analytics import investments
+    p = {"investments": 0, "allocation": [{"class": "Mutual Funds", "value": 0, "pct": 0, "target": 0.6},
+                                          {"class": "Cash", "value": 1000, "pct": 1.0, "target": 0.4}]}
+    a = investments.allocation(p, {"rebalance_band": 0.05})
+    assert all(r["drift"] is None and not r["off_target"] for r in a["rows"])
+
+
+def test_sip_instalments_recorded_as_buys(monkeypatch):
+    """Statements and order mails record instalments as plain buys; recurring same-amount buys are the SIP, a one-off
+    lump sum is not, and the SIP stays active."""
+    from finboard.analytics import investments, portfolio
+    t = lambda d, typ, amt: {"asset": "FUND", "name": "Example Fund", "asset_class": "Mutual Funds", "date": d,
+                             "type": typ, "amount_p": amt, "platform": "Example Broker", "platform_key": "platform:example broker"}
+    trades = [t(months_ago(i, 5).isoformat(), "SIP", 1_000_000) for i in (6, 5, 4)] + \
+             [t(months_ago(i, 5).isoformat(), "Buy", 1_000_000 - 37) for i in (3, 2, 1)] + \
+             [t(months_ago(1, 9).isoformat(), "Buy", 5_000_000)]
+    monkeypatch.setattr(portfolio, "load_trades", lambda con: trades)
+    row = investments.sips(None, today=TODAY)["rows"][0]
+    assert row["status"] == "active" and row["last"] == months_ago(1, 5).isoformat() and row["count"] == 6

@@ -13,7 +13,7 @@ from ..analytics import cashflow, frame, goals, hierarchy, investments, portfoli
 from ..analytics.accounts import accounts, liabilities
 from ..analytics.periods import add_months, month_keys, resolve as resolve_period
 from ..analytics.taxonomy import RAIL_LABELS, Taxonomy, settings as load_settings
-from . import rules, schemas
+from . import rules, schemas, setup
 from ..core.config import ROOT, load_config
 
 app = Flask(__name__, static_folder=None)
@@ -51,7 +51,8 @@ def schema_version(con):
 
 
 # Endpoints that work before the schema exists.
-SCHEMA_FREE = {"/api/health"}
+SCHEMA_FREE = {"/api/health", "/api/setup", "/api/setup/gmail", "/api/setup/identity", "/api/setup/sms/check",
+               "/api/setup/profile", "/api/setup/statements", "/api/setup/sync"}
 
 
 @app.before_request
@@ -126,6 +127,7 @@ class Ctx:
         self.tax = Taxonomy(self.s)
         self.t = today()
         self.fam = request.args.get("include_family") in ("1", "true")
+        self.closed = request.args.get("include_closed") in ("1", "true")      # show zero-value, closed items
 
     def rows(self, start=None, end=None):
         return frame.load(self.con, self.tax, start, end, self.fam)
@@ -261,7 +263,9 @@ def api_overview():
         "allocation": [{k: r[k] for k in ("class", "value", "pct", "target", "drift")} for r in alloc["rows"]],
         "movers": summary.movers(rows, c.t),
         "upcoming": recurring.upcoming(streams, c.t, 14),
-        "attention": summary.attention(p, alloc, liab, sip, streams, series, summary.unusual(rows, c.t), metrics, accts, c.t),
+        "attention": (summary.setup(store.feed_state(c.con), [d["kind"] for d in store.health(c.con)["documents"]])
+                      if first_run(c) else
+                      summary.attention(p, alloc, liab, sip, streams, series, summary.unusual(rows, c.t), metrics, accts, c.t)),
         "insights": p["insights"],
     })
 
@@ -271,7 +275,7 @@ def api_overview():
 def api_networth():
     c = Ctx()
     p = get_portfolio(c.con)
-    return respond("NetworthTree", investments.networth_tree(c.con, p, c.accounts(), c.s, history_points(c), c.t))
+    return respond("NetworthTree", investments.networth_tree(c.con, p, c.accounts(), c.s, history_points(c), c.t, c.closed))
 
 
 def history_points(c, since="0000", step="week"):
@@ -401,7 +405,7 @@ def api_txn(txn_id):
 @app.get("/api/investments")
 def api_investments():
     c = Ctx()
-    return respond("Returns", investments.returns(c.con, get_portfolio(c.con), request.args.get("group_by", "class"), c.t))
+    return respond("Returns", investments.returns(c.con, get_portfolio(c.con), request.args.get("group_by", "class"), c.t, c.closed))
 
 
 @app.get("/api/investments/holding")
@@ -444,16 +448,26 @@ def api_tax():
 
 
 # ---------------------------------------------------------------- recurring, accounts, liabilities, review
+def first_run(c):
+    """No ledger rows and no trades yet: a fresh install."""
+    return store.txn_span(c.con)[2] == 0 and not store.trades(c.con, limit=1, include_family=True)
+
+
 @app.get("/api/goals/fire")
 def api_goal_fire():
-    """FIRE goal from config analytics.goals.fire (404 when no goal is configured). Formulas: analytics/goals.py."""
+    """FIRE goal from config analytics.goals.fire. Without one: {"configured": false, "setup": {...}} with the config
+    snippet to add (200, so an unconfigured goal is not an error). Formulas: analytics/goals.py."""
     c = Ctx()
     start = add_months(c.t.replace(day=1), -13)
     series = cashflow.monthly(c.con, c.rows(start, c.t), c.s, start, c.t, c.t, c.fam)
     g = goals.fire(get_portfolio(c.con), c.accounts(), series, (c.s.get("goals") or {}).get("fire"), c.t)
     if g is None:
-        return jsonify({"error": "no FIRE goal configured (config analytics.goals.fire.monthly_passive_income)"}), 404
-    return respond("FireGoal", g)
+        return respond("FireGoalSetup", {"configured": False, "setup": {
+            "config_path": "analytics.goals.fire",
+            "snippet": {"analytics": {"goals": {"fire": {"monthly_passive_income": 100000}}}},
+            "explanation": "Add the monthly passive income you want, in today's rupees, to config.json. Optional: swr, "
+                           "inflation, real_return, exclude_classes, include_locked, target_year (or birth_year + target_age)."}})
+    return respond("FireGoal", {"configured": True, **g})
 
 
 @app.post("/api/rules/category")
@@ -466,6 +480,64 @@ def api_rule_category():
         return jsonify({"error": str(e)}), 400
     _cache.clear()
     return respond("RuleResult", out)
+
+
+# ---------------------------------------------------------------- first-run setup (api/setup.py)
+def setup_connect():
+    """The setup wizard runs before any job has created the database: open it through the store, which creates the
+    schema when missing."""
+    con = connect()
+    if store.missing(con):
+        from ..store.pipeline import connect as store_connect, db_path
+        con = store_connect(db_path())
+    return con
+
+
+def _setup_call(fn, model):
+    try:
+        out = fn(setup_connect(), request.get_json(silent=True))
+    except setup.RateLimited as e:
+        return jsonify({"error": str(e)}), 429
+    except setup.SetupError as e:
+        return jsonify({"error": str(e)}), 400
+    _cache.clear()
+    return respond(model, out)
+
+
+@app.get("/api/setup")
+def api_setup():
+    return respond("SetupState", setup.setup_state(setup_connect()))
+
+
+@app.post("/api/setup/gmail")
+def api_setup_gmail():
+    return _setup_call(setup.connect_gmail, "SetupGmailResult")
+
+
+@app.post("/api/setup/identity")
+def api_setup_identity():
+    return _setup_call(setup.store_identity, "SetupIdentityResult")
+
+
+@app.post("/api/setup/sms/check")
+def api_setup_sms():
+    return respond("SmsState", setup.sms_state(setup_connect()))
+
+
+@app.post("/api/setup/profile")
+def api_setup_profile():
+    return _setup_call(setup.save_profile, "SetupOk")
+
+
+@app.post("/api/setup/statements")
+def api_setup_statements():
+    return _setup_call(setup.mark_statement, "SetupOk")
+
+
+@app.post("/api/setup/sync")
+def api_setup_sync():
+    from ..store.pipeline import db_path
+    return _setup_call(lambda con, body: setup.start_sync(con, db_path()), "SetupOk")
 
 
 @app.get("/api/recurring")
@@ -485,7 +557,8 @@ def api_recurring():
 def api_accounts():
     c = Ctx()
     accts = c.accounts()
-    return respond("Accounts", {"accounts": accts, "totals": {
+    shown = accts if c.closed else [a for a in accts if not investments.is_closed(a["balance"])]
+    return respond("Accounts", {"accounts": shown, "hidden_closed": len(accts) - len(shown), "totals": {
         "cash": sum(a["balance"] for a in accts if a["account_type"] == "bank"),
         "cash_stale": sum(a["balance"] for a in accts if a["account_type"] == "bank" and a["stale"]),
         "card_outstanding": sum(a["balance"] for a in accts if a["account_type"] == "card"),
@@ -496,7 +569,7 @@ def api_accounts():
 def api_liabilities():
     c = Ctx()
     streams, _ = c.streams()
-    return respond("Liabilities", liabilities(c.con, c.s, streams, c.t, c.fam))
+    return respond("Liabilities", liabilities(c.con, c.s, streams, c.t, c.fam, c.closed))
 
 
 @app.get("/api/review/uncategorised")

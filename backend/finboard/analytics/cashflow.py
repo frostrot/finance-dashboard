@@ -21,6 +21,7 @@ Kinds card_payment, transfer, investment (bank side) and redemption never enter 
 
 Month status (RULINGS C7), from per-account coverage (v_month_coverage):
   partial   the current month
+  before_data  before the ledger's first row (a new install): nothing to flag
   missing   no account has a row
   gaps      a regular source account (see completeness) has no row and no statement covering it; `gaps` lists them
   complete  otherwise
@@ -73,6 +74,7 @@ def completeness(con, keys, today, include_family=False):
         if c["statement_covered"]:
             covered[c["account_key"]].add(c["month"])
     cur = today.strftime("%Y-%m")
+    first = min((m for months in acct.values() for m in months), default=None)   # the ledger's first month
     rows_by = defaultdict(int)
     gaps = defaultdict(list)
     for k, months in acct.items():
@@ -87,7 +89,12 @@ def completeness(con, keys, today, include_family=False):
                 gaps[m].append({"key": k, "label": label[k]})
     out = {}
     for k in keys:
-        st = "partial" if k == cur else "missing" if rows_by.get(k, 0) == 0 else "gaps" if gaps.get(k) else "complete"
+        if k == cur:
+            st = "partial"
+        elif first is None or k < first:
+            st = "before_data"                       # before any account's first row: nothing is missing yet
+        else:
+            st = "missing" if rows_by.get(k, 0) == 0 else "gaps" if gaps.get(k) else "complete"
         out[k] = {"status": st, "gaps": gaps.get(k, [])}
     return out
 

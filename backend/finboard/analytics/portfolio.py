@@ -17,6 +17,7 @@ from . import store
 
 D = dt.date.fromisoformat
 VALUED = {"EPF", "NPS", "PPF"}
+UNKNOWN_PLATFORM = ("Unknown", "unknown")          # (label, key) when no evidence says where a holding is
 
 
 def cfg():
@@ -254,6 +255,12 @@ def valued_holding(asset, cls, trades_a, interest, vals, today, c):
     return value, cost, v["as_of"][:10]
 
 
+def platform_of(plat, asset):
+    """(label, key) for a holding: the evidence-based platform, or UNKNOWN_PLATFORM."""
+    pl = plat.get(asset)
+    return (pl[0], pl[1]) if pl and pl[0] else UNKNOWN_PLATFORM
+
+
 def platforms_for(con, trades, c):
     """instrument key -> (platform label, platform key). Config `platforms` (keyed by instrument key or display name)
     beats the depository statement, which beats the account of the instrument's latest trade."""
@@ -263,12 +270,17 @@ def platforms_for(con, trades, c):
         by_name[t["name"]] = t["asset"]
         if t.get("platform"):
             out[t["asset"]] = (t["platform"], t.get("platform_key"))
+    keys = {t["platform"].lower(): t["platform_key"] for t in trades if t.get("platform") and t.get("platform_key")}
+    key_of = lambda label: keys.get(label.lower()) or f"platform:{label.lower()}"   # one key per platform name
+    from ..core.parsers import MF_PLATFORM
+    mf = {t["asset"] for t in trades if t.get("asset_class") == "Mutual Funds"}
     for r in store.reconciliation(con):
         if r.get("platform"):
-            out[r["instrument_key"]] = (r["platform"], None)
+            pl = MF_PLATFORM.get(r["platform"], r["platform"]) if r["instrument_key"] in mf else r["platform"]
+            out[r["instrument_key"]] = (pl, key_of(pl))       # a broker's MF product keeps its own name (Coin)
     for k, v in c.get("platforms", {}).items():
         if not k.startswith("_"):
-            out[by_name.get(k, k)] = (v, None)
+            out[by_name.get(k, k)] = (v, key_of(v))
     return out
 
 
@@ -320,8 +332,8 @@ def compute(con=None, today=None):
         first_buy = min((l.date for l in ls), default=today)
         holdings.append({
             "key": a, "asset": names.get(a, a), "class": cls,
-            "platform": (plat_trade.get(a) or ("Unknown", None))[0],     # evidence or config platforms only, never a default
-            "platform_key": (plat_trade.get(a) or (None, None))[1],
+            # platform only from evidence (trades' accounts, statements, config); never guessed (UNKNOWN otherwise)
+            "platform": platform_of(plat_trade, a)[0], "platform_key": platform_of(plat_trade, a)[1],
             "units": units, "avg_cost": cost / units if units else 0, "price": px, "price_date": pdate,
             "invested": cost, "value": value, "gain": value - cost,
             "gain_pct": (value - cost) / cost if cost else None,
@@ -401,7 +413,8 @@ def compute(con=None, today=None):
     alloc = {x["class"]: x["value"] for x in classes}
     if cash_total:
         alloc["Cash"] = cash_total
-    tgt = c.get("target_allocation", {})
+    tgt = {k: v for k, v in (c.get("target_allocation") or {}).items()          # skip "_comment" and other notes
+           if not k.startswith("_") and isinstance(v, (int, float))}
     total_alloc = sum(alloc.values()) or 1
     allocation = [{"class": k, "value": v, "pct": v / total_alloc, "target": tgt.get(k)} for k, v in alloc.items()]
     for k, t in tgt.items():

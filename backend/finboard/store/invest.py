@@ -500,7 +500,8 @@ def platform_evidence(con):
     """Where a trade's holding is kept, from evidence only (never from a default):
       1. the trade's own document or message (tradebook, contract note, broker mail): already on the trade
       2. the depository statement: an instrument held at exactly one depository participant takes that broker; one
-         held at several is allocated per broker by the statement's units (platform_allocation, used by v_holdings)
+         held at several is allocated per broker by the statement's units (platform_allocation, used by v_holdings); a listed share with no statement row
+         (bought after the latest one) takes the broker when every depository statement names exactly one demat
       3. config.json "platforms": {instrument name: platform}, the person's own statement
       4. otherwise unknown (account NULL; the API shows "Unknown")"""
     c = E.cfg()
@@ -521,6 +522,9 @@ def platform_evidence(con):
                 if u > 0:
                     con.execute("INSERT INTO platform_allocation(instrument_id, account_id, as_of, units) VALUES(?,?,?,?)",
                                 (iid, aid, latest, u))
+    demat = [r[0] for r in con.execute("""SELECT DISTINCT h.account_id FROM holding_snapshot h JOIN instrument i ON i.id=h.instrument_id
+                                          WHERE h.scope='depository' AND h.account_id IS NOT NULL AND i.asset_class='Stocks'""")]
+    stats["depository_only_demat"] = 0
     for r in con.execute("""SELECT t.id, t.instrument_id, i.name, i.asset_class FROM trade t JOIN instrument i ON i.id=t.instrument_id
                             WHERE t.account_id IS NULL ORDER BY t.id""").fetchall():
         by = brokers.get(r["instrument_id"], {})
@@ -535,6 +539,11 @@ def platform_evidence(con):
             stats["depository"] += 1
         elif len(by) > 1:
             stats["depository_split"] += 1
+        elif r["asset_class"] == "Stocks" and len(demat) == 1:
+            # listed Indian shares can only be held in a demat account; when every depository statement names one
+            # broker, a share bought after the latest statement is held there too
+            con.execute("UPDATE trade SET account_id=? WHERE id=?", (demat[0], r["id"]))
+            stats["depository_only_demat"] += 1
         elif plat_cfg.get(r["name"]):
             con.execute("UPDATE trade SET account_id=? WHERE id=?", (E.platform_account(con, plat_cfg[r["name"]], r["asset_class"]), r["id"]))
             stats["config"] += 1

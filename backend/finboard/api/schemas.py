@@ -91,7 +91,7 @@ class MetaAccount(M):
 class MonthStatus(M):
     month: str
     rows: Optional[int] = None
-    status: Literal["complete", "partial", "gaps", "missing"]
+    status: Literal["complete", "partial", "gaps", "missing", "before_data"]
     gaps: List[Ref]
 
 
@@ -126,7 +126,7 @@ class MonthRow(M):
     payroll_invested: Num
     unallocated: Num
     txn_count: int
-    status: Literal["complete", "partial", "gaps", "missing"]
+    status: Literal["complete", "partial", "gaps", "missing", "before_data"]
     gaps: List[Ref]
 
 
@@ -300,7 +300,8 @@ class ThisMonth(M):
     income: Num
     invested: Num
     projected_spend: Num
-    avg_spend: OptNum
+    avg_spend: OptNum                              # "vs your usual" (budgets appear only when configured)
+    avg_basis: Optional[str]
     days_elapsed: int
     days_in_month: int
 
@@ -381,6 +382,7 @@ class NetworthNode(Perf):
 
 
 class NetworthTree(NetworthNode):
+    hidden_closed: int                             # zero-value closed items left out (include_closed=1 shows them)
     assets: Num
     liabilities: Num
     investments: Num
@@ -416,6 +418,7 @@ class ReturnRow(Perf):
 class Returns(M):
     group_by: Literal["class", "platform", "instrument"]
     rows: List[ReturnRow]
+    hidden_closed: int
     total: Dict[str, Any]
 
 
@@ -540,6 +543,7 @@ class Allocation(M):
     band: Num
     rows: List[AllocationRow]
     targets_sum: Num
+    has_targets: bool                              # false: show the actual mix only (no ticks, drift or rebalancing)
     untargeted: List[str]
     max_drift: OptNum
 
@@ -621,6 +625,7 @@ class Account(M):
 
 class Accounts(M):
     accounts: List[Account]
+    hidden_closed: int
     totals: Dict[str, Num]
 
 
@@ -648,6 +653,7 @@ class Loan(M):
 class Liabilities(M):
     cards: List[Card]
     loans: List[Loan]
+    hidden_closed: int
     totals: Dict[str, Any]
 
 
@@ -725,7 +731,13 @@ class GoalWindow(M):
     months: int
 
 
+class FireGoalSetup(M):
+    configured: Literal[False]
+    setup: Dict[str, Any]                          # {config_path, snippet, explanation}
+
+
 class FireGoal(M):
+    configured: Literal[True]
     monthly_passive_income: Num
     swr: Num
     inflation: Num
@@ -759,6 +771,91 @@ class RuleResult(M):
     poll: str
 
 
+class SetupStep(M):
+    key: Literal["welcome", "gmail", "identity", "sms", "profile", "statements", "sync"]
+    done: bool
+    optional: bool
+
+
+class GmailState(M):
+    connected: bool                                # every configured address has an app password in the Keychain
+    addresses: List[str]
+    last_error: Optional[str]
+
+
+class IdentityState(M):                            # presence only: secrets are never returned
+    pan: bool
+    name: bool
+    dob: bool
+    pran: bool
+
+
+class SmsState(M):
+    forwarding_seen: bool                          # at least one SMS captured
+    full_disk_access: bool                         # the server process can read the Messages database
+    python_path: str                               # the binary to grant Full Disk Access to
+    last_checked: str
+
+
+class ProfileState(M):
+    self_names: List[str]
+    employer: Optional[str]
+    family_accounts: List[str]
+    fire_monthly_income: OptNum
+
+
+class StatementField(M):
+    label: str
+    value: str
+
+
+class StatementStep(M):
+    key: str
+    label: str
+    why: str
+    link: str
+    fields: List[StatementField]
+    requested: bool
+    received: bool
+
+
+class SyncState(M):
+    state: Literal["idle", "running", "done", "error"]
+    phase: Optional[str]
+    progress: Num                                  # 0..1
+    messages: int
+    transactions: int
+    started_at: Optional[str]
+    error: Optional[str]
+
+
+class SetupState(M):
+    first_run: bool
+    steps: List[SetupStep]
+    gmail: GmailState
+    identity: IdentityState
+    sms: SmsState
+    profile: ProfileState
+    statements: List[StatementStep]
+    sync: SyncState
+
+
+class SetupGmailResult(M):
+    ok: bool
+    address: str
+    error: Optional[str]
+
+
+class SetupIdentityResult(M):
+    ok: bool
+    stored: List[str]
+    error: Optional[str]
+
+
+class SetupOk(M):
+    ok: bool
+
+
 class Error(M):
     error: str
     missing: Optional[List[str]] = None
@@ -767,7 +864,8 @@ class Error(M):
 
 MODELS = {m.__name__: m for m in (Version, Meta, Overview, NetworthTree, NetworthHistory, Cashflow, Tree, TxnList,
                                   TxnDetail, Returns, Holding, Contributions, Sips, Allocation, Tax, Recurring,
-                                  Accounts, Liabilities, Review, System, FireGoal, RuleResult, Error)}
+                                  Accounts, Liabilities, Review, System, FireGoal, FireGoalSetup, RuleResult, SetupState,
+                                  SmsState, SetupGmailResult, SetupIdentityResult, SetupOk, Error)}
 for _m in list(MODELS.values()) + [TreeNode, NetworthNode]:
     _m.model_rebuild()
 
@@ -795,7 +893,8 @@ def _ts_type(s, defs):
     if "anyOf" in s:
         return " | ".join(dict.fromkeys(_ts_type(x, defs) for x in s["anyOf"]))
     if "const" in s:
-        return repr(s["const"]).replace("'", '"')
+        import json
+        return json.dumps(s["const"])
     if "enum" in s:
         return " | ".join(f'"{v}"' for v in s["enum"])
     t = s.get("type")

@@ -184,6 +184,8 @@ def statement_rollforward(con):
 def networth_today(con, p, today):
     rows = store.networth_daily(con, today.isoformat())
     if not rows:
+        if not store.trades(con, limit=1, include_family=True):
+            return [{"ok": None, "reason": "no investments yet"}]
         return [{"ok": False, "reason": "networth_daily has no row for today (materialize has not run)"}]
     diff = rows[-1]["invested_value_p"] - round(p["investments"] * 100)
     return [{"ok": abs(diff) <= TOL_P, "date": rows[-1]["date"], "difference": diff / 100}]

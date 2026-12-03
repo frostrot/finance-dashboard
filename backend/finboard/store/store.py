@@ -55,7 +55,12 @@ def epf_instrument(con):
 def card_account(con, bank, last4):
     """Card label from a statement; banks that print only the last 2 digits are matched to a known card."""
     l4 = last4 or "????"
-    if len(l4) < 4:
+    if l4 == "????":                       # message names no card: the issuer's only card, if there is exactly one
+        k = con.execute("SELECT key FROM account WHERE type='card' AND key LIKE ? AND key NOT LIKE '%????'",
+                        (f"card:{bank.lower()}:%",)).fetchall()
+        if len(k) == 1:
+            l4 = k[0][0].rsplit(":", 1)[1]
+    if len(l4) < 4 and l4 != "????":
         k = con.execute("SELECT key FROM account WHERE type='card' AND key LIKE ?", (f"card:{bank.lower()}:%{l4}",)).fetchall()
         if len(k) == 1:
             l4 = k[0][0].rsplit(":", 1)[1]
@@ -112,7 +117,12 @@ def store(con, rec, raw_id, source, mailbox=None):
             orig, amount = rec["amount"], round(rec["amount"] * rate, 2)
         if not amount or amount <= 0:
             return "ignored"
-        aid = E.account(con, rec["account"], rec.get("account_type"))
+        acct = rec["account"]
+        m = re.match(r"^(?P<bank>.+?) CC xx\?{4}$", acct or "")
+        if m:                                       # card message without a card number: the issuer's only card
+            aid = card_account(con, m["bank"], None)
+        else:
+            aid = E.account(con, acct, rec.get("account_type"))
         ref = rec.get("ref") or parsers.txn_ref(rec.get("raw") or rec.get("core") or "")
         desc = (rec.get("core") or "")[:400]
         info = rec.get("info")

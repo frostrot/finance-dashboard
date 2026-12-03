@@ -84,7 +84,7 @@ def accounts(con, today=None, settings=None, include_family=False):
     return out
 
 
-def liabilities(con, settings, recurring_streams=(), today=None, include_family=False):
+def liabilities(con, settings, recurring_streams=(), today=None, include_family=False, include_closed=False):
     """Cards (outstanding, billed/unbilled, due date, utilisation) and loans seen as EMI streams. Every non-closed
     card counts in the totals, stale ones included and flagged (C9).
 
@@ -109,7 +109,8 @@ def liabilities(con, settings, recurring_streams=(), today=None, include_family=
               "status": s["status"], "since": s["first"], "payments": s["count"], "account": s["account"]}
              for s in recurring_streams if s.get("type") == "emi" and s["status"] != "stopped"]
     total_lim = sum(c["limit"] for c in cards if c["limit"])
-    return {"cards": cards, "loans": loans,
+    shown = cards if include_closed else [c for c in cards if abs(c["outstanding"]) > 1.0]   # nothing owed: hidden
+    return {"cards": shown, "loans": loans, "hidden_closed": len(cards) - len(shown),
             "totals": {"card_outstanding": sum(c["outstanding"] for c in cards),
                        "card_billed": sum(c["billed"] for c in cards), "card_unbilled": sum(c["unbilled"] for c in cards),
                        "monthly_emi": sum(l["emi"] for l in loans if l["period"] == "monthly"),

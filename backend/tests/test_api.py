@@ -249,12 +249,14 @@ def test_unmaterialised_db_still_answers(client, db):
 # ---------------------------------------------------------------- goals and the rule write (round 2)
 def test_fire_endpoint(client, db):
     from finboard.core import config
-    assert client.get("/api/goals/fire").status_code == 404
+    r = client.get("/api/goals/fire")
+    assert r.status_code == 200 and r.json["configured"] is False
+    assert r.json["setup"]["snippet"]["analytics"]["goals"]["fire"]["monthly_passive_income"]
     cfg = json.loads(config.CONFIG.read_text())
     cfg["analytics"] = {"goals": {"fire": {"monthly_passive_income": 500000}}}
     config.CONFIG.write_text(json.dumps(cfg))
     g = client.get("/api/goals/fire").json
-    assert round(g["target_corpus_today"] / 1e7, 2) == 17.14 and g["assumptions"] and g["projection"]
+    assert g["configured"] is True and round(g["target_corpus_today"] / 1e7, 2) == 17.14 and g["assumptions"] and g["projection"]
 
 
 ORIGIN = {"Origin": "http://127.0.0.1:8765"}
@@ -311,3 +313,122 @@ def test_without_a_build_serves_a_503_page(client, tmp_path, monkeypatch):
         r = client.get(path)
         assert r.status_code == 503 and b"npm run build" in r.data
     assert client.get("/api/health").status_code == 200
+
+
+
+# ---------------------------------------------------------------- day zero (a fresh install)
+@pytest.fixture
+def empty_client(tmp_path, monkeypatch):
+    """A clean install: the example config and an empty database."""
+    import sqlite3
+    from pathlib import Path
+    from flask.testing import FlaskClient
+    from finboard.core import config
+    from finboard.api import server
+    from finboard.store import schema
+    config.CONFIG.write_text((Path(__file__).resolve().parents[2] / "config.example.json").read_text())
+    con = sqlite3.connect(tmp_path / "empty.db", check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    schema.create(con)
+    monkeypatch.setattr(server, "connect", lambda: con)
+    monkeypatch.delenv("FIN_PORT", raising=False)
+
+    class LoopbackClient(FlaskClient):
+        def open(self, *args, **kw):
+            kw.setdefault("base_url", "http://127.0.0.1:8765")
+            return super().open(*args, **kw)
+
+    monkeypatch.setattr(server.app, "test_client_class", LoopbackClient)
+    monkeypatch.setitem(server.app.config, "VALIDATE_RESPONSES", True)
+    server._cache.clear()
+    yield server.app.test_client(), con
+    server._cache.clear()
+
+
+def test_day_zero_overview_shows_setup_steps_not_noise(empty_client):
+    client, _ = empty_client
+    o = client.get("/api/overview")
+    assert o.status_code == 200, o.data[:300]
+    kinds = [a["kind"] for a in o.json["attention"]]
+    assert kinds == ["setup_mail", "setup_sms", "setup_cas", "setup_bank_statement"]
+    assert all(a["link"]["page"] == "health" and len(a["text"]) > 40 for a in o.json["attention"])
+    assert all(r["drift"] is None for r in o.json["allocation"])                     # no drift with nothing invested
+    assert all(m["status"] in ("before_data", "partial") for m in o.json["series"])
+
+
+@pytest.mark.parametrize("url", ENDPOINTS[1:])
+def test_every_endpoint_answers_on_an_empty_database(empty_client, url):
+    client, _ = empty_client
+    if "holding?" in url or url.startswith("/api/txns/1"):
+        assert client.get(url).status_code == 404
+    else:
+        r = client.get(url)
+        assert r.status_code == 200, (url, r.data[:300])
+
+
+def test_day_zero_verify_has_no_failures(empty_client):
+    from finboard.analytics import materialize, verify
+    _, con = empty_client
+    materialize.run(con)
+    out = verify.run(con, save=False)
+    assert out["failed"] == 0 and out["cutover_ready"] is True
+
+
+# ---------------------------------------------------------------- closed items, unknown platform, no targets/budgets
+def test_zero_balance_and_closed_items_are_hidden_unless_asked(client, db):
+    from synthetic import TODAY
+    import datetime as dt
+    db.execute("INSERT INTO balance(account_id, ts, balance_p, kind) VALUES (6, ?, 0, 'statement')",
+               ((TODAY - dt.timedelta(days=3)).isoformat() + "T10:00:00",))
+    db.execute("""INSERT INTO account(id, key, institution_id, type, name) VALUES (30, 'platform:old app', 3, 'broker', 'Old App')""")
+    db.execute("""INSERT INTO instrument(id, key, name, asset_class, provider) VALUES (9, 'INE000000009', 'GONE CO', 'Stocks', 'yahoo')""")
+    d0, d1 = (TODAY - dt.timedelta(days=300)).isoformat(), (TODAY - dt.timedelta(days=200)).isoformat()
+    db.executemany("INSERT INTO trade(uid, account_id, instrument_id, date, type, units, price, amount_p, origin) VALUES (?,30,9,?,?,10,?,?,'document')",
+                   [("g1", d0, "Buy", 100, 100000), ("g2", d1, "Sell", 120, 120000)])
+    db.commit()
+    from finboard.api import server
+    server._cache.clear()
+    acc = client.get("/api/accounts").json
+    assert acc["hidden_closed"] >= 1 and all(a["account_key"] != "bank:axis:8888" for a in acc["accounts"])
+    assert any(a["account_key"] == "bank:axis:8888" for a in client.get("/api/accounts?include_closed=1").json["accounts"])
+    plat = client.get("/api/investments?group_by=platform").json
+    assert all(r["key"] != "platform:old app" for r in plat["rows"]) and plat["hidden_closed"] >= 1
+    assert any(r["key"] == "platform:old app" for r in client.get("/api/investments?group_by=platform&include_closed=1").json["rows"])
+    nw = client.get("/api/networth").json
+    assert nw["hidden_closed"] >= 1
+    nw_all = client.get("/api/networth?include_closed=1").json
+    stocks = next(c for c in nw_all["children"] if c["key"] == "Stocks")
+    assert any(p["key"] == "platform:old app" for p in stocks["children"])
+    # the closed position still counts in the class XIRR either way
+    assert next(c for c in nw["children"] if c["key"] == "Stocks")["xirr"] == pytest.approx(stocks["xirr"])
+
+
+def test_holdings_without_platform_evidence_are_unknown(client, db):
+    from synthetic import TODAY
+    import datetime as dt
+    db.execute("INSERT INTO instrument(id, key, name, asset_class, provider) VALUES (8, 'INE000000008', 'NOWHERE', 'Stocks', 'yahoo')")
+    db.execute("INSERT INTO trade(uid, account_id, instrument_id, date, type, units, price, amount_p, origin) VALUES ('n1', NULL, 8, ?, 'Buy', 3, 10, 3000, 'alert')",
+               ((TODAY - dt.timedelta(days=10)).isoformat(),))
+    db.commit()
+    from finboard.api import server
+    server._cache.clear()
+    row = next(r for r in client.get("/api/investments?group_by=instrument").json["rows"] if r["key"] == "INE000000008")
+    assert row["platform"] == {"key": "unknown", "label": "Unknown"}
+
+
+def test_no_targets_and_no_budgets_unless_configured(client, db):
+    from finboard.core import config
+    from finboard.api import server
+    config.CONFIG.write_text(json.dumps({"category_rules": []}))
+    server._cache.clear()
+    al = client.get("/api/investments/allocation").json
+    assert al["has_targets"] is False and all(r["drift"] is None and r["rebalance_amount"] is None for r in al["rows"])
+    o = client.get("/api/overview").json
+    assert not any(a["kind"] == "allocation" for a in o["attention"]) and o["this_month"]["avg_basis"].startswith("your usual")
+    tree = client.get("/api/spending?period=last_month").json["tree"]
+    walk = [tree]
+    while walk:
+        n = walk.pop()
+        assert n.get("budget") is None
+        walk += n.get("children") or []
+    assert client.get("/api/meta").json["settings"]["monthly_budget"] == {}

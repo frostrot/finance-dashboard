@@ -89,11 +89,12 @@ def this_month(series, today=None):
     if not cur:
         return None
     dim = month_end(today).day
-    complete = [s for s in series if s["status"] == "complete"][-6:]
+    complete = [s for s in series if s["status"] == "complete"][-3:]
     avg = sum(s["spend"] for s in complete) / len(complete) if complete else None
     return {"month": cur["month"], "spend": cur["spend"], "income": cur["income"], "invested": cur["invested"],
             "projected_spend": cur["spend"] / today.day * dim if today.day else cur["spend"],
-            "avg_spend": avg, "days_elapsed": today.day, "days_in_month": dim}
+            "avg_spend": avg, "avg_basis": f"your usual: average of the last {len(complete)} complete months" if complete else None,
+            "days_elapsed": today.day, "days_in_month": dim}
 
 
 def movers(rows, today=None, n=3):
@@ -149,7 +150,7 @@ def attention(p, alloc, liab, sips_, streams, series, unusual_, metrics, accts=(
                         "text": f"{c['account']}: bill due {'(estimated) ' if c['due_date_estimated'] else ''}{c['due_date']}",
                         "amount": c["billed"], "link": {"page": "accounts", "account": c["account_key"]}})
     for a in accts:
-        if a["stale"]:
+        if a["stale"] and abs(a["balance"]) >= 1:       # a closed (zero) account is hidden, so no alert
             out.append({"level": "warning", "kind": "stale_balance",
                         "text": f"{a['account']}: balance last updated {a['as_of'][:10]}; still counted in totals",
                         "amount": a["balance"], "link": {"page": "accounts", "account": a["account_key"]}})
@@ -190,6 +191,29 @@ def attention(p, alloc, liab, sips_, streams, series, unusual_, metrics, accts=(
                         "link": {"page": "investments", "instrument": h["key"]}})
     rank = {"critical": 0, "serious": 1, "warning": 2, "info": 3}
     out.sort(key=lambda x: rank[x["level"]])
+    return out
+
+
+def setup(feeds, document_kinds):
+    """First run (no accounts and no trades): the steps that make data arrive, instead of exceptions about data that
+    can't exist yet. Each item explains itself and links to the Health page."""
+    out = []
+    if not (feeds.get("mail") or {}).get("at"):
+        out.append({"level": "info", "kind": "setup_mail", "text": "Connect Gmail: bank, card and broker emails are the "
+                    "main source. Set gmail.user in config.json and run scripts/add-mailbox.sh (README step 3)",
+                    "link": {"page": "health", "section": "feeds"}})
+    if not (feeds.get("sms") or {}).get("at"):
+        out.append({"level": "info", "kind": "setup_sms", "text": "Enable SMS: turn on Text Message Forwarding to this "
+                    "Mac and give the app's Python Full Disk Access (README step 6)",
+                    "link": {"page": "health", "section": "feeds"}})
+    if not ({"cas_mf", "cas_demat"} & set(document_kinds)):
+        out.append({"level": "info", "kind": "setup_cas", "text": "Request your consolidated account statement (CAMS + "
+                    "KFintech, detailed, since 1990): it makes every mutual fund and demat holding exact (README step 7)",
+                    "link": {"page": "health", "section": "documents"}})
+    if "bank_statement" not in set(document_kinds):
+        out.append({"level": "info", "kind": "setup_bank_statement", "text": "Subscribe to monthly bank e-statements by "
+                    "email: they fill the transactions alerts miss and anchor your balances (README step 7)",
+                    "link": {"page": "health", "section": "documents"}})
     return out
 
 

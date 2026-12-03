@@ -16,6 +16,11 @@ from . import portfolio
 from .periods import D, add_months, month_end
 
 XIRR_BASIS = "all flows of every instrument ever held under this node + current value"
+CLOSED_EPS = 1.0          # rupees: a value within this of zero, with no open position, is "closed" (hidden by default)
+
+
+def is_closed(value, held=False):
+    return not held and abs(value or 0) <= CLOSED_EPS
 
 
 class Book:
@@ -33,7 +38,7 @@ class Book:
             if a in held:
                 self.platform[a] = (held[a]["platform"], held[a].get("platform_key"))
             else:
-                self.platform[a] = plat.get(a) or ("—", None)
+                self.platform[a] = portfolio.platform_of(plat, a)
 
     def node(self, assets, today):
         """Aggregate a set of instrument keys: invested, value, gain, XIRR on the uniform basis."""
@@ -49,9 +54,9 @@ class Book:
                 "lt_gain": sum(h["lt_gain"] for h in hs), "count": len(hs), "first_flow": first.isoformat() if first else None}
 
 
-def returns(con, p, group_by="class", today=None):
-    """Invested / value / gain / XIRR per asset class, platform or instrument (held instruments; closed positions are
-    one extra row per class/platform so totals reconcile)."""
+def returns(con, p, group_by="class", today=None, include_closed=False):
+    """Invested / value / gain / XIRR per asset class, platform or instrument. Rows with nothing open (value within
+    Rs 1 and no held instrument) are hidden unless include_closed; their flows still count in the total XIRR."""
     today = today or dt.date.today()
     if group_by not in ("class", "platform", "instrument"):
         raise ValueError("group_by must be class, platform or instrument")
@@ -79,9 +84,13 @@ def returns(con, p, group_by="class", today=None):
         rows.append(r)
     if group_by == "instrument":
         rows = [r for r in rows if r["held"]]
+    open_ = lambda r: not is_closed(r["value"], held=r["count"] > 0)
+    hidden = 0 if include_closed else sum(1 for r in rows if not open_(r))
+    if not include_closed:
+        rows = [r for r in rows if open_(r)]
     rows.sort(key=lambda r: (-r["value"], r["key"]))
     allx = b.node(b.flows.keys() | b.held.keys(), today)
-    return {"group_by": group_by, "rows": rows,
+    return {"group_by": group_by, "rows": rows, "hidden_closed": hidden,
             "total": {"invested": p["invested"], "value": total, "gain": p["gain"], "gain_pct": p["gain_pct"],
                       "xirr": allx["xirr"], "xirr_basis": XIRR_BASIS, "xirr_reliable": allx["xirr_reliable"],
                       "day_change": p["day_change"]}}
@@ -95,7 +104,10 @@ def _class_values(hist, days, today):
     return past[-1].get("classes", {}) if past else {}
 
 
-def networth_tree(con, p, accts, settings, hist=None, today=None):
+def networth_tree(con, p, accts, settings, hist=None, today=None, include_closed=False):
+    """Hidden unless include_closed (counted in `hidden_closed`): platforms with nothing open, the "Closed positions"
+    children, and cash/card accounts with a zero balance. Their flows still count in every parent's XIRR."""
+    hidden = 0
     today = today or dt.date.today()
     b = Book(con, p)
     nw = p["net_worth"]
@@ -124,10 +136,15 @@ def networth_tree(con, p, accts, settings, hist=None, today=None):
         pk = []
         for (pl, pkey), passets in plats.items():
             pr = b.node(passets, today)
+            if not include_closed and is_closed(pr["value"], held=pr["count"] > 0):
+                hidden += 1
+                continue
             held = sorted((a for a in passets if a in b.held), key=lambda a: -b.held[a]["value"])
             closed = passets - set(held)
             ch = [leaf(a) for a in held]
-            if closed:
+            if closed and not include_closed:
+                hidden += 1
+            elif closed:
                 cr = b.node(closed, today)
                 ch.append({"id": f"{cls}/{pkey or pl}/closed", "level": "instrument", "key": "closed",
                            "label": f"Closed positions ({len(closed)})", **cr, "closed": True,
@@ -146,6 +163,8 @@ def networth_tree(con, p, accts, settings, hist=None, today=None):
     kids.sort(key=lambda x: (-x["value"], x["key"]))
     banks = [a for a in accts if a["account_type"] == "bank"]
     cash = sum(a["balance"] for a in banks)
+    shown_banks = banks if include_closed else [a for a in banks if not is_closed(a["balance"])]
+    hidden += len(banks) - len(shown_banks)
     if banks:
         kids.append({"id": "cash", "level": "class", "key": "Cash", "label": "Cash", "value": cash,
                      "share_total": cash / nw if nw else None, "allocation_pct": cash / alloc_total, "target": tgt.get("Cash"),
@@ -153,36 +172,41 @@ def networth_tree(con, p, accts, settings, hist=None, today=None):
                      "stale_accounts": sum(1 for a in banks if a["stale"]),
                      "children": [{"id": f"cash/{a['account_key']}", "level": "account", "key": a["account_key"],
                                    "label": a["account"], "value": a["balance"], "as_of": a["as_of"], "stale": a["stale"],
-                                   "drill": {"account": a["account_key"]}} for a in banks]})
+                                   "drill": {"account": a["account_key"]}} for a in shown_banks]})
     cards = [a for a in accts if a["account_type"] == "card"]
     owed = sum(a["balance"] for a in cards)
-    if cards:
+    shown_cards = cards if include_closed else [a for a in cards if not is_closed(a["balance"])]
+    hidden += len(cards) - len(shown_cards)
+    if shown_cards:
         kids.append({"id": "cards", "level": "liability", "key": "cards", "label": "Credit cards", "value": -owed,
                      "liability": True, "share_total": -owed / nw if nw else None, "drill": {"account_type": "card"},
                      "children": [{"id": f"cards/{a['account_key']}", "level": "account", "key": a["account_key"],
                                    "label": a["account"], "value": -a["balance"], "billed": a["billed"],
                                    "unbilled": a["unbilled"], "as_of": a["as_of"], "stale": a["stale"], "liability": True,
-                                   "drill": {"account": a["account_key"]}} for a in cards]})
+                                   "drill": {"account": a["account_key"]}} for a in shown_cards]})
     allx = b.node(b.flows.keys() | b.held.keys(), today)
     return {"id": "total", "level": "total", "key": "total", "label": "Net worth", "value": nw,
             "assets": p["investments"] + cash, "liabilities": owed, "investments": p["investments"], "cash": cash,
             "invested": p["invested"], "gain": p["gain"], "xirr": allx["xirr"], "xirr_basis": XIRR_BASIS,
-            "xirr_reliable": allx["xirr_reliable"], "day_change": p["day_change"], "asof": p["asof"], "children": kids}
+            "xirr_reliable": allx["xirr_reliable"], "day_change": p["day_change"], "asof": p["asof"],
+            "hidden_closed": hidden, "children": kids}
 
 
 def allocation(p, settings):
     """Current vs target allocation, drift in percentage points and the trade that would restore each target."""
     band = settings.get("rebalance_band", 0.05)
     total = sum(a["value"] for a in p["allocation"])
+    invested = p["investments"] > 0                      # no drift before anything is invested (day zero)
+    has_targets = any(a.get("target") is not None for a in p["allocation"])   # targets only when configured
     rows = []
     for a in sorted(p["allocation"], key=lambda a: (-a["value"], a["class"])):
         t = a.get("target")
-        drift = (a["pct"] - t) if t is not None else None
+        drift = (a["pct"] - t) if t is not None and invested else None
         rows.append({"class": a["class"], "value": a["value"], "pct": a["pct"], "target": t, "drift": drift,
                      "off_target": drift is not None and abs(drift) > band,
-                     "rebalance_amount": (t * total - a["value"]) if t is not None else None})
+                     "rebalance_amount": (t * total - a["value"]) if t is not None and invested else None})
     tsum = sum(r["target"] for r in rows if r["target"] is not None)
-    return {"total": total, "band": band, "rows": rows, "targets_sum": tsum,
+    return {"total": total, "band": band, "rows": rows, "targets_sum": tsum, "has_targets": has_targets,
             "untargeted": [r["class"] for r in rows if r["target"] is None and r["value"] > 0],
             "max_drift": max((abs(r["drift"]) for r in rows if r["drift"] is not None), default=None)}
 
@@ -223,9 +247,17 @@ def sips(con, today=None):
     """SIP discipline per instrument from SIP trades: typical amount, months hit/missed, step-up, status."""
     today = today or dt.date.today()
     by = defaultdict(list)
+    buys = defaultdict(list)
     for t in portfolio.load_trades(con):
-        if t["type"] == "SIP":
-            by[t["asset"]].append(t)
+        if t["type"] in ("SIP", "Buy"):
+            buys[t["asset"]].append(t)
+    for a, ts in buys.items():
+        # statements and order mails say "Buy", not "SIP": an instalment is a SIP-typed trade, or a buy whose amount
+        # (within 5%) recurs in at least 3 different months of the same instrument. One-off lump sums are not.
+        recurring = [t for t in ts if t["type"] == "SIP" or len({u["date"][:7] for u in ts
+                     if abs(u["amount_p"] - t["amount_p"]) <= 0.05 * t["amount_p"]}) >= 3]
+        if recurring:
+            by[a] = sorted(recurring, key=lambda t: t["date"])
     rows = []
     cur = today.replace(day=1)
     last12 = [add_months(cur, -i).strftime("%Y-%m") for i in range(12, 0, -1)]       # 12 complete months

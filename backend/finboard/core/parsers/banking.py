@@ -208,7 +208,7 @@ _SMS_STATEMENT = [
 ]
 SMS_NOISE = re.compile(r"fund transfer limit|e-?mandate|NACH debit towards .* (?:successfully processed|has been received|has been returned)|One-Time Password|\bOTP\b|"
                        r"declined|reported your Fund bal|credited to beneficiary|earned a total cash ?back|"
-                       r"Pay Total Amount Due|is overdue|is due on|Pay min due|bill of INR .* is overdue|Fee Reversed|IGST Reversal|will be debited|is due on|"
+                       r"Pay Total Amount Due|is overdue|is due on|Pay min due|bill of INR .* is overdue|will be debited|is due on|"
                        r"mandate|registered successfully|e-?mandate|auto ?debit .* scheduled", re.I)
 
 
@@ -303,6 +303,14 @@ def parse_alert(sender, subject, body, received):
             return [{"kind": "txn", "ts": when.isoformat(), "account": f"{bank} Bank xx{_primary().get(bank, '????')}",
                      "account_type": "bank", "direction": "debit", "amount": money(m.group(1)), "currency": "INR",
                      "merchant": m.group(2).strip()[:60], "core": f"NEFT to {m.group(2)}", "raw": text[:400], "confirmation": True}]
+        # a fee / GST reversal is money back on the card ("Fee Reversed! Annual Fee waiver of Rs.499.00 on your X Credit
+        # Card is reversed on 03-12-2026"), not a reminder: book it as a card credit
+        m = re.search(r"(?:Fee|GST|IGST|Charge|Interest)[^.!]*?(?:Reversed|Reversal|waiver)[^.]*?(?:of|:)\s*(?:INR|Rs\.?|₹)\s?" + NUM +
+                      r".*?(?:Credit Card|Card)(?:\s*(?:no\.?\s*)?(?:XX|x+|\*+)\s?(\d{4}))?", text, re.I)
+        if m and re.search(r"revers", text, re.I):
+            return [{"kind": "txn", "ts": received.isoformat(), "account": f"{bank} CC xx{m.group(2) or '????'}",
+                     "account_type": "card", "direction": "credit", "amount": money(m.group(1)), "currency": "INR",
+                     "merchant": "Fee reversal", "core": "fee reversal", "raw": text[:300]}]
         if SMS_NOISE.search(text):
             return [{"kind": "noise"}]
     if _LBL_AMT.search(text):                               # table layout: fields are labelled, read them by label
