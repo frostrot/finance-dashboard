@@ -10,10 +10,34 @@ from flask import Flask, jsonify, request, send_from_directory
 
 from ..analytics import cashflow
 
-from ..analytics import portfolio
+from ..analytics import portfolio, sense
+from ..core.config import DATA
 from ..core.db import ROOT, connect, get_state
 
 app = Flask(__name__, static_folder=None)
+
+
+def _count_files(folder):
+    """Documents the pipeline could not open (wrong password or unknown layout) sit here until fixed."""
+    try:
+        return sum(1 for p in folder.iterdir() if p.is_file() and not p.name.endswith(".meta.json"))
+    except OSError:
+        return 0
+
+
+def _expected_accounts(con):
+    """Your own savings accounts from config "primary_accounts", with the date of the latest transaction seen for each,
+    so the dashboard can say 'no data at all from this account' rather than silently omitting it."""
+    c = load_config()
+    names = c.get("accounts", {}).get("names", {})
+    out = []
+    for bank, last4 in c.get("primary_accounts", {}).items():
+        if bank.startswith("_") or not last4:
+            continue
+        label = names.get(last4) or f"{bank} Bank xx{last4}"
+        r = con.execute("SELECT MAX(ts) t, COUNT(*) n FROM txns WHERE account=? OR account=?", (label, f"{bank} Bank xx{last4}")).fetchone()
+        out.append({"bank": bank, "last4": last4, "label": label, "last_ts": r["t"], "txns": r["n"]})
+    return out
 WEB = ROOT / "frontend"
 _cache = {"t": 0, "data": None, "hist": None, "hist_t": 0}
 _lock = threading.Lock()
@@ -57,8 +81,15 @@ def build():
         "reconciliation": recon, "latest_price_date": price_age,
         "trade_sources": [dict(r) for r in con.execute("SELECT source, COUNT(*) n, MAX(date) last FROM trades GROUP BY source")],
         "coverage": pipeline.coverage(con), "documents": pipeline.documents(con),
+        "failed_documents": _count_files(DATA / "failed"),
+        "sms_messages": con.execute("SELECT COUNT(*) n FROM raw_messages WHERE channel='sms'").fetchone()["n"],
+        "expected_accounts": _expected_accounts(con),
     }
-    return _clean({"portfolio": p, "cashflow": cf, "history": hist, "health": health,
+    try:
+        checks, flows = sense.run(con, cf, p, health), sense.monthly_flows(con)
+    except Exception as e:                      # a broken check must never take the dashboard down
+        checks, flows = [{"id": "sense_failed", "level": "info", "tab": "health", "title": "Sense checks could not run", "why": str(e)[:200]}], []
+    return _clean({"portfolio": p, "cashflow": cf, "history": hist, "health": health, "sense": checks, "flows": flows,
                    "generated": dt.datetime.now().isoformat(timespec="seconds")})
 
 

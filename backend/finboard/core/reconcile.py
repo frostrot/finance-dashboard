@@ -151,10 +151,17 @@ def run(con):
         stats[status] = stats.get(status, 0) + 1
 
     def add_trade(ev, asset, cls, typ, units, price, amount, source, note):
-        cur = con.execute("INSERT INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
+        cur = con.execute("INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
                           " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                           (ev["date"], cls, asset, typ, units, price, amount, ev.get("platform"), source, ev["source_ref"], ev["mailbox"]))
-        mark(ev, "added", [cur.lastrowid], note, asset)
+        if cur.rowcount:
+            mark(ev, "added", [cur.lastrowid], note, asset)
+            return
+        # the very same trade is already recorded (two evidence rows describing one movement, e.g. a repeated line in one
+        # mail): link to it rather than abort the whole resolve step, which stops every later step from running
+        t = con.execute("SELECT id FROM trades WHERE source=? AND source_ref=? AND asset=? AND type=? AND units=? AND amount=?",
+                        (source, ev["source_ref"], asset, typ, units, amount)).fetchone()
+        mark(ev, "matched", [t["id"]] if t else [], "already recorded", asset)
 
     # ---- demat: group same-day movements per asset first (splits = debit old ISIN + credit new ISIN)
     demat = [e for e in pending if e["kind"] == "demat"]

@@ -144,11 +144,14 @@ def store(con, rec, source, source_ref, mailbox=None):
             return "dupes"
         # key 2 (only when a side has no reference): account + amount + direction within 3 min, or same day if a side
         # has no time of day. Two rows with DIFFERENT references are never twins.
-        twin = con.execute("""SELECT id FROM txns WHERE account=? AND amount=? AND direction=? AND source<>?
+        # Different channels: some texts carry no time, so the SMS is stamped with when it arrived while the email is stamped
+        # with when it was sent -- hours apart for one payment. Allow 3 hours. One channel: a bank may send two texts for one
+        # debit (one naming the payee, one the balance); they share the exact timestamp the bank printed.
+        twin = con.execute("""SELECT id FROM txns WHERE account=? AND amount=? AND direction=?
                               AND (ref IS NULL OR ? IS NULL)
-                              AND (ABS(julianday(ts)-julianday(?)) <= 0.0021 OR (substr(ts,1,10)=substr(?,1,10)
-                                   AND (ts LIKE '%T00:00:00' OR ? LIKE '%T00:00:00')))""",
-                           (acct, amount, rec["direction"], source, ref, rec["ts"], rec["ts"], rec["ts"])).fetchone()
+                              AND ((source<>? AND ABS(julianday(ts)-julianday(?)) <= 0.125) OR (source=? AND ts=?)
+                                   OR (source<>? AND substr(ts,1,10)=substr(?,1,10) AND (ts LIKE '%T00:00:00' OR ? LIKE '%T00:00:00')))""",
+                           (acct, amount, rec["direction"], ref, source, rec["ts"], source, rec["ts"], source, rec["ts"], rec["ts"])).fetchone()
         if twin:
             if ref:
                 con.execute("UPDATE txns SET ref=? WHERE id=? AND ref IS NULL", (ref, twin["id"]))
@@ -232,8 +235,8 @@ def store(con, rec, source, source_ref, mailbox=None):
             price = price_on(con, asset, cls, rec["date"], sym)
             amount = price * rec["units"] if price else 0
         dup = con.execute("""SELECT 1 FROM trades WHERE asset=? AND type=? AND ABS(julianday(date)-julianday(?))<=4
-                             AND ABS(units-?) < 0.01 AND COALESCE(source_ref,'')<>?""",
-                          (asset, rec["type"], rec["date"], rec["units"], source_ref)).fetchone()
+                             AND ABS(units-?) < MIN(0.01, 0.001 * ?) AND COALESCE(source_ref,'')<>?""",     # fractional shares: 0.01 is too coarse
+                          (asset, rec["type"], rec["date"], rec["units"], rec["units"], source_ref)).fetchone()
         if dup:
             return "dupes"
         r = con.execute("INSERT OR IGNORE INTO trades(date,asset_class,asset,type,units,price,amount,platform,source,source_ref,mailbox)"
@@ -281,9 +284,69 @@ def recategorize(con):
     return n
 
 
+_UNNAMED_OUT = ("Other", "Wallets & UPI apps", "Paid to people", "Own accounts")        # debit categories that name no real merchant
+_UNNAMED_IN = ("Other income", "Received from people", "Own accounts")
+
+
+def match_own_transfers(con, window_hours=36, min_amount=1000):
+    """Money moved between your own bank accounts is neither spending nor income. A debit from one account and a credit of
+    the same amount into ANOTHER account within about a day are one movement, so both sides become 'Own accounts'.
+    One-to-one, nearest in time first; only debits and credits that name no real merchant are candidates, so a salary
+    credit or a shop payment is never swallowed by a coincidence of amounts."""
+    def at(ts):
+        return dt.datetime.fromisoformat(ts)
+    rows = con.execute("SELECT id, ts, account, direction, amount, kind, category FROM txns WHERE account_type='bank' AND amount>=?",
+                       (min_amount,)).fetchall()
+    outs = [r for r in rows if r["direction"] == "debit" and r["kind"] in ("spend", "transfer") and r["category"] in _UNNAMED_OUT]
+    ins = [r for r in rows if r["direction"] == "credit" and r["kind"] in ("income", "transfer") and r["category"] in _UNNAMED_IN]
+    pairs = []
+    for o in outs:
+        for i in ins:
+            if i["account"] != o["account"] and abs(i["amount"] - o["amount"]) < 0.5:
+                gap = abs((at(i["ts"]) - at(o["ts"])).total_seconds()) / 3600
+                if gap <= window_hours:
+                    pairs.append((gap, o["id"], i["id"]))
+    used, n = set(), 0
+    for gap, oid, iid in sorted(pairs):
+        if oid in used or iid in used:
+            continue
+        used.update((oid, iid))
+        con.execute("UPDATE txns SET kind='transfer', category='Own accounts' WHERE id IN (?,?)", (oid, iid))
+        n += 1
+    con.commit()
+    return n
+
+
+_DEPOSIT = re.compile(r"(?:deposit of\s*(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?))|(?:(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?)\s*deposit)", re.I)
+
+
+def match_broker_deposits(con, tolerance=0.01, days=3):
+    """'₹50,000 deposit on hold' / 'Deposit of ₹150000 is being processed' (broker mail) names the bank debit that funded
+    it, even when the bank's own alert names no payee (e.g. a payment-aggregator transfer). Such a debit is investment
+    funding, not spending."""
+    notices = []
+    for ts, subject in con.execute("SELECT received, subject FROM raw_messages WHERE channel='email' AND subject LIKE '%deposit%' "
+                                   "AND (sender LIKE '%indmoney%' OR sender LIKE '%indwealth%' OR sender LIKE '%groww%' OR sender LIKE '%zerodha%' "
+                                   "OR sender LIKE '%upstox%' OR sender LIKE '%vested%')"):
+        m = _DEPOSIT.search(subject or "")
+        if m:
+            notices.append((ts[:10], float(next(g for g in m.groups() if g).replace(",", ""))))
+    n = 0
+    for day, amt in set(notices):
+        for r in con.execute("""SELECT id FROM txns WHERE direction='debit' AND kind='spend' AND category IN ('Other','Wallets & UPI apps','Paid to people')
+                                AND ABS(amount-?) <= ?*? AND ABS(julianday(substr(ts,1,10))-julianday(?)) <= ?""", (amt, tolerance, amt, day, days)).fetchall():
+            con.execute("UPDATE txns SET kind='investment', category='Investments' WHERE id=?", (r["id"],))
+            n += 1
+    con.commit()
+    return n
+
+
 def bank_investments(con):
     """Investments only visible as bank flows (e.g. P2P lending): debits -> Buy, credits -> Sell (cost-valued, 1 unit = Rs 1)."""
     out = 0
+    # derived rows: rebuilt from the current txns each run. A reparse re-creates txns under new ids, so rows keyed on
+    # old ids would otherwise linger and double-count; rows for rules removed from config.json go away too
+    con.execute("DELETE FROM trades WHERE source='gmail:bank'")
     for rule in cfg().get("bank_investments", []):
         con.execute("INSERT OR IGNORE INTO assets(asset,asset_class,provider,symbol) VALUES(?,?,?,?)", (rule["asset"], rule["class"], "cost", None))
         held = con.execute("SELECT COALESCE(SUM(CASE WHEN type='Sell' THEN -units ELSE units END),0) u FROM trades WHERE asset=?", (rule["asset"],)).fetchone()["u"]

@@ -225,7 +225,7 @@ def compute(con=None, months_back=None):
     cards = [a for a in accts if a["account_type"] == "card" and not a["stale"]]
     banks = [a for a in accts if a["account_type"] == "bank"]
 
-    latest = [dict(r) for r in con.execute("SELECT ts,account,direction,amount,merchant,category,kind,currency,amount_orig FROM txns ORDER BY ts DESC LIMIT 25")]
+    latest = [dict(r) for r in con.execute("SELECT ts,account,direction,amount,merchant,category,kind,currency,amount_orig FROM txns ORDER BY ts DESC LIMIT 200")]
     return {
         "series": series, "categories": categories, "accounts": accts,
         "this_month": {"month": cur, "spend": spent, "income": monthly[cur]["income"], "projected_spend": projected,

@@ -184,12 +184,61 @@ PLATFORMS = {"groww": "Groww", "zerodha": "Zerodha", "indmoney": "INDmoney", "et
              "binance": "Binance", "vested": "Vested"}
 CRYPTO = {"BTC", "ETH", "USDT", "SOL", "MATIC", "XRP", "DOGE", "ADA", "BNB", "DOT", "AVAX", "LINK", "SHIB"}
 
+# US brokers name the company, not the ticker. Common names here; anything else: config "us_stock_tickers" {"Company Name": "TICKER"}
+US_TICKERS = {
+    "apple": "AAPL", "microsoft": "MSFT", "alphabet class a": "GOOGL", "alphabet class c": "GOOG", "alphabet": "GOOGL", "amazon.com": "AMZN",
+    "amazon": "AMZN", "nvidia": "NVDA", "meta platforms": "META", "tesla": "TSLA", "advanced micro devices": "AMD", "netflix": "NFLX",
+    "intel": "INTC", "broadcom": "AVGO", "qualcomm": "QCOM", "oracle": "ORCL", "salesforce": "CRM", "adobe": "ADBE", "cisco systems": "CSCO",
+    "ibm": "IBM", "international business machines": "IBM", "uber technologies": "UBER", "airbnb": "ABNB", "paypal holdings": "PYPL",
+    "walt disney": "DIS", "disney": "DIS", "coca-cola": "KO", "pepsico": "PEP", "johnson & johnson": "JNJ", "visa": "V", "mastercard": "MA",
+    "jpmorgan chase": "JPM", "berkshire hathaway class b": "BRK-B", "berkshire hathaway": "BRK-B", "walmart": "WMT", "costco wholesale": "COST",
+    "palantir technologies": "PLTR", "snowflake": "SNOW", "shopify": "SHOP", "spotify technology": "SPOT", "crowdstrike holdings": "CRWD",
+    "taiwan semiconductor manufacturing": "TSM", "asml holding": "ASML", "micron technology": "MU", "arm holdings": "ARM", "aaon": "AAON",
+    "vanguard s&p 500 etf": "VOO", "spdr s&p 500 etf trust": "SPY", "invesco qqq trust": "QQQ", "ishares core s&p 500 etf": "IVV",
+}
+
+
+def us_ticker(name):
+    """'Amazon.com Inc.' -> 'AMZN'. Config "us_stock_tickers" wins; an unknown name is kept as is (and shows up as unpriced)."""
+    from .institutions import _cfg_get
+    def norm(s):                      # case, dots and commas don't matter: "Amazon.com Inc." == "amazon.com"
+        s = re.sub(r"[.,]", "", s.lower())
+        s = re.sub(r"\s+(?:inc|corp|corporation|co|ltd|plc|holdings?|company|limited)\b", "", s)
+        return re.sub(r"\s+", " ", s).strip()
+    key = norm(name)
+    mine = {norm(k): v for k, v in (_cfg_get("us_stock_tickers") or {}).items()}
+    base = {norm(k): v for k, v in US_TICKERS.items()}
+    return mine.get(key) or base.get(key) or base.get(key.replace(" class a", "")) or name.strip().upper()
+
+
+def indmoney_us_order(subject, text, received):
+    """INDmoney Global: 'BUY order of Nvidia for $118 is successful' + 'Ticker: Nvidia Amount: $118 Price: $146.27 Shares: 0.804266'.
+    Returns [] for orders that never happened (cancelled/failed) and None for anything that is not a US order mail."""
+    m = re.match(r"\s*(BUY|SELL) order of (.+?)(?: for \$[\d,.]+)? is (successful|cancelled|failed|rejected)", subject, re.I)
+    if not m and not re.search(r"^\s*(?:BUY|SELL) order of .+ is (?:cancelled|failed)", subject, re.I):
+        return None
+    if not m or m.group(3).lower() != "successful":
+        return [{"kind": "noise"}]
+    f = re.search(r"Ticker: (?P<n>.+?) Amount: \$(?P<amt>[\d,.]+) Price: \$(?P<px>[\d,.]+) Shares: (?P<sh>[\d.]+)", text)
+    if not f:
+        return []
+    side = "Sell" if m.group(1).upper() == "SELL" else "Buy"
+    return [{"kind": "trade", "date": received.date().isoformat(), "asset_class": "US Stocks", "asset_hint": us_ticker(f.group("n")),
+             "type": side, "units": money(f.group("sh")), "price": money(f.group("px")), "amount": money(f.group("amt")),
+             "currency": "USD", "platform": "INDmoney"}]
+
+
+NEWSLETTER = re.compile(r"digest|highlights|newsletter|weekly|monthly recap|market (?:wrap|update|outlook)|webinar|& more\b", re.I)
+
 
 def broker_generic(plat, subject, text, received):
     out = []
+    if NEWSLETTER.search(subject or ""):          # market news mails narrate other people's trades ("FIIs sold 37 crore ...")
+        return out
     d = (parse_date(text, received.date(), 30) or received.date()).isoformat()
+    # the ticker must really be upper case: matching it case-insensitively turned prose ("sold ... in", "... year") into symbols
     for m in re.finditer(r"(?i)\b(bought|sold|buy order|sell order|purchased)\b[^.]{0,40}?" + NUM +
-                         r"\s*(?:shares?|qty|units?|quantity)?\s*(?:of\s+)?([A-Z][A-Z0-9&\-.]{1,20})"
+                         r"\s*(?:shares?|qty|units?|quantity)?\s*(?:of\s+)?(?-i:([A-Z][A-Z0-9&\-.]{1,20}))\b"
                          r"[^.]{0,40}?(?:at|@|price)[^\d₹$]{0,10}(₹|Rs\.?|INR|\$|USD)?\s?" + NUM, text):
         side, units, sym, cur, px = m.group(1).lower(), money(m.group(2)), m.group(3).upper(), m.group(4) or "INR", money(m.group(5))
         cls = "Crypto" if sym in CRYPTO or plat in ("CoinDCX", "WazirX", "Binance") else \
@@ -229,6 +278,10 @@ def parse_invest(sender, subject, body, received):
     if "wazirx" in s:
         return wazirx(subject, text, received)
     plat = next((v for k, v in PLATFORMS.items() if k in s), None)
+    if plat == "INDmoney":
+        us = indmoney_us_order(subject, text, received)
+        if us is not None:
+            return us
     if plat:
         # Groww / INDmoney MF confirmations look like RTA mails
         if re.search(r"units? (?:have been )?allot|SIP .*(?:processed|success)|NAV", text, re.I):

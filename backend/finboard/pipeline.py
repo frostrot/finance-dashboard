@@ -87,7 +87,7 @@ def resolve(con):
     """
     from .core import reconcile
     from .core.ingest import (apply_confirmed_balances, bank_investments, dedupe_by_ref, dedupe_statements, epf_trades,
-                              infer_sip_trades, recategorize, reconcile_nach)
+                              infer_sip_trades, match_broker_deposits, match_own_transfers, recategorize, reconcile_nach)
     from .core import authority
     from .sources.statements import reapply_bank_statements
     out = {}
@@ -97,6 +97,8 @@ def resolve(con):
     reapply_bank_statements(con)
     out["ref_dupes"] = dedupe_by_ref(con)
     out["recategorized"] = recategorize(con)
+    out["broker_deposits"] = match_broker_deposits(con)         # bank debits a broker's deposit notice accounts for -> investing
+    out["own_transfers"] = match_own_transfers(con)             # your money moving between your own accounts -> neither spend nor income
     out["documents"] = authority.apply_all(con)
     out["sip"] = infer_sip_trades(con)
     epf_trades(con)
