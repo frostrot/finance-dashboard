@@ -157,6 +157,7 @@ def resolve(con):
             step("documents", lambda: len(authority.apply_all(con)))
             step("depository", lambda: invest.depository(con))
             step("classify", lambda: cash.classify(con))
+            step("broker_deposits", lambda: cash.broker_deposits(con))
             step("sip", lambda: invest.infer_sip(con))
             step("epf", lambda: invest.epf(con))
             step("confirmed_balances", lambda: invest.confirmed_balances(con))

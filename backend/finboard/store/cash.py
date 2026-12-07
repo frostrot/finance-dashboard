@@ -99,11 +99,23 @@ def alerts(con):
         if not twin and f["ref"]:
             twin = by_ref.get((f["account_id"], f["ref"], f["direction"]))              # key 1: network reference
         if not twin:
-            for r in same:                         # key 2: no reference on a side; other channel; within 3 min
-                if r["source"] == f["source"] or (r["ref"] and f["ref"]) or (r["merchant_raw"] or "").startswith("Card payment via "):
+            bal = f["balance_after_p"]
+            for r in same:                         # key 2: no reference on a side
+                if (r["ref"] and f["ref"]) or (r["merchant_raw"] or "").startswith("Card payment via "):
                     continue
-                close = abs((dt.datetime.fromisoformat(r["ts"]) - dt.datetime.fromisoformat(f["ts"])).total_seconds()) <= 181
-                sameday = _day(r["ts"]) == _day(f["ts"]) and (r["ts"].endswith("T00:00:00") or f["ts"].endswith("T00:00:00"))
+                gap = abs((dt.datetime.fromisoformat(r["ts"]) - dt.datetime.fromisoformat(f["ts"])).total_seconds())
+                if r["source"] != f["source"]:
+                    # other channel: within 3 min; or up to 3 h when both print the same balance afterwards (an SMS stamped
+                    # on arrival vs an email stamped on sending). Two real payments of one amount leave different balances.
+                    close = gap <= 181 or (gap <= 3 * 3600 and bal is not None and r["bal"] == bal)
+                    sameday = _day(r["ts"]) == _day(f["ts"]) and (r["ts"].endswith("T00:00:00") or f["ts"].endswith("T00:00:00"))
+                else:
+                    # same channel, the exact time the bank printed: a bank may send two texts for one debit (one naming
+                    # the payee, one the balance). One payment only if exactly one carries a balance, both carry the same
+                    # one, or the text is word for word the same. Two different texts without a balance are two payments.
+                    close = r["ts"] == f["ts"] and ((r["bal"] is None) != (bal is None) or (bal is not None and r["bal"] == bal)
+                                                     or (r["description"] or "") == (f["description"] or ""))
+                    sameday = False
                 if close or sameday:
                     twin = r
                     break
@@ -113,6 +125,9 @@ def alerts(con):
                 twin = same_day[0]
         if twin:
             src(con, twin["id"], f, "duplicate")
+            if f["balance_after_p"] is not None and twin["bal"] is None:     # the balance text completes the payee text
+                twin["bal"] = f["balance_after_p"]
+                con.execute("UPDATE txn SET balance_after_p=? WHERE id=?", (f["balance_after_p"], twin["id"]))
             if f["ref"] and not twin["ref"]:
                 twin["ref"] = f["ref"]
                 by_ref[(f["account_id"], f["ref"], f["direction"])] = twin
@@ -121,7 +136,8 @@ def alerts(con):
             continue
         tid = _add_txn(con, f, "alert")
         row = {"id": tid, "direction": f["direction"], "amount_p": f["amount_p"], "ref": f["ref"], "source": f["source"],
-               "ts": f["ts"], "merchant_raw": f["merchant_raw"], "description": f["description"], "raw": f["raw_message_id"]}
+               "ts": f["ts"], "merchant_raw": f["merchant_raw"], "description": f["description"], "raw": f["raw_message_id"],
+               "bal": f["balance_after_p"]}
         by_amt.setdefault((f["account_id"], f["direction"], f["amount_p"]), []).append(row)
         if f["ref"]:
             by_ref.setdefault((f["account_id"], f["ref"], f["direction"]), row)
@@ -393,3 +409,70 @@ def classify(con):
                           "institution" if k in ("investment", "redemption", "card_payment") else mkind.get(mid, "merchant"))
     con.executemany("UPDATE merchant SET kind=? WHERE id=?", [(v, k) for k, v in mkind.items()])
     return len(rows)
+
+
+# ---------------------------------------------------------------- deposits into an investing platform
+_DEPOSIT = re.compile(r"(?:deposit of\s*(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?))|(?:(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?)\s*deposit)", re.I)
+_DEPOSIT_DID_NOT_HAPPEN = re.compile(r"\b(?:fail|declin|reject|revers|refund|cancel|unsuccessful|returned|bounced)", re.I)
+_DEPOSIT_NOT_BROKER = re.compile(r"\b(?:fixed|recurring|term|cash|cheque|security|rent(?:al)?)\s+deposit", re.I)
+_INVEST_SENDER = re.compile(r"\b(?:securities|broking|stock ?broking|brokers?|wealth|demat|invest\w*|stocks?|trading|capital markets?)\b", re.I)
+_INVEST_ACCOUNT = re.compile(r"\b(?:US stocks?|stocks?|trading|demat|brokerage|broking|investment|securities|wallet)\s+account\b|"
+                             r"\badd(?:ed)?\s+funds\b|\bfunds?\s+added\b|\bmargin\b", re.I)
+
+
+def _from_investing_platform(sender, subject, body):
+    """By content, not by a list of brokers: a known broker format, generic investing words in the sender, or a non-bank
+    sender whose mail is about money put into an investing account. A bank's 'deposit' mail is about the bank account."""
+    from ..core.mailclass import sender_text
+    from ..core.parsers.institutions import broker_name, detect_bank
+    hay = sender_text(sender)
+    if broker_name(hay):
+        return True
+    if detect_bank(hay):
+        return False
+    return bool(_INVEST_SENDER.search(hay) or _INVEST_ACCOUNT.search(f"{subject or ''} {(body or '')[:2000]}"))
+
+
+def broker_deposits(con, tolerance=0.01, days=3):
+    """'₹50,000 deposit on hold' / 'Deposit of ₹150000 is being processed' from an investing platform names the bank debit
+    that funded it, even when the bank's own alert names no payee (e.g. a payment-aggregator transfer). That debit is
+    investment funding, not spending. Runs after classify, so it is re-derived from the stored mails every resolve.
+    One deposit -> one debit: repeated notices for one deposit ('on hold', then 'processed') count once, each claims at
+    most one bank debit naming nobody (nearest date, then nearest amount), and failed/refunded/cancelled deposits and
+    bank deposit mails (cash, cheque, FD/RD) claim nothing."""
+    notices = []
+    for r in con.execute("SELECT received, sender, subject, body FROM raw_message WHERE channel='email' AND subject LIKE '%deposit%'"):
+        subj = r["subject"] or ""
+        if _DEPOSIT_DID_NOT_HAPPEN.search(subj) or _DEPOSIT_NOT_BROKER.search(subj):
+            continue
+        m = _DEPOSIT.search(subj)
+        if m and _from_investing_platform(r["sender"], subj, r["body"]):
+            amt = round(float(next(g for g in m.groups() if g).replace(",", "")) * 100)
+            notices.append((amt, dt.date.fromisoformat(r["received"][:10])))
+    deposits = []                                  # same amount within `days` of the previous notice: the same deposit
+    for amt, day in sorted(notices):
+        if deposits and deposits[-1][0] == amt and (day - deposits[-1][2]).days <= days:
+            deposits[-1][2] = day
+            continue
+        deposits.append([amt, day, day])
+    if not deposits:
+        return 0
+    debits = con.execute("""SELECT t.id, t.date, t.amount_p FROM txn t JOIN account a ON a.id=t.account_id
+                            LEFT JOIN category c ON c.id=t.category_id
+                            WHERE a.type='bank' AND t.direction='debit' AND t.kind='spend' AND c.name IN ('Other','Wallets & UPI apps')""").fetchall()
+    pairs = []
+    for k, (amt, first, last) in enumerate(deposits):
+        for r in debits:
+            d = dt.date.fromisoformat(r["date"])
+            gap = 0 if first <= d <= last else min(abs((d - first).days), abs((d - last).days))
+            if gap <= days and abs(r["amount_p"] - amt) <= tolerance * amt:
+                pairs.append((gap, abs(r["amount_p"] - amt), k, r["id"]))
+    used_dep, used_txn = set(), set()
+    cat = E.category(con, "Investments", "investment")
+    for gap, diff, k, tid in sorted(pairs):
+        if k in used_dep or tid in used_txn:
+            continue
+        used_dep.add(k)
+        used_txn.add(tid)
+        con.execute("UPDATE txn SET kind='investment', category_id=? WHERE id=?", (cat, tid))
+    return len(used_txn)

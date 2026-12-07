@@ -4,7 +4,8 @@ All rules are deterministic and one-to-one per kind (a row is consumed once), st
   card_settlement     bank/wallet debit (card_payment) -> card credit (card_payment): same amount, credit 0..5 days later;
                       a debit whose text names the card's last4 or issuer wins ties
   own_transfer        debit in one own account -> credit in another own account: same network reference, else same
-                      amount 0..3 days with one side classified as an own-account transfer
+                      amount 0..3 days with one side classified as an own-account transfer, else both sides naming
+                      nobody, same amount, nearest within -1..+2 days
   investment_funding  bank debit -> Buy/SIP trade: the trade was created from the debit, else amount within
                       max(Rs 3, 1%) and trade date -1..+7 days from the debit
   redemption_payout   bank credit -> Sell trade: amount within max(Rs 5, 2%), credit 0..7 days after the sale
@@ -86,6 +87,44 @@ def own_transfer(con):
             used.update((d["id"], hit))
             _link(con, "own_transfer", d["id"], other=hit, amount_p=d["amount_p"], rule=rule)
             n += 1
+    return n + own_transfer_unnamed(con, used)
+
+
+UNNAMED_OUT = ("Other", "Wallets & UPI apps")      # debit categories that name no merchant and no person
+UNNAMED_IN = ("Other income",)
+# "Paid to people" / "Received from people" are left out on purpose: paying one friend and being paid the same amount by
+# another the next day is a coincidence, not a transfer. Payments to yourself are caught by config "self_patterns".
+
+
+def own_transfer_unnamed(con, used, min_p=100000, lo_days=-1, hi_days=2):
+    """Money moved between two of your own bank accounts that neither bank labelled as a transfer: a debit naming nobody
+    and a credit of exactly the same amount naming nobody, into ANOTHER own account, the credit -1..+2 days from the
+    debit (some banks date a credit a day early). One-to-one, nearest in time first. Accounts config marks as family never
+    take part (owner='self' only), and a salary, a shop or a person is never swallowed by a coincidence of amounts."""
+    q = """SELECT t.id, t.ts, t.account_id, t.amount_p FROM txn t JOIN account a ON a.id=t.account_id
+           LEFT JOIN category c ON c.id=t.category_id
+           WHERE a.owner='self' AND a.type='bank' AND t.direction=? AND t.kind=? AND t.amount_p>=? AND c.name IN ({})"""
+    outs = [r for r in con.execute(q.format(",".join("?" * len(UNNAMED_OUT))), ("debit", "spend", min_p, *UNNAMED_OUT)) if r["id"] not in used]
+    ins = [r for r in con.execute(q.format(",".join("?" * len(UNNAMED_IN))), ("credit", "income", min_p, *UNNAMED_IN)) if r["id"] not in used]
+    by_amt = {}
+    for i in ins:
+        by_amt.setdefault(i["amount_p"], []).append(i)
+    pairs = []
+    for o in outs:
+        t0 = dt.datetime.fromisoformat(o["ts"])
+        for i in by_amt.get(o["amount_p"], []):
+            if i["account_id"] == o["account_id"]:
+                continue
+            ti = dt.datetime.fromisoformat(i["ts"])
+            if lo_days <= (ti.date() - t0.date()).days <= hi_days:
+                pairs.append((abs((ti - t0).total_seconds()), o["id"], i["id"], o["amount_p"]))
+    n = 0
+    for _, oid, iid, amt in sorted(pairs):
+        if oid in used or iid in used:
+            continue
+        used.update((oid, iid))
+        _link(con, "own_transfer", oid, other=iid, amount_p=amt, rule="unnamed debit -> unnamed credit, same amount, -1..+2d")
+        n += 1
     return n
 
 
