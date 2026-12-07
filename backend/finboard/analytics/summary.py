@@ -140,7 +140,7 @@ def unusual(rows, today=None, days=30):
             for t in sorted(out, key=lambda t: (-t["amount"], t["id"]))[:10]]
 
 
-def attention(p, alloc, liab, sips_, streams, series, unusual_, metrics, accts=(), today=None):
+def attention(p, alloc, liab, sips_, streams, series, unusual_, metrics, accts=(), today=None, rows=()):
     """Exceptions worth a look, most serious first. Each item links to the filtered view behind it."""
     today = today or dt.date.today()
     out = []
@@ -189,6 +189,11 @@ def attention(p, alloc, liab, sips_, streams, series, unusual_, metrics, accts=(
         if h["stale"]:
             out.append({"level": "info", "kind": "stale_price", "text": f"Price for {h['asset']} is older than 5 days",
                         "link": {"page": "investments", "instrument": h["key"]}})
+    from . import sense                          # numbers that do not add up (PR #2 sense checks)
+    try:
+        out += sense.checks(rows, series, accts, today)
+    except Exception as e:                       # a broken check must never take the Overview down
+        out.append({"level": "info", "kind": "sense_failed", "text": f"Sense checks could not run: {type(e).__name__}", "link": {"page": "health"}})
     rank = {"critical": 0, "serious": 1, "warning": 2, "info": 3}
     out.sort(key=lambda x: rank[x["level"]])
     return out

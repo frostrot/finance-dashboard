@@ -265,7 +265,7 @@ def api_overview():
         "upcoming": recurring.upcoming(streams, c.t, 14),
         "attention": (summary.setup(store.feed_state(c.con), [d["kind"] for d in store.health(c.con)["documents"]])
                       if first_run(c) else
-                      summary.attention(p, alloc, liab, sip, streams, series, summary.unusual(rows, c.t), metrics, accts, c.t)),
+                      summary.attention(p, alloc, liab, sip, streams, series, summary.unusual(rows, c.t), metrics, accts, c.t, rows)),
         "insights": p["insights"],
     })
 
