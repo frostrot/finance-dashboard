@@ -9,50 +9,74 @@
 </head>
 <body>
 <div class="wrap" id="app">
-  <header>
+  <aside class="side">
     <h1>Net Worth</h1>
-    <div class="status"><span class="dot" id="dot"></span><span id="status">Loading…</span></div>
-    <nav role="tablist" id="tabs">
-      <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
-      <button role="tab" data-tab="invest" aria-selected="false">Investments</button>
-      <button role="tab" data-tab="cash" aria-selected="false">Cash flow</button>
-      <button role="tab" data-tab="health" aria-selected="false">Pipeline</button>
+    <nav role="tablist" id="tabs" aria-label="Sections">
+      <button role="tab" data-tab="overview" aria-selected="true"><span class="ni">◎</span>Overview</button>
+      <button role="tab" data-tab="invest" aria-selected="false"><span class="ni">↗</span>Investments</button>
+      <button role="tab" data-tab="cash" aria-selected="false"><span class="ni">⇅</span>Cash flow</button>
+      <button role="tab" data-tab="health" aria-selected="false"><span class="ni">✓</span>Pipeline</button>
     </nav>
-    <button class="theme" id="theme" title="Toggle theme">◐</button>
-  </header>
+    <button class="sidealert" id="sidealert" hidden></button>
+    <div class="sidefoot">
+      <div class="status"><span class="dot" id="dot"></span><span id="status">Loading…</span></div>
+      <button class="prefsbtn" id="prefsbtn" aria-expanded="false" aria-controls="prefs">⚙ View options</button>
+    </div>
+  </aside>
+  <div class="prefs" id="prefs" hidden role="dialog" aria-label="View options">
+    <div class="prow"><span>Theme</span><div class="filters" id="pf-theme"></div></div>
+    <div class="prow"><span>Density</span><div class="filters" id="pf-dens"></div></div>
+    <div class="prow col"><span>Overview widgets</span><div id="pf-widgets"></div></div>
+    <button class="linkbtn" id="pf-reset">Reset to defaults</button>
+  </div>
+  <main class="main">
+  <div class="topbar">
+    <div class="filters" id="gr" role="group" aria-label="Date range"></div>
+  </div>
 
   <!-- OVERVIEW -->
   <section data-panel="overview">
-    <div class="hero">
-      <div class="card">
-        <div class="label">Net worth</div>
-        <div class="big" id="nw">—</div>
-        <div class="delta" id="nwday"></div>
-        <div class="sub" style="margin-top:10px" id="nwsplit"></div>
-      </div>
-      <div class="tiles" id="tiles"></div>
-    </div>
-    <div class="grid2">
-      <div class="card">
-        <div class="card-head">
-          <div><h2>Net worth over time</h2><p class="sub">Investments by asset class, valued at actual historical prices · line = capital invested</p></div>
-          <div class="filters" id="range"></div>
+    <div class="wgrid" id="widgets">
+      <div class="card nwhead w12" data-w="nwhead" style="order:0">
+        <div class="nwhead-top">
+          <div class="nwhead-main">
+            <div class="label">Net worth</div>
+            <div class="big" id="nw">—</div>
+            <div class="delta" id="nwday"></div>
+            <div class="sub" id="nwsplit"></div>
+          </div>
+          <figure class="spark" id="spark" aria-label="Investments over the last 90 days"></figure>
         </div>
+        <div id="comp"></div>
+      </div>
+      <div class="w w12" data-w="attn"><section id="attn" aria-label="Needs your attention"></section></div>
+      <div class="w w12" data-w="dq"><div class="dq" id="dq" aria-label="Data quality"></div></div>
+      <div class="w w12" data-w="tiles"><div class="tiles tiles6" id="tiles"></div></div>
+      <div class="card w12" data-w="cash">
+        <div class="card-head">
+          <div><h2>Monthly cash flow</h2><p class="sub" id="cfsub">Income above the line · spending and investing below · ◆ = saved (income − spending)</p></div>
+        </div>
+        <div id="cfmonthly"></div>
+      </div>
+      <div class="card w8" data-w="nw">
+        <div class="card-head"><div><h2>Net worth over time</h2><p class="sub">Investments by asset class at actual historical prices · line = capital invested</p></div></div>
         <div id="nwchart"></div>
       </div>
-      <div class="card">
-        <h2>Allocation vs target</h2><p class="sub">Bar = actual share · tick = target (edit in config.json)</p>
-        <div class="rows" id="alloc"></div>
-      </div>
-    </div>
-    <div class="grid2e">
-      <div class="card"><h2>Insights</h2><p class="sub">Generated from your holdings, tax position and spending</p><div class="insights" id="insights"></div></div>
-      <div class="card"><h2>This month</h2><p class="sub">Cash flow so far</p><div id="monthsum"></div></div>
+      <div class="card w4" data-w="alloc"><h2>Allocation vs target</h2><p class="sub">Bar = actual share · tick = target</p><div class="rows" id="alloc"></div></div>
+      <div class="card w6" data-w="ins"><h2>Insights</h2><p class="sub">From your holdings, tax position and spending</p><div class="insights" id="insights"></div></div>
+      <div class="card w6" data-w="month"><h2>This month</h2><p class="sub">Cash flow so far</p><div id="monthsum"></div></div>
     </div>
   </section>
 
   <!-- INVESTMENTS -->
   <section data-panel="invest" hidden>
+    <div class="card nwhead invhead" style="margin-bottom:12px">
+      <div class="label">Investments</div>
+      <div class="big" id="invbig">—</div>
+      <div class="delta" id="invdelta"></div>
+      <div id="invcomp"></div>
+    </div>
+    <section id="invsense"></section>
     <div class="card" style="margin-bottom:16px">
       <h2>Asset classes</h2><p class="sub">XIRR uses every dated cash flow, so it is the true annualised return</p>
       <div class="tablewrap" id="classes"></div>
@@ -60,7 +84,7 @@
     <div class="card" style="margin-bottom:16px">
       <div class="card-head">
         <div><h2>Holdings</h2><p class="sub">FIFO cost basis · click a column to sort</p></div>
-        <div class="filters" id="clsfilter"></div>
+        <div class="txf"><input id="hsearch" type="search" placeholder="Search holdings" aria-label="Search holdings"><div class="filters" id="clsfilter"></div></div>
       </div>
       <div class="tablewrap" id="holdings"></div>
     </div>
@@ -74,8 +98,16 @@
   <!-- CASH FLOW -->
   <section data-panel="cash" hidden>
     <div class="tiles" id="cftiles" style="margin-bottom:16px"></div>
+    <section id="cfsense"></section>
     <div id="cfempty" class="card empty" hidden></div>
     <div id="cfbody">
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <div><h2>Where the money went</h2><p class="sub" id="xsub">Every rupee that moved, including what the headline numbers leave out on purpose</p></div>
+          <div class="filters" id="xmonths"></div>
+        </div>
+        <div id="explain"></div>
+      </div>
       <div class="grid2">
         <div class="card"><h2>Income vs spending</h2><p class="sub">Monthly · card bill payments and transfers between your own accounts excluded</p><div id="iochart"></div></div>
         <div class="card"><h2>Savings rate</h2><p class="sub">(income − spending) ÷ income</p><div id="srchart"></div></div>
@@ -90,12 +122,14 @@
         <div class="card"><h2>Subscriptions & bills</h2><p class="sub">Charged at a regular interval, stable amount, still active</p><div class="tablewrap" id="recurring"></div></div>
         <div class="card"><h2>Unusual</h2><p class="sub">Spend more than 3× the usual for its category, last 30 days</p><div class="tablewrap" id="anomalies"></div></div>
       </div>
-      <div class="card"><h2>Latest transactions</h2><p class="sub">From bank and card alerts</p><div class="tablewrap" id="latest"></div></div>
+      <div class="card"><div class="card-head"><div><h2>Latest transactions</h2><p class="sub">From bank and card alerts</p></div><div class="txf" id="txf"></div></div><div class="tablewrap" id="latest"></div></div>
     </div>
   </section>
 
   <!-- HEALTH -->
   <section data-panel="health" hidden>
+    <div class="card" style="margin-bottom:16px"><h2>Do next</h2><p class="sub">In order of how much each one improves your numbers</p><div id="nextsteps"></div></div>
+    <section id="hsense"></section>
     <div class="grid2e">
       <div class="card"><h2>Jobs</h2><p class="sub">Run automatically by launchd</p><div class="tablewrap" id="runs"></div></div>
       <div class="card"><h2>Data sources</h2><p class="sub">Where the trade ledger came from</p><div class="tablewrap" id="sources"></div></div>
@@ -108,6 +142,7 @@
     <div class="card" style="margin-bottom:16px"><h2>Emails not understood</h2><p class="sub">Matched a bank or app sender but no parser recognised them. Nothing is dropped silently.</p><div class="tablewrap" id="unparsed"></div></div>
     <div class="card"><h2>Recent failures</h2><div id="fails"></div></div>
   </section>
+  </main>
 </div>
 
 <script src="src/config.js"></script>

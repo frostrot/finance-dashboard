@@ -85,7 +85,8 @@ def counterparty(info):
 
 
 BOILER = re.compile(r"\s(?:Use your Debit|If you haven|If not done|For any concerns|Please SMS|To immediately|Always open|"
-                    r"Should you wish|Call \d|Call us|In case you|Regards|To check your)", re.I)
+                    r"Should you wish|Call \d|Call us|In case you|Regards|To check your|This is an? (?:auto|system)[- ]?generated|"
+                    r"If you are not the intended|Always You First|Team [A-Z]+ ?[A-Z]* Bank|(?:please )?contact our)", re.I)
 
 
 _RRN = [   # UPI / IMPS: 12-digit RRN assigned by NPCI, identical in the alert, the statement and the UPI app receipt

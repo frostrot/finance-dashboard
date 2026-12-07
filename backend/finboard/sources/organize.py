@@ -21,6 +21,7 @@ FINANCE_DOMAINS = [
     # banks & cards
     "icicibank.com", "axisbank.com", "idfcfirstbank.com", "idfcbank.com", "hdfcbank.com", "hdfcbank.net", "sbi.co.in",
     "sbicard.com", "kotak.com", "yesbank.in", "indusind.com", "aubank.in", "federalbank.co.in", "rblbank.com", "americanexpress.com",
+    "sc.com", "hsbc.co.in", "citibank.co.in", "dcbbank.com", "bankofbaroda.co.in", "pnb.co.in", "canarabank.com", "unionbankofindia.co.in",
     "onecard.app", "slice.it", "sliceit.com", "jupiter.money", "fi.money",
     # payments
     "cred.club", "paytm.com", "phonepe.com", "amazonpay.in", "billdesk.com", "razorpay.com", "npci.org.in",
