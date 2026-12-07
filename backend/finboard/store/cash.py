@@ -111,10 +111,10 @@ def alerts(con):
                     sameday = _day(r["ts"]) == _day(f["ts"]) and (r["ts"].endswith("T00:00:00") or f["ts"].endswith("T00:00:00"))
                 else:
                     # same channel, the exact time the bank printed: a bank may send two texts for one debit (one naming
-                    # the payee, one the balance). One payment only if exactly one carries a balance, both carry the same
-                    # one, or the text is word for word the same. Two different texts without a balance are two payments.
-                    close = r["ts"] == f["ts"] and ((r["bal"] is None) != (bal is None) or (bal is not None and r["bal"] == bal)
-                                                     or (r["description"] or "") == (f["description"] or ""))
+                    # the payee, one the balance). One payment only if exactly one carries a balance, or both carry the
+                    # same one. Identical texts are NOT evidence: batch debits (two SIPs of one amount through one
+                    # clearing house) arrive as word-for-word identical texts stamped to the same second.
+                    close = r["ts"] == f["ts"] and ((r["bal"] is None) != (bal is None) or (bal is not None and r["bal"] == bal))
                     sameday = False
                 if close or sameday:
                     twin = r

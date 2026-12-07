@@ -135,3 +135,11 @@ def test_same_amount_payments_are_not_merged_without_evidence(con):
     alert(con, "HDFC Bank xx1234", "debit", 500, "", "2026-11-27T16:30:00", core="debited INR 500. Bal 8,500", channel="email", balance=8500)
     pipeline.resolve(con)
     assert con.execute("SELECT COUNT(*) FROM txn").fetchone()[0] == 6
+
+
+def test_identical_batch_debit_texts_are_two_payments(con):
+    """Two SIPs of one amount cleared in one batch: the bank sends the same text twice, stamped to the same second."""
+    for _ in range(2):
+        alert(con, "HDFC Bank xx1234", "debit", 20000, "", "2025-11-23T08:04:03", core="Debit INR 20000.00 ACH-DR-CLEARING CORP")
+    pipeline.resolve(con)
+    assert con.execute("SELECT COUNT(*) FROM txn WHERE origin='alert'").fetchone()[0] == 2
