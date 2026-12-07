@@ -144,17 +144,26 @@ def store(con, rec, source, source_ref, mailbox=None):
             return "dupes"
         # key 2 (only when a side has no reference): account + amount + direction within 3 min, or same day if a side
         # has no time of day. Two rows with DIFFERENT references are never twins.
-        # Different channels: some texts carry no time, so the SMS is stamped with when it arrived while the email is stamped
-        # with when it was sent -- hours apart for one payment. Allow 3 hours. One channel: a bank may send two texts for one
-        # debit (one naming the payee, one the balance); they share the exact timestamp the bank printed.
+        # Different channels hours apart (an SMS stamped on arrival, an email on sending) are one payment only when both
+        # print the same balance afterwards: two real payments of one amount leave different balances.
+        # One channel: a bank may send two texts for one debit (one naming the payee, one the balance) with the exact
+        # timestamp the bank printed; they are one payment only if exactly one carries a balance, or both carry the same
+        # one, or the text is word for word the same (one text delivered twice). Otherwise they are two payments.
+        bal = rec.get("balance_after")
+        text = (rec.get("core") or "")[:400]
         twin = con.execute("""SELECT id FROM txns WHERE account=? AND amount=? AND direction=?
                               AND (ref IS NULL OR ? IS NULL)
-                              AND ((source<>? AND ABS(julianday(ts)-julianday(?)) <= 0.125) OR (source=? AND ts=?)
+                              AND ((source<>? AND ABS(julianday(ts)-julianday(?)) <= 0.0021)
+                                   OR (source<>? AND ABS(julianday(ts)-julianday(?)) <= 0.125 AND balance_after IS NOT NULL AND balance_after=?)
+                                   OR (source=? AND ts=? AND (((balance_after IS NULL) <> (? IS NULL)) OR balance_after=? OR raw=?))
                                    OR (source<>? AND substr(ts,1,10)=substr(?,1,10) AND (ts LIKE '%T00:00:00' OR ? LIKE '%T00:00:00')))""",
-                           (acct, amount, rec["direction"], ref, source, rec["ts"], source, rec["ts"], source, rec["ts"], rec["ts"])).fetchone()
+                           (acct, amount, rec["direction"], ref, source, rec["ts"], source, rec["ts"], bal,
+                            source, rec["ts"], bal, bal, text, source, rec["ts"], rec["ts"])).fetchone()
         if twin:
             if ref:
                 con.execute("UPDATE txns SET ref=? WHERE id=? AND ref IS NULL", (ref, twin["id"]))
+            if bal is not None:            # the balance text of a two-text debit completes the row the payee text created
+                con.execute("UPDATE txns SET balance_after=? WHERE id=? AND balance_after IS NULL", (bal, twin["id"]))
             return "dupes"
         # confirmation-style SMS (e.g. NEFT 'credited to beneficiary') and the plain debit SMS describe one transfer
         same_day = con.execute("""SELECT id, raw FROM txns WHERE account=? AND amount=? AND direction=? AND substr(ts,1,10)=substr(?,1,10)""",
@@ -284,19 +293,45 @@ def recategorize(con):
     return n
 
 
-_UNNAMED_OUT = ("Other", "Wallets & UPI apps", "Paid to people", "Own accounts")        # debit categories that name no real merchant
-_UNNAMED_IN = ("Other income", "Received from people", "Own accounts")
+_UNNAMED_OUT = ("Other", "Wallets & UPI apps", "Own accounts")        # debit categories that name no merchant and no person
+_UNNAMED_IN = ("Other income", "Own accounts")
+# "Paid to people" / "Received from people" are left out on purpose: paying one friend and being paid the same amount by
+# another the next day is a coincidence, not a transfer. Payments to yourself are caught by config "self_patterns".
+
+
+def _not_mine(c=None):
+    """Account-label test for accounts config marks as someone else's: accounts.owners {"bank:sbi:1234": "family"}.
+    Money from or to such an account is never an own-account transfer."""
+    c = c or cfg()
+    acc = c.get("accounts") or {}
+    names = acc.get("names") or {}
+    others = []
+    for key, owner in (acc.get("owners") or {}).items():
+        if key.startswith("_") or str(owner).lower() in ("self", "me", "mine", "own"):
+            continue
+        parts = key.split(":")
+        last4 = re.sub(r"\D", "", parts[-1])[-4:]
+        inst = parts[-2].lower() if len(parts) >= 2 else ""
+        if last4:
+            others.append((inst, last4, (names.get(last4) or "").lower()))
+
+    def test(account):
+        a = (account or "").lower()
+        return any((a.endswith(l4) and (not inst or inst in a)) or (nm and a == nm) for inst, l4, nm in others)
+    return test
 
 
 def match_own_transfers(con, window_hours=36, min_amount=1000):
     """Money moved between your own bank accounts is neither spending nor income. A debit from one account and a credit of
     the same amount into ANOTHER account within about a day are one movement, so both sides become 'Own accounts'.
-    One-to-one, nearest in time first; only debits and credits that name no real merchant are candidates, so a salary
-    credit or a shop payment is never swallowed by a coincidence of amounts."""
+    One-to-one, nearest in time first. Only debits and credits that name no merchant and no person are candidates, so a
+    salary, a shop payment or a friend's payment is never swallowed by a coincidence of amounts; accounts config marks as
+    someone else's (accounts.owners) never take part."""
     def at(ts):
         return dt.datetime.fromisoformat(ts)
-    rows = con.execute("SELECT id, ts, account, direction, amount, kind, category FROM txns WHERE account_type='bank' AND amount>=?",
-                       (min_amount,)).fetchall()
+    not_mine = _not_mine()
+    rows = [r for r in con.execute("SELECT id, ts, account, direction, amount, kind, category FROM txns WHERE account_type='bank' AND amount>=?",
+                                   (min_amount,)).fetchall() if not not_mine(r["account"])]
     outs = [r for r in rows if r["direction"] == "debit" and r["kind"] in ("spend", "transfer") and r["category"] in _UNNAMED_OUT]
     ins = [r for r in rows if r["direction"] == "credit" and r["kind"] in ("income", "transfer") and r["category"] in _UNNAMED_IN]
     pairs = []
@@ -318,25 +353,64 @@ def match_own_transfers(con, window_hours=36, min_amount=1000):
 
 
 _DEPOSIT = re.compile(r"(?:deposit of\s*(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?))|(?:(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?)\s*deposit)", re.I)
+_DEPOSIT_DID_NOT_HAPPEN = re.compile(r"\b(?:fail|declin|reject|revers|refund|cancel|unsuccessful|returned|bounced)", re.I)
+_DEPOSIT_NOT_BROKER = re.compile(r"\b(?:fixed|recurring|term|cash|cheque|security|rent(?:al)?)\s+deposit", re.I)
+_INVEST_SENDER = re.compile(r"\b(?:securities|broking|stock ?broking|brokers?|wealth|demat|invest\w*|stocks?|trading|capital markets?)\b", re.I)
+_INVEST_ACCOUNT = re.compile(r"\b(?:US stocks?|stocks?|trading|demat|brokerage|broking|investment|securities|wallet)\s+account\b|"
+                             r"\badd(?:ed)?\s+funds\b|\bfunds?\s+added\b|\bmargin\b", re.I)
+
+
+def _from_investing_platform(sender, subject, body):
+    """By content, not by a list of brokers: a known broker format, or a non-bank sender whose mail is about money put into
+    an investing account. A bank's 'deposit' mail (cash, cheque, FD) is about the bank account itself."""
+    from .mailclass import sender_text
+    hay = sender_text(sender)
+    if parsers.institutions.broker_name(hay):
+        return True
+    if parsers.institutions.detect_bank(hay):
+        return False
+    if _INVEST_SENDER.search(hay):                 # "Acme Securities", "acmebroking.com", "xyz wealth": generic words, no names
+        return True
+    return bool(_INVEST_ACCOUNT.search(f"{subject or ''} {(body or '')[:2000]}"))
 
 
 def match_broker_deposits(con, tolerance=0.01, days=3):
-    """'₹50,000 deposit on hold' / 'Deposit of ₹150000 is being processed' (broker mail) names the bank debit that funded
-    it, even when the bank's own alert names no payee (e.g. a payment-aggregator transfer). Such a debit is investment
-    funding, not spending."""
+    """'₹50,000 deposit on hold' / 'Deposit of ₹150000 is being processed' (investing platform mail) names the bank debit
+    that funded it, even when the bank's own alert names no payee (e.g. a payment-aggregator transfer). Such a debit is
+    investment funding, not spending.
+    One deposit -> one debit: repeated notices for one deposit ('on hold', then 'processed') count once, each notice
+    claims at most one bank debit (nearest date, then nearest amount), and notices for deposits that failed, were
+    refunded or cancelled claim nothing."""
     notices = []
-    for ts, subject in con.execute("SELECT received, subject FROM raw_messages WHERE channel='email' AND subject LIKE '%deposit%' "
-                                   "AND (sender LIKE '%indmoney%' OR sender LIKE '%indwealth%' OR sender LIKE '%groww%' OR sender LIKE '%zerodha%' "
-                                   "OR sender LIKE '%upstox%' OR sender LIKE '%vested%')"):
+    for ts, sender, subject, body in con.execute("SELECT received, sender, subject, body FROM raw_messages WHERE channel='email' AND subject LIKE '%deposit%'"):
+        if _DEPOSIT_DID_NOT_HAPPEN.search(subject or "") or _DEPOSIT_NOT_BROKER.search(subject or ""):
+            continue
         m = _DEPOSIT.search(subject or "")
-        if m:
-            notices.append((ts[:10], float(next(g for g in m.groups() if g).replace(",", ""))))
-    n = 0
-    for day, amt in set(notices):
-        for r in con.execute("""SELECT id FROM txns WHERE direction='debit' AND kind='spend' AND category IN ('Other','Wallets & UPI apps','Paid to people')
-                                AND ABS(amount-?) <= ?*? AND ABS(julianday(substr(ts,1,10))-julianday(?)) <= ?""", (amt, tolerance, amt, day, days)).fetchall():
-            con.execute("UPDATE txns SET kind='investment', category='Investments' WHERE id=?", (r["id"],))
-            n += 1
+        if m and _from_investing_platform(sender, subject, body):
+            notices.append((float(next(g for g in m.groups() if g).replace(",", "")), dt.date.fromisoformat(ts[:10])))
+    deposits = []                                      # same amount within `days` of the previous notice: the same deposit
+    for amt, day in sorted(notices):
+        if deposits and deposits[-1][0] == amt and (day - deposits[-1][2]).days <= days:
+            deposits[-1][2] = day
+            continue
+        deposits.append([amt, day, day])
+    debits = con.execute("""SELECT id, substr(ts,1,10) d, amount FROM txns WHERE direction='debit' AND account_type='bank' AND kind='spend'
+                            AND category IN ('Other','Wallets & UPI apps')""").fetchall()
+    pairs = []
+    for k, (amt, first, last) in enumerate(deposits):
+        for r in debits:
+            d = dt.date.fromisoformat(r["d"])
+            gap = 0 if first <= d <= last else min(abs((d - first).days), abs((d - last).days))
+            if gap <= days and abs(r["amount"] - amt) <= tolerance * amt:
+                pairs.append((gap, abs(r["amount"] - amt), k, r["id"]))
+    used_dep, used_txn, n = set(), set(), 0
+    for gap, diff, k, tid in sorted(pairs):
+        if k in used_dep or tid in used_txn:
+            continue
+        used_dep.add(k)
+        used_txn.add(tid)
+        con.execute("UPDATE txns SET kind='investment', category='Investments' WHERE id=?", (tid,))
+        n += 1
     con.commit()
     return n
 
