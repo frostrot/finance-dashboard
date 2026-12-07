@@ -26,6 +26,14 @@ def detect_bank(*texts):
     return next((v for k, v in BANKS.items() if re.search(k, hay)), None)
 
 
+def _cfg_get(key, default=None):
+    try:
+        from ..config import load_config
+        return load_config().get(key, default)
+    except SystemExit:
+        return default
+
+
 def _primary():
     """Your own savings account per bank, from config.json "primary_accounts" (used when an SMS only names the other party)."""
     try:

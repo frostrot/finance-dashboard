@@ -4,7 +4,7 @@ import re
 # ---------------------------------------------------------------- categorisation (merchant + transaction sentence only)
 RULES = [
     ("card_payment", "Card Payments", r"credit card (?:bill|payment)|card payment|cc ?(?:bill|payment)|\bCRED\b|CRED ?Club|credclub|BBPS|ccpay|autopay.*card|payment received"),
-    ("investment", "Investments", r"^BSE \||/BSE\b|axis .*(?:fund|oppo|opp\b)|/OGGP|/MCGP|/MCRG|IPPF|PPF|liquiloan|ndx p2p|lenden|groww|zerodha|indian ?cle|indian clearing|\bICCL\b|nse clearing|bse ?ltd|mutual fund|\bmf\b|coindcx|wazirx|binance|indmoney|vested|precize|\bPPF\b|\bnps\b|kfin|cams|bse star|nach.*fund|nextbillion|billionbrains"),
+    ("investment", "Investments", r"^BSE \||/BSE\b|axis .*(?:fund|oppo|opp\b)|/OGGP|/MCGP|/MCRG|IPPF|PPF|liquiloan|ndx p2p|lenden|groww|zerodha|indian ?cle|indian clearing|\bICCL\b|nse clearing|bse ?ltd|mutual fund|\bmf\b|coindcx|wazirx|binance|indmoney|indstocks|razorpay tpv|\btpv transaction|vested|precize|\bPPF\b|\bnps\b|kfin|cams|bse star|nach.*fund|nextbillion|billionbrains"),
     ("income", "Salary", r"salary|sal cr|payroll|\bSAL-"),
     ("income", "Interest & Dividends", r"\bint\.? ?(?:pd|paid|cr)|interest|dividend|DIV\d|INTERIMDIV|FINALDIV|ACH-CR|\bdiv\b"),
     ("refund", "Refunds", r"refund|reversal|cashback|chargeback"),

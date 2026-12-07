@@ -3,7 +3,7 @@ balance are extracted independently, because banks reword alerts every year or t
 import datetime as dt
 import re
 
-from .common import NUM, clean, counterparty, cur_code, flat, money, parse_date, trim_core
+from .common import BOILER, NUM, clean, counterparty, cur_code, flat, money, parse_date, trim_core
 from .institutions import BANKS, _primary, detect_bank
 
 # ---------------------------------------------------------------- bank account alerts (field extraction)
@@ -32,7 +32,8 @@ _INFO = [
     r"Ref:\s?(.+?)\s?\.\s?View bal",
     r"debited from A/c no\.? XX\d+ on \+?(.+?) \d\d-\d\d-\d{4}",                 # debit card
 ]
-_BAL = r"(?:Avbl\.? Bal|Avl\.? Bal|Avail\.? Bal|A/c bal|Available balance|New Bal|Closing Balance)[:\-.]?\s*(?:is\s)?(?:INR|Rs\.?|₹)\s?" + NUM
+_BAL = (r"(?:(?:Avbl|Avl|Avail(?:able)?|New|Closing|Current|Ledger)\.? ?Bal(?:ance)?|A/c bal)\.?\s*(?:is\s*)?[:\-]?\s*(?:INR|Rs\.?|₹)\s?" + NUM)
+# "New balance is INR 85,163.22CR", "New Bal :INR 35,163.22.", "Avl Bal: INR 10,570.41", "Available balance: Rs 1,200.00"
 
 
 def bank_alert(bank, subject, text, received):
@@ -50,16 +51,20 @@ def bank_alert(bank, subject, text, received):
     acct = re.search(r"(?:a/c|acct|\bac)(?:ount)?(?: no\.?)?\s*(?:[X*x]+|\.\.+)?\s?(\d{3,})", text, re.I)
     when = parse_date(text[m.start():], received.date()) or received.date()
     info = None
+    body = BOILER.split(text[m.start():], 1)[0]       # footers ("...delete it from your computer system") are not counterparties
     for p in _INFO:
-        mm = re.search(p, text[m.start():], re.I)
+        mm = re.search(p, body, re.I)
         if mm:
             info = mm.group(1)
             break
     bal = re.search(_BAL, text, re.I)
-    tm = re.search(r"(\d{2}):(\d{2}):(\d{2})", text[m.start():m.start() + 120])
-    ts = dt.datetime.combine(when, dt.time(*map(int, tm.groups())) if tm else received.time())
+    # time of day: HH:MM:SS, or HH:MM when the bank omits seconds ("on 27/11/2026 00:07"). Falling back to the mail's arrival
+    # time put the email copy of an alert hours away from its SMS copy, so the two were never recognised as one transaction
+    tm = re.search(r"(?<![\d:])(\d{2}):(\d{2})(?::(\d{2}))?(?![\d:])", text[m.start():m.start() + 120])
+    ts = dt.datetime.combine(when, dt.time(*(int(x or 0) for x in tm.groups())) if tm else received.time())
     core = trim_core(text[m.start(): m.start() + 400])
-    return [{"kind": "txn", "ts": ts.isoformat(), "account": f"{bank} Bank xx{acct.group(1)[-4:] if acct else '????'}",
+    # an alert that names no account is about your own account at that bank (config "primary_accounts"), when there is one
+    return [{"kind": "txn", "ts": ts.isoformat(), "account": f"{bank} Bank xx{acct.group(1)[-4:] if acct else _primary().get(bank, '????')}",
              "account_type": "bank", "direction": direction, "amount": amt, "currency": "INR",
              "merchant": counterparty(info), "info": info, "balance_after": money(bal.group(1)) if bal else None,
              "core": core, "raw": text[:700]}]
@@ -90,6 +95,11 @@ _CARD_SPEND += [
     r"(?P<cur>Rs\.?|INR|₹|[A-Z]{3}) ?(?P<amt>[\d,]+(?:\.\d+)?) (?:was |has been )?(?:spent|used|debited)(?: on| using| at| via| from)?(?: your)? .{0,40}?Card\s*(?:ending(?: with)?|no\.?|x+|X+|\*+)\s?[xX*]*(?P<l4>\d{4}) (?:at|on|towards) (?P<m>.+?) on (?P<d>[\w/:,-]+(?: \d{1,2},? \d{4})?)",
     # card + date before merchant: "INR 500.00 spent on Kotak Credit Card x1234 on 05-Jan-2026 at AMAZON"
     r"(?P<cur>Rs\.?|INR|₹|[A-Z]{3}) ?(?P<amt>[\d,]+(?:\.\d+)?) (?:was |has been )?(?:spent|used|debited)(?: on| using| at| via| from)?(?: your)? .{0,40}?Card\s*(?:ending(?: with)?|no\.?|x+|X+|\*+)\s?[xX*]*(?P<l4>\d{4}) on (?P<d>[\w/:-]+) at (?P<m>.+?)(?:\.\s|\. |\.$| Avl|$)",
+]
+_CARD_SPEND += [
+    # Axis email (2021-23): "Rs.357.00 was spent on your Axis Bank Credit Card xx1234 on 05-Jan-26 11:28:47 AM at SHOP NAME. Your available"
+    # (12-hour clock: the time is left to the mail's receive time rather than misread as 24-hour)
+    r"(?P<cur>Rs\.?|INR) ?(?P<amt>[\d,]+(?:\.\d+)?) was spent on your [\w ]*?Card [xX]{2}(?P<l4>\d{4}) on (?P<d>\d\d-[A-Za-z]{3}-\d\d) [\d:]{8} ?(?:AM|PM)? at (?P<m>.+?)\. Your",
 ]
 _CARD_PAY = [
     r"(?:Rs|INR)\.? ?(?P<amt>[\d,.]+) (?:has been )?credited to .*?Credit Card (?:no\.? )?XX(?P<l4>\d{4})(?: on (?P<d>[\w-]+))?",
@@ -241,7 +251,8 @@ def labelled_alert(bank, subject, text, received):
     if card:
         return [{"kind": "txn", "ts": ts.isoformat(), "account": f"{bank} CC xx{card.group(1)}", "account_type": "card",
                  "direction": direction, "amount": amt, "currency": "INR",
-                 "merchant": (info.group(1).strip() if info else "Card transaction")[:60], "core": seg, "raw": seg}]
+                 "merchant": (re.sub(r"\s+(?:[A-Z]\w* )?Bank (?:Credit )?Card No\.?.*$", "", info.group(1)).strip() if info else "Card transaction")[:60],
+                 "core": seg, "raw": seg}]
     if not acct:
         return []
     return [{"kind": "txn", "ts": ts.isoformat(), "account": f"{bank} Bank xx{acct.group(1)[-4:]}", "account_type": "bank",
@@ -272,6 +283,46 @@ def card_bill_paid(sender, subject, text, received):
              "direction": "credit", "amount": money(amt.group(1)), "currency": "INR",
              "merchant": f"Card payment via {app}"[:60], "ref": utr.group(1) if utr else None,
              "core": f"Card payment via {app}", "raw": text[:400]}]
+
+
+def upi_receipt(bank, text, received):
+    """Field-style UPI mail (e.g. Standard Chartered): '... Payee Name: JANE DOE Currency: INR Amount: 800.00 Remarks: NA
+    Transaction Date: 05/01/2026 20:42:19 Transaction Status: COMPLETED Transaction Type: DR'. It never names your
+    account, so it books to your primary account at that bank. Failed payments are noise."""
+    m = re.search(r"Payee Name: (?P<m>.+?) Currency: (?P<cur>[A-Z]{3}) Amount: (?P<amt>[\d,]+(?:\.\d+)?)(?: Remarks: (?P<rem>.*?))? "
+                  r"Transaction Date: (?P<d>\d\d/\d\d/\d{4}) (?P<t>\d\d:\d\d:\d\d) Transaction Status: (?P<st>\w+) Transaction Type: (?P<dir>DR|CR)\b", text)
+    if not m:
+        return []
+    if m.group("st").upper() != "COMPLETED":
+        return [{"kind": "noise"}]
+    ts = dt.datetime.strptime(f"{m.group('d')} {m.group('t')}", "%d/%m/%Y %H:%M:%S")
+    ref = re.search(r"UPI Ref\.? No\.? ?: ?(\d{12})", text)
+    return [{"kind": "txn", "ts": ts.isoformat(), "account": f"{bank} Bank xx{_primary().get(bank, '????')}", "account_type": "bank",
+             "direction": "debit" if m.group("dir") == "DR" else "credit", "amount": money(m.group("amt")), "currency": m.group("cur"),
+             "merchant": m.group("m").strip()[:60], "info": m.group("rem"), "core": m.group(0)[:300], "raw": text[:700]}]
+
+
+def alert_digest(bank, text):
+    """Mail listing one or more account alerts (e.g. Standard Chartered). Each line item is a transaction:
+    'Your a/c XX1234 is debited on 05/01/2026 by INR 1,190.00 towards Purchase. Avl Bal : INR 10,570.41.'
+    'there is an NEFT credit of INR 35,440.00 in your account 123xxxx1234 on 05/01/2026.Available Balance:INR 1,17,719.48'"""
+    out = []
+    for m in re.finditer(r"a/c (?:no\.? )?[xX*]+(?P<l4>\d{3,4}) is (?P<dir>debited|credited) on (?P<d>\d\d/\d\d/\d{4}) by (?:INR|Rs\.?) ?(?P<amt>[\d,]+(?:\.\d+)?)"
+                         r" (?:towards|for|from|to) (?P<m>.+?)\.\s*(?:Avl\.? Bal ?: ?(?:INR|Rs\.?) ?(?P<bal>[\d,]+(?:\.\d+)?))?", text, re.I):
+        d = dt.datetime.strptime(m.group("d"), "%d/%m/%Y")
+        out.append({"kind": "txn", "ts": d.isoformat(), "account": f"{bank} Bank xx{m.group('l4')}", "account_type": "bank",
+                    "direction": "debit" if m.group("dir").lower() == "debited" else "credit", "amount": money(m.group("amt")),
+                    "currency": "INR", "merchant": m.group("m").strip()[:60], "info": m.group("m"),
+                    "balance_after": money(m.group("bal")) if m.group("bal") else None, "core": m.group(0)[:300], "raw": text[:700]})
+    for m in re.finditer(r"there (?:is|has been) an? (?P<ch>[A-Z]{3,5}) (?P<dir>credit|debit) of (?:INR|Rs\.?) ?(?P<amt>[\d,]+(?:\.\d+)?) "
+                         r"(?:in|to|from) your (?:a/c|account) (?:no\.? )?[\dxX*]*?(?P<l4>\d{4}) on (?P<d>\d\d/\d\d/\d{4})"
+                         r"\.?\s*(?:Available Balance ?: ?(?:INR|Rs\.?) ?(?P<bal>[\d,]+(?:\.\d+)?))?", text, re.I):
+        d = dt.datetime.strptime(m.group("d"), "%d/%m/%Y")
+        out.append({"kind": "txn", "ts": d.isoformat(), "account": f"{bank} Bank xx{m.group('l4')}", "account_type": "bank",
+                    "direction": m.group("dir").lower(), "amount": money(m.group("amt")), "currency": "INR",
+                    "merchant": f"{m.group('ch').upper()} {m.group('dir').lower()}", "info": None,
+                    "balance_after": money(m.group("bal")) if m.group("bal") else None, "core": m.group(0)[:300], "raw": text[:700]})
+    return out
 
 
 def parse_alert(sender, subject, body, received):
@@ -313,6 +364,9 @@ def parse_alert(sender, subject, body, received):
                      "merchant": "Fee reversal", "core": "fee reversal", "raw": text[:300]}]
         if SMS_NOISE.search(text):
             return [{"kind": "noise"}]
+    out = upi_receipt(bank, text, received) or alert_digest(bank, text)
+    if out:
+        return out
     if _LBL_AMT.search(text):                               # table layout: fields are labelled, read them by label
         out = labelled_alert(bank, subject, text, received)
         if out:
