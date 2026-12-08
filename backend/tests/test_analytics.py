@@ -459,11 +459,15 @@ def test_cas_check_measures_the_ledger_before_authority_correction(con):
     sip_units = con.execute("SELECT SUM(units) FROM trade WHERE instrument_id = 1").fetchone()[0]
     con.executemany("INSERT INTO holding_snapshot(document_id, instrument_id, as_of, units, scope) VALUES (1, ?, ?, ?, 'depository')",
                     [(1, TODAY.isoformat(), sip_units), (2, TODAY.isoformat(), 5)])
+    con.execute("UPDATE trade SET origin='cas_adjust' WHERE instrument_id = 2")
     rows, stats, gate = verify.cas_pre_correction(con, 100000)
     ok = {r["instrument"]: r["ok"] for r in rows}
     assert ok["INF000000001"] is True                   # alert-built SIP units agree with the statement
-    assert ok["INE000000001"] is False                  # the stock exists only through documents: not independent
+    assert ok["INE000000001"] is False                  # the stock exists only through the statement's own adjustment
     assert stats["agreeing_share"] == 0.5 and gate is False
+    con.execute("UPDATE trade SET origin='document' WHERE instrument_id = 2")
+    ok = {r["instrument"]: r["ok"] for r in verify.cas_pre_correction(con, 100000)[0]}
+    assert ok["INE000000001"] is True                   # a tradebook / exchange document is independent of the CAS
 
 
 def test_people_credits_net_against_spend_and_family_inbound_is_neither(con, s):

@@ -75,6 +75,9 @@ def card_notice(con, aid, rec, raw_id=None, doc_id=None, notice=None):
                  rec.get("due_date"), P(rec.get("amount")), P(rec.get("min_due")), P(rec.get("credit_limit"))))
 
 
+CORPORATE = ("Bonus", "Split", "Demerger")    # trade evidence that announces a corporate action (nav = ratio)
+
+
 def store(con, rec, raw_id, source, mailbox=None):
     """One parsed record -> fact rows. Returns the fact kind (for stats). A record from another investor's mailbox
     (config gmail.accounts[].investor) is stored against that person's platforms and accounts (core/investors.py)."""
@@ -178,6 +181,13 @@ def store(con, rec, raw_id, source, mailbox=None):
     if kind == "trade":
         cls = rec["asset_class"]
         name = rec["asset_hint"].upper().replace("NSE:", "").replace("BSE:", "")
+        if rec.get("company"):          # a company or series name, not a ticker: resolve maps it to an instrument
+            con.execute("""INSERT INTO evidence(kind, date, asset_class, instrument_hint, isin, plan, platform, direction, units, amount_p, nav,
+                           raw_message_id) VALUES('trade',?,?,?,?,?,?,?,?,?,?,?)""",
+                        (rec["date"], cls, rec["asset_hint"], rec.get("isin"), "primary" if rec.get("primary") else None,
+                         rec.get("platform"), rec["type"], rec.get("units"),
+                         P(rec.get("amount")), rec.get("ratio") if rec["type"] in CORPORATE else rec.get("price"), raw_id))
+            return "evidence"
         price, amount, cur = rec.get("price"), rec.get("amount"), rec.get("currency", "INR")
         orig = amount
         if cur != "INR":

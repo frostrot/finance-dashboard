@@ -44,7 +44,9 @@ cash        alerts (received order; one row per network reference; SMS/email twi
 uids        (account, network reference, direction) or (account, date, direction, amount, first source)
 card cycles statement + reminder notices → one cycle per (card, due date)
 trades      trade alerts → evidence (depository movements, MF allotments)
-            → authoritative documents (exchange → tradebook → registrar CAS) → depository holdings correction
+            → authoritative documents (exchange → tradebook → registrar CAS) → corporate actions (bonus/split from the
+            unadjusted price's overnight ratio + the statement, typed by message or ISIN; demerger credits) → depository
+            holdings correction
 classify    kind, category, merchant, payment rail (config rules; kind matrix per account type)
             → SIP inference from bank debits → EPF → confirmed balances (config, and balances statements state)
             → bank-only investments (config) → PPF deposits from bank debits

@@ -150,7 +150,7 @@ CREATE INDEX IF NOT EXISTS txn_fact_doc ON txn_fact(document_id);
 
 CREATE TABLE IF NOT EXISTS evidence (
     id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('demat','mf','trade','nps')),   -- trade: broker/exchange mail with a price
+    kind TEXT NOT NULL CHECK (kind IN ('demat','mf','trade','nps')),   -- trade: broker/exchange mail with a price, or a corporate action (direction Bonus/Split/Demerger, nav = ratio)
     date TEXT NOT NULL {_d('date')}, asset_class TEXT,
     instrument_hint TEXT, isin TEXT, plan TEXT, platform TEXT, demat TEXT,
     direction TEXT,                        -- credit/debit (demat) or Buy/SIP/Sell

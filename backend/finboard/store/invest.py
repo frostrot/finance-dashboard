@@ -13,13 +13,16 @@ message, a document or a bank transaction; there is no hand-kept trade log.
 
 Every trade carries trade_source rows (which document line / message / evidence / txn made or changed it)."""
 import datetime as dt
+import itertools
 import json
+import math
 import re
 
 from . import entities as E
 from . import ids
 from .entities import P
-from .market import SymbolMap, price_on, resolve_mf, split_events
+from .market import SymbolMap, _norm_name, price_on, resolve_mf, split_events
+from .store import CORPORATE
 
 D = dt.date.fromisoformat
 
@@ -36,6 +39,8 @@ INV = "COALESCE((SELECT x.investor FROM account x WHERE x.id = account_id), '') 
 # ... or a trade nobody has claimed yet (no account, e.g. an order mail that names no broker): another investor's evidence that matches it
 # one-to-one makes it theirs instead of adding a duplicate (claim()). For the user ('') this is the same as INV.
 CLAIM = f"(account_id IS NULL OR {INV})"
+# note prefix of a trade bought from the issuer: a broker's tradebook lists exchange orders only, so it never removes one
+PRIMARY = "primary market: "
 
 
 def claim(con, trade_ids, platform):
@@ -103,10 +108,39 @@ SNAP_INV = "COALESCE((SELECT json_extract(d.payload, '$.investor') FROM document
 
 
 # ---------------------------------------------------------------- 1. trade alerts
+def name_instrument(con, hint, cls, box):
+    """A company or series name as written in a message -> instrument id (alias, any case; then the exchange's company
+    list for shares). None when nothing matches. `box` caches the SymbolMap across calls."""
+    iid = E.find_instrument(con, hint) or (con.execute("SELECT instrument_id FROM instrument_alias WHERE alias=? COLLATE NOCASE",
+                                                       (hint.strip(),)).fetchone() or [None])[0]
+    if iid or cls != "Stocks":
+        return iid
+    if not box:
+        box.append(SymbolMap(con))
+    sym = box[0].resolve(None, hint)
+    if sym:
+        return E.find_instrument(con, sym) or E.instrument(con, sym, "Stocks")
+    # not (or not yet) listed: the company name as a depository statement wrote it
+    want = _norm_name(hint)
+    for name, asset in con.execute("""SELECT DISTINCT json_extract(j.value, '$.name'), json_extract(j.value, '$.asset') FROM document d,
+                                      json_each(d.payload, '$.rows') j WHERE d.kind='cas_demat' AND json_extract(j.value, '$.name') IS NOT NULL"""):
+        got = _norm_name(name)
+        if want and len(want & got) / len(want | got) >= 0.6:
+            return E.find_instrument(con, asset)
+    return None
+
+
 def alert_trades(con):
     n = 0
+    box = []
     for ev in con.execute("SELECT * FROM evidence WHERE kind IN ('trade','nps') ORDER BY date, id").fetchall():
-        iid = E.instrument(con, ev["instrument_hint"], ev["asset_class"])
+        if ev["kind"] == "trade" and ev["direction"] in CORPORATE:      # sized and applied by the depository step
+            iid = name_instrument(con, ev["instrument_hint"], ev["asset_class"], box)
+            con.execute("UPDATE evidence SET status=?, note=?, instrument_id=? WHERE id=?",
+                        ("announced" if iid else "unresolved", None if iid else "company name matches no listed security", iid, ev["id"]))
+            continue
+        hint = ev["instrument_hint"]
+        iid = (name_instrument(con, hint, ev["asset_class"], box) if " " in hint.strip() else None) or E.instrument(con, hint, ev["asset_class"])
         units, price, amount_p = ev["units"], ev["nav"], ev["amount_p"]
         inv = ev_investor(ev)
         if ev["kind"] == "trade":
@@ -126,7 +160,8 @@ def alert_trades(con):
             claim(con, [dup[0]], ev["platform"])
             con.execute("UPDATE evidence SET status='duplicate', instrument_id=? WHERE id=?", (iid, ev["id"]))
             continue
-        add(con, iid, ev["date"], ev["direction"], units, price, amount_p or 0, "alert", ev["platform"], **ev_src(ev))
+        add(con, iid, ev["date"], ev["direction"], units, price, amount_p or 0, "alert", ev["platform"], **ev_src(ev),
+            note=PRIMARY + "bought from the issuer (IPO allotment, bond subscription), not on an exchange" if ev["plan"] == "primary" else None)
         con.execute("UPDATE evidence SET status='added', instrument_id=? WHERE id=?", (iid, ev["id"]))
         n += 1
     return n
@@ -184,7 +219,7 @@ def evidence(con):
         near_split = any(abs((s - D(date)).days) <= 10 for s in split_events(con, iid))
         w0, w1 = (D(date) - dt.timedelta(days=6)).isoformat(), (D(date) + dt.timedelta(days=2)).isoformat()
         has_trades = con.execute(f"SELECT 1 FROM trade WHERE instrument_id=? AND type IN ('Buy','SIP','Sell') AND date BETWEEN ? AND ? AND {INV}",
-                                 (iid, w0, w1, inv)).fetchone()
+                                 (iid, w0, w1, inv)).fetchone() or _doc_trades_between(con, iid, w0, w1)
         if len(isins) > 1 or ca or (near_split and not has_trades and all(e["direction"] == "credit" for e in evs)):
             if ca:
                 for e in evs:
@@ -387,8 +422,13 @@ def _depository_for(con, inv):
                        (inv,)).fetchone():
         stocks += [r[0] for r in con.execute(f"""SELECT DISTINCT instrument_id FROM holding_snapshot WHERE scope='depository'
                                                     AND instrument_id IS NOT NULL AND {SNAP_INV} = ?""", (inv,)) if r[0] not in stocks]
+    doc = con.execute(f"SELECT document_id FROM holding_snapshot WHERE scope='depository' AND as_of=? AND {SNAP_INV} = ? LIMIT 1",
+                      (latest, inv)).fetchone()[0]
     for iid in stocks:
         units = held(con, iid, latest, inv or None, scoped=True)
+        if iid in snap and snap[iid] > units + 1e-6:
+            n += corporate_actions(con, iid, latest, snap[iid], inv, doc, brokers.get(iid))
+            units = held(con, iid, latest, inv or None, scoped=True)
         if iid in snap:
             target = snap[iid]
         elif units > 1e-6 and (iid in ever_broker or not con.execute(f"SELECT 1 FROM trade WHERE instrument_id=? AND date>? AND {INV}",
@@ -400,8 +440,6 @@ def _depository_for(con, inv):
         if abs(diff) < 1e-6:
             continue
         px = price_on(con, iid, latest) or 0
-        doc = con.execute(f"SELECT document_id FROM holding_snapshot WHERE scope='depository' AND as_of=? AND {SNAP_INV} = ? LIMIT 1",
-                          (latest, inv)).fetchone()[0]
         tid = add(con, iid, latest, "Sell" if diff > 0 else "Buy", abs(diff), px, P(abs(diff) * px), "cas_adjust",
                   investors.tag(None, inv) if inv else None,
                   note=f"depository {target:g} vs ledger {units:g} on {latest}; exit/entry date unknown", document_id=doc)
@@ -412,6 +450,133 @@ def _depository_for(con, inv):
             con.execute("UPDATE trade SET account_id=? WHERE id=?", (broker if isinstance(broker, int) else broker[0], tid))
         n += 1
     return n
+
+
+def _nice_ratio(r):
+    """An overnight price ratio -> the corporate-action ratio it reflects (units after / before: 1 + a/b for a bonus
+    of a:b, or a split factor), or None when it is no clean ratio. Small denominators first."""
+    if r < 1.3:
+        return None
+    for b in range(1, 11):
+        a = round((r - 1) * b)
+        if a >= 1 and abs((1 + a / b) / r - 1) < 0.07:
+            return 1 + a / b
+    return None
+
+
+def _simulate(trades, actions):
+    """Units after replaying trades [(date, signed units)] with corporate actions [(date, ratio)] applied to what was
+    held before each action's date (fractional entitlements are paid out in cash). Returns (units, credits)."""
+    ev = sorted([(d, 1, x) for d, x in trades] + [(d, 0, q) for d, q in actions])
+    units, credits = 0.0, []
+    for d, is_trade, x in ev:
+        if is_trade:
+            units += x
+        else:
+            c = math.floor(units * (x - 1) + 1e-6) if units > 0 else 0
+            credits.append(c)
+            units += c
+    return units, credits
+
+
+def corporate_actions(con, iid, as_of, target, inv, doc_id, account_id):
+    """The statement holds more units than the ledger: explain the gap with bonuses, splits and demergers before any
+    unexplained adjustment. A bonus or split shows twice, in the unadjusted price (an overnight fall by a clean ratio) and
+    in the units; it is accepted only when replaying the ledger with it lands exactly on the statement. Its type comes
+    from a corporate-action message, else from the ISIN (a split changes the face value and with it the ISIN; a bonus
+    keeps it). A demerger credit (message only) is the new company's shares at nil cost."""
+    rows = con.execute(f"SELECT date, type, units FROM trade WHERE instrument_id=? AND date<=? AND {INV} ORDER BY date",
+                       (iid, as_of, inv)).fetchall()
+    trades = [(r["date"], -r["units"] if r["type"] == "Sell" else 0 if r["type"] == "Interest" else r["units"]) for r in rows]
+    ann = [dict(r) for r in con.execute("""SELECT * FROM evidence WHERE kind='trade' AND direction IN ('Bonus','Split','Demerger')
+                                           AND instrument_id=? AND date<=? ORDER BY date, id""", (iid, as_of))
+           if (ev_investor(r) or "") == inv]
+    cands = []
+    if trades:
+        prev = None
+        for d, p in con.execute("SELECT date, price FROM price WHERE instrument_id=? AND date>? AND date<=? ORDER BY date",
+                                (iid, trades[0][0], as_of)):
+            q = _nice_ratio(prev / p) if prev and p and p > 0 else None
+            if q:
+                cands.append({"date": d, "q": q, "why": f"price fell {prev / p:.2f}x overnight"})
+            prev = p
+    for a in ann:
+        if a["direction"] == "Demerger":
+            continue
+        near = min((c for c in cands if abs((D(c["date"]) - D(a["date"])).days) <= 10), default=None,
+                   key=lambda c: abs((D(c["date"]) - D(a["date"])).days))
+        if near:
+            near.setdefault("ann", a)
+            near["q"] = a["nav"] or near["q"]                 # a stated ratio beats the price's
+        elif a["nav"]:
+            cands.append({"date": a["date"], "q": a["nav"], "why": "stated ratio", "ann": a})
+    cands.sort(key=lambda c: c["date"])
+    n, chosen = 0, None
+    for k in range(1, min(len(cands), 4) + 1):
+        for combo in itertools.combinations(cands, k):
+            units, credits = _simulate(trades, [(c["date"], c["q"]) for c in combo])
+            if abs(units - target) < 1e-6:
+                chosen = list(zip(combo, credits))
+                break
+        if chosen:
+            break
+    from ..core import investors
+    tag = investors.tag(None, inv) if inv else None
+    snap_isin = (con.execute("SELECT isin FROM holding_snapshot WHERE instrument_id=? AND as_of=? AND isin IS NOT NULL LIMIT 1",
+                             (iid, as_of)).fetchone() or [None])[0]
+    for c, credit in chosen or []:
+        if credit <= 0:
+            continue
+        a = c.get("ann")
+        typ, basis = (a["direction"], "named by a corporate-action message") if a else (None, None)
+        before = _isins_before(con, iid, c["date"]) if not typ and snap_isin else set()
+        if before:
+            typ, basis = ("Split", "ISIN changed") if before - {snap_isin} else ("Bonus", "ISIN unchanged")
+        typ, basis = typ or "Split", basis or "bonus or split not stated; treated as a split"
+        note = (f"{typ.lower()} {c['q']:g}x ({c['why']}; {basis}): {credit:g} units at nil cost; "
+                f"the replayed ledger then matches the depository statement of {as_of}")
+        src = ev_src(a) if a else {"raw_message_id": None, "document_id": doc_id}
+        tid = add(con, iid, c["date"], typ, credit, 0, 0, "evidence" if a else "cas_adjust", tag, note=note, **src)
+        if account_id:
+            con.execute("UPDATE trade SET account_id=? WHERE id=?", (account_id, tid))
+        if a:
+            con.execute("UPDATE evidence SET status='corporate', note=? WHERE id=?", (f"recorded {typ.lower()} of {credit:g}", a["id"]))
+        n += 1
+    gap = target - held(con, iid, as_of, inv or None, scoped=True)
+    for a in ann:
+        if gap > 1e-6 and a["direction"] == "Demerger" and (a["units"] is None or abs(a["units"] - gap) < 1e-6):
+            tid = add(con, iid, a["date"], "Bonus", gap, 0, 0, "evidence", tag, **ev_src(a),
+                      note=f"demerger: {gap:g} shares of the new company at nil cost (the parent keeps its full cost until the cost "
+                           f"split is known); units from the depository statement of {as_of}")
+            if account_id:
+                con.execute("UPDATE trade SET account_id=? WHERE id=?", (account_id, tid))
+            con.execute("UPDATE evidence SET status='corporate', note=? WHERE id=?", (f"recorded demerger credit of {gap:g}", a["id"]))
+            n += 1
+            gap = 0
+    return n
+
+
+def _doc_rows(con, iid, lo, hi):
+    """Rows of authoritative documents (exchange alerts, tradebooks) for an instrument dated lo..hi. Evidence is matched
+    before documents are applied, so it looks at them directly."""
+    names = {r[0] for r in con.execute("SELECT alias FROM instrument_alias WHERE instrument_id=?", (iid,))} | \
+        {E.instrument_row(con, iid)["name"]}
+    for (payload,) in con.execute("""SELECT payload FROM document WHERE kind IN ('exchange','tradebook')
+                                     AND COALESCE(date_from, '') <= ? AND COALESCE(date_to, '9') >= ?""", (hi, lo)):
+        for r in json.loads(payload).get("rows", []):
+            if lo <= (r.get("date") or "") <= hi and r.get("asset") in names:
+                yield r
+
+
+def _doc_trades_between(con, iid, lo, hi):
+    return next(_doc_rows(con, iid, lo, hi), None) is not None
+
+
+def _isins_before(con, iid, date):
+    """ISINs this instrument carried before a date: in demat movements and in authoritative documents' rows."""
+    out = {r[0] for r in con.execute("SELECT isin FROM evidence WHERE instrument_id=? AND date<? AND isin IS NOT NULL", (iid, date))}
+    prev = (dt.date.fromisoformat(date) - dt.timedelta(days=1)).isoformat()
+    return out | {r["isin"] for r in _doc_rows(con, iid, "0000-00-00", prev) if r.get("isin")}
 
 
 def infer_sip(con):

@@ -303,9 +303,85 @@ def broker_generic(plat, subject, text, received):
     return out
 
 
+# ---------------------------------------------------------------- corporate actions, IPO allotments, gold bonds
+_DMY = lambda d: dt.datetime.strptime(d, "%d/%m/%Y").date().isoformat()
+_WHY = [(r"BONUS", "Bonus"), (r"ARRANGEMENT|DEMERGER", "Demerger"), (r"SPLIT|SUB-?DIVISION", "Split")]
+_ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"]
+
+
+def _event(name, typ, date, ratio=None, units=None, isin=None):
+    """A corporate action as a 'trade' record whose type is Bonus / Split / Demerger: no money moves, so it carries no
+    price; `ratio` is units after / units before when the message states it. resolve sizes it from the ledger."""
+    return {"kind": "trade", "company": True, "date": date, "asset_class": "Stocks", "asset_hint": name.strip(" .,-"),
+            "type": typ, "units": units, "price": None, "amount": None, "ratio": ratio, "isin": isin}
+
+
+def corporate_action(subject, text, received):
+    """Depository and broker notices of a bonus, split or demerger. None when the message is none of these."""
+    m = re.search(r"CREDITED IN A/C \*?\S+\s+(?:([\d,]+(?:\.\d+)?)\s+)?SHARES OF (.+?) TOWARDS ([A-Z][A-Z -]+?) ON (\d\d/\d\d/\d{4})", text)
+    if m:
+        typ = next((t for p, t in _WHY if re.search(p, m.group(3))), None)
+        return [_event(re.split(r"#", m.group(2))[0], typ, _DMY(m.group(4)), units=money(m.group(1)) if m.group(1) else None)] if typ else []
+    m = re.search(r"STOCK SPLIT BY (.+?)\s+([\d,]+(?:\.\d+)?) SHARES DEBITED AND\s+([\d,]+(?:\.\d+)?)?\s*SHARES CREDITED.*? ON (\d\d/\d\d/\d{4})", text)
+    if m:
+        old, new = money(m.group(2)), money(m.group(3)) if m.group(3) else None
+        return [_event(m.group(1), "Split", _DMY(m.group(4)), ratio=new / old if new and old else None)]
+    m = re.search(r"(?i)\b([A-Z][\w&.\- ]{1,60}?) (?:recently )?announced a bonus issue (?:at|in) the ratio (\d+)\s*:\s*(\d+)", text)
+    if m:
+        rd = re.search(r"(?i)record date\s*(?:of|is|as)?\s*(\d{1,2}[- ][A-Za-z]{3,9}[- ]\d{2,4})", text)
+        d = parse_date(rd.group(1)) if rd else None
+        return [_event(m.group(1), "Bonus", (d or received.date()).isoformat(), ratio=1 + int(m.group(2)) / int(m.group(3)))]
+    m = re.search(r"(?i)shares of (.+?) have undergone a stock split from a face value of (?:₹|Rs\.?|INR)\s?([\d.]+) to (?:₹|Rs\.?|INR)\s?([\d.]+)", text)
+    if m:
+        rd = re.search(r"(?i)record date\s*(\d{1,2} [A-Za-z]{3,9} \d{4})", text)
+        d = parse_date(rd.group(1)) if rd else None
+        return [_event(m.group(1), "Split", (d or received.date()).isoformat(), ratio=float(m.group(2)) / float(m.group(3)))]
+    m = re.search(r"(?i)shares of (.+?)\s*\(([A-Z][A-Z0-9&]{1,15})\) have been credited.{0,200}?demerger", text)
+    if m:
+        rd = re.search(r"(?i)record date\s*\(?\s*([A-Za-z]{3,9} \d{1,2}, \d{4}|\d{1,2} [A-Za-z]{3,9} \d{4})", text)
+        r = re.search(r"(?i)received (\d+) shares? of \S+ for every (\d+) shares?", text)
+        d = parse_date(rd.group(1)) if rd else None
+        return [_event(m.group(2), "Demerger", (d or received.date()).isoformat(), ratio=int(r.group(1)) / int(r.group(2)) if r else None)]
+    if re.search(r"(?i)announced a Demerger Scheme", text):
+        return [{"kind": "noise"}]       # announcement only; the credit is confirmed by the depository / listing notice
+    return None
+
+
+def ipo_allotment(subject, text, received):
+    """Registrar's allotment advice: shares allotted at the offer price (none allotted: noise)."""
+    co = re.search(r"(?i)^(.+?)\s*-\s*IPO\s*-\s*Allotment Advice", (subject or "").strip())
+    m = re.search(r"(?i)Allotted at the Offer Price\s*\d?\.?\s*Offer Price per Equity Share\s*\(\s*Rs\.?\s*\)\s*\S+\s+\S+\s+"
+                  r"([\d,]+(?:\.\d+)?)\s+(\d[\d,]*)\s+([\d,]+(?:\.\d+)?)", text)
+    if not co or not m:
+        return None
+    n, px = money(m.group(2)), money(m.group(3))
+    if not n:
+        return [{"kind": "noise"}]
+    return [{"kind": "trade", "company": True, "primary": True, "date": received.date().isoformat(), "asset_class": "Stocks",
+             "asset_hint": co.group(1).strip(), "type": "Buy", "units": n, "price": px, "amount": n * px}]
+
+
+def gold_bond_order(text, received):
+    """'Your Sovereign Gold Bond order has been processed ... SGB222304 10 ₹ 55,610.00' (series code: SGB<yy><yy><nn>)."""
+    if not re.search(r"(?i)Sovereign Gold Bond order has been processed", text):
+        return None
+    out = []
+    for m in re.finditer(r"\bSGB(\d\d)(\d\d)(\d\d)\s+(\d+)\s+(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?)", text):
+        y0, y1, ser = m.group(1), m.group(2), int(m.group(3))
+        out.append({"kind": "trade", "company": True, "primary": True, "date": received.date().isoformat(), "asset_class": "Gold",
+                    "asset_hint": f"SGB 20{y0}-{y1} Series {_ROMAN[ser] if ser < len(_ROMAN) else ser}",
+                    "type": "Buy", "units": int(m.group(4)), "price": money(m.group(5)) / int(m.group(4)), "amount": money(m.group(5))})
+    return out or None
+
+
 def parse_invest(sender, subject, body, received):
     s = sender.lower()
     text = flat(body)
+    for f in (lambda: corporate_action(subject, text, received), lambda: ipo_allotment(subject, text, received),
+              lambda: gold_bond_order(text, received)):
+        r = f()
+        if r is not None:
+            return r
     if "cdslindia" in s and re.search(r"transactions in your demat", subject, re.I):
         return cdsl_demat(subject, text, received)
     if "coinmailer.zerodha" in s and re.search(r"allotment", subject, re.I):

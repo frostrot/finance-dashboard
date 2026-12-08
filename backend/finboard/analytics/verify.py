@@ -6,7 +6,9 @@ Independent checks (disagreement measured BEFORE any authority correction; these
                          alert-reported balance (+-Rs 1). Pass when >= THRESHOLDS["alert_rollforward_share"] of the
                          account's pairs agree (accounts with < 10 pairs are skipped)
   cas_pre_correction     per instrument in the latest CAS (registrar and depository): units from the ledger WITHOUT
-                         the document-derived and cas_adjust trades vs the CAS units at its date (agreement within
+                         the trades that statement family made (registrar: trades a registrar CAS created; depository:
+                         its adjustments) vs the CAS units at its date; mail, alerts and other documents (tradebooks,
+                         exchange alerts) count, being independent of the CAS (agreement within
                          0.5 % or 0.01 units). Pass when the agreeing share >= THRESHOLDS["cas_pre_correction_share"];
                          the number and value of cas_adjust corrections are reported (value share <=
                          THRESHOLDS["cas_adjust_value_share"] of investments)
@@ -84,17 +86,24 @@ SIGN = {"Buy": 1, "SIP": 1, "Bonus": 1, "Split": 1, "Sell": -1, "Interest": 0}
 
 def cas_pre_correction(con, investments_value):
     trades = store.trades(con, include_family=True)
+    made_by = {}                  # trade id -> kind of the document that created it
+    for tid, kind in con.execute("""SELECT ts.trade_id, d.kind FROM trade_source ts JOIN source s ON s.id = ts.source_id
+                                    JOIN document d ON d.id = s.document_id WHERE ts.role = 'created'"""):
+        made_by[tid] = kind
+    own = {"registrar": {"cas_mf"}, "depository": {"cas_demat"}}
     out = []
     for r in store.reconciliation(con):
         mine = [t for t in trades if t["instrument_key"] == r["instrument_key"] and (t.get("investor") or None) == (r.get("investor") or None)]
-        units = sum(SIGN.get(t["type"], 0) * t["units"] for t in mine
-                    if t["date"] <= r["as_of"] and t["origin"] not in ("document", "cas_adjust"))
+        # a bonus or split is sized from the ledger and the price feed's ratio, so it counts even when the statement placed it
+        indep = [t for t in mine if (t["origin"] != "cas_adjust" or t["type"] in ("Bonus", "Split"))
+                 and made_by.get(t["id"]) not in own.get(r["scope"], set()) - ({"cas_demat"} if t["type"] in ("Bonus", "Split") else set())]
+        units = sum(SIGN.get(t["type"], 0) * t["units"] for t in indep if t["date"] <= r["as_of"])
         src = r["source_units"] or 0
         ok = abs(units - src) <= max(0.01, 0.005 * abs(src))
-        has_prov = any(t["origin"] not in ("document", "cas_adjust") for t in mine)
-        reason = None if ok else ("no provisional trades: known only from documents" if not has_prov else
-                                  "provisional ledger has more units than the statement" if units > src else
-                                  "provisional ledger has fewer units than the statement")
+        has_prov = bool(indep)
+        reason = None if ok else ("no independent trades: known only from this statement" if not has_prov else
+                                  "independent sources have more units than the statement" if units > src else
+                                  "independent sources have fewer units than the statement")
         out.append({"ok": ok, "instrument": r["instrument_key"], "label": r["instrument"], "scope": r["scope"],
                     "as_of": r["as_of"], "statement_units": src, "provisional_units": round(units, 6), "reason": reason})
     adj = [t for t in trades if t["origin"] == "cas_adjust"]

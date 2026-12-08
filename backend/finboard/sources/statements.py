@@ -286,3 +286,28 @@ def account_statement(bank, text, fname):
         lo = dt.datetime.strptime(period.group(1).replace("/", "-"), "%d-%m-%Y").date().isoformat()
         hi = dt.datetime.strptime(period.group(2).replace("/", "-"), "%d-%m-%Y").date().isoformat()
     return {"account": acct, "rows": rows, "date_from": lo, "date_to": hi}
+
+
+# ---------------------------------------------------------------- broker contract note (SEBI common format)
+_CN_DATE = re.compile(r"Trade Date\s*:?\s*(\d{2})[-/](\d{2})[-/](\d{4})")
+_CN_ROW = re.compile(r"^(IN[EF][A-Z0-9]{9}) (.+?) (-?\d+) ([\d.]+) ([\d.]+) ([\d.]+) (-?[\d,]+\.\d+) (-?\d+) ([\d.]+) ([\d.]+) ([\d.]+) "
+                     r"(-?[\d,]+\.\d+) (-?\d+) (-?[\d,]+\.\d+)$", re.M)
+
+
+def contract_note(text):
+    """A contract note's equity summary: per security, bought and sold quantity at the weighted average price after
+    brokerage ('ISIN Name BuyQty WAP Brokerage WAP-after Total SellQty WAP Brokerage WAP-after Total NetQty Net').
+    Returns {date, rows: [{isin, name, side, units, price, amount}]} or None."""
+    if not re.search(r"Contract Note", text, re.I):
+        return None
+    d = _CN_DATE.search(text)
+    rows = []
+    for m in _CN_ROW.finditer(text):
+        for side, q, wap, tot in (("buy", 3, 6, 7), ("sell", 8, 11, 12)):
+            units = abs(int(m.group(q)))
+            if units:
+                rows.append({"isin": m.group(1), "name": m.group(2).strip(), "side": side, "units": units,
+                             "price": float(m.group(wap)), "amount": abs(float(m.group(tot).replace(",", "")))})
+    if not d or not rows:
+        return None
+    return {"date": f"{d.group(3)}-{d.group(2)}-{d.group(1)}", "rows": rows}

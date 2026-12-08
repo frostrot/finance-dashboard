@@ -65,7 +65,7 @@ def _platform(con, iid, row, doc, inv=None):
 
 
 def _apply_exact(con, doc, payload):
-    from .invest import CLAIM
+    from .invest import CLAIM, PRIMARY
     inv = _inv(payload)
     lo, hi = doc["date_from"], doc["date_to"]
     stats = {"confirmed": 0, "corrected": 0, "added": 0, "removed": 0}
@@ -73,6 +73,7 @@ def _apply_exact(con, doc, payload):
     by_asset = {a: [] for a in payload.get("assets") or []}
     for i, r in enumerate(payload["rows"]):
         by_asset.setdefault(r["asset"], []).append((i, r))
+    primary = f"AND COALESCE(note, '') NOT LIKE '{PRIMARY}%'" if doc["kind"] == "tradebook" else ""
     for asset, trs in by_asset.items():
         x = E.find_instrument(con, asset)
         if not x and not trs:
@@ -80,7 +81,7 @@ def _apply_exact(con, doc, payload):
         iid = x or _iid(con, asset, cls_of.get(asset))
         led = [dict(t) for t in con.execute(
             f"""SELECT id, date, type, units, price, amount_p, account_id FROM trade WHERE instrument_id=? AND type IN ('Buy','SIP','Sell')
-                AND date BETWEEN date(?, '-4 day') AND date(?, '+4 day') AND {CLAIM} ORDER BY id""", (iid, lo, hi, inv or ""))]
+                AND date BETWEEN date(?, '-4 day') AND date(?, '+4 day') AND {CLAIM} {primary} ORDER BY id""", (iid, lo, hi, inv or ""))]
         used = set()
         for i, r in sorted(trs, key=lambda x: (x[1]["date"], x[0])):
             amt = r.get("amount") or round(r["units"] * r["price"], 2)

@@ -42,6 +42,9 @@ def statement(con, text, meta, fname):
     dp = statements.dp_holdings(text)
     if dp is not None:
         return dp_statement(con, dp, meta, fname)
+    cn = statements.contract_note(text)
+    if cn is not None:
+        return contract_note_trades(con, cn, meta, fname, text)
     if "Trades executed" in sub or statements.NSE_ROW.search(text):
         return nse_trades(con, text, meta, fname)
     # nps/ppf/bank statements carry their own identity (PRAN, account number); trade documents need the owner
@@ -151,6 +154,18 @@ def nse_trades(con, text, meta, fname):
     return {"trades": len(rows), "date": day}
 
 
+def contract_note_trades(con, cn, meta, fname, text):
+    """A broker's contract note: that day's fills per security (an exchange-kind document: confirms or adds)."""
+    from ..core.parsers import broker_name
+    smap = SymbolMap(con)
+    rows = [{"asset": smap.resolve(r["isin"], r["name"]) or r["name"], "cls": "Stocks", "date": cn["date"], "side": r["side"],
+             "units": r["units"], "price": r["price"], "amount": r["amount"], "isin": r["isin"]} for r in cn["rows"]]
+    broker = broker_name(*((meta or {}).get(k) or "" for k in ("sender", "subject", "body"))) or broker_name(text[:3000])
+    save_trades(con, fname, "exchange", rows, cn["date"], cn["date"], platform=broker, file_name=fname,
+                investor=doc_investor(meta, text[:5000]))
+    return {"trades": len(rows), "date": cn["date"]}
+
+
 def doc_investor(meta, text="", stated_email=None):
     """Whose document (None = the user): the investor whose registered email the document states, else the owner of the
     mailbox it arrived in (config gmail.accounts[].investor). A statement in the user's own name and email stays theirs
@@ -254,7 +269,8 @@ def tradebook_csv(con, path):
             smap = smap or SymbolMap(con)
             name = smap.resolve(r["isin"], r["symbol"]) or r["symbol"]
         out.append({"asset": name, "cls": "Mutual Funds" if mf else "Stocks", "date": r["date"], "side": r["side"], "units": r["units"],
-                    "price": r["price"], "trade_id": r.get("trade_id"), "platform": MF_PLATFORM.get(BROKER, BROKER) if mf else BROKER})
+                    "price": r["price"], "trade_id": r.get("trade_id"), "isin": r.get("isin") or None,
+                    "platform": MF_PLATFORM.get(BROKER, BROKER) if mf else BROKER})
     save_trades(con, f"{_sha(path)[:10]}_{path.name}", "tradebook", out, file_name=path.name)
     return {"rows": len(out)}
 
