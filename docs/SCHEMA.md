@@ -78,7 +78,7 @@ replay. **L** = ledger, recomputed by resolve. **A** = analytics-derived (define
 | table | key columns | notes |
 |---|---|---|
 | `raw_message` | `id`, `ref` UNIQUE (opaque: email Message-ID, `sms:<Messages guid>`, older `sms:<rowid>`), `channel`, `mailbox`, `received` (19-char CHECK), `sender`, `subject`, `body`, `captured` | Every email and SMS, stored once and never changed. A compatibility view `raw_messages` serves the capture modules. |
-| `document` | `id`, `doc_key` UNIQUE, `kind` (CHECK list), `file_name`, `sha1`, `received`, `sender`, `subject`, `account_id`, `platform`, `date_from`, `date_to`, `payload` JSON, `added` | One row per parsed statement, CAS, tradebook, passbook or seed sheet. `payload` holds the parsed rows, so a rebuild needs no PDF and no password (shapes are listed in `store/documents.py`). |
+| `document` | `id`, `doc_key` UNIQUE, `kind` (CHECK list), `file_name`, `sha1`, `received`, `sender`, `subject`, `account_id`, `platform`, `date_from`, `date_to`, `payload` JSON, `added` | One row per parsed statement, CAS, tradebook, order history, crypto ledger or passbook. `payload` holds the parsed rows, so a rebuild needs no PDF and no password (shapes are listed in `store/documents.py`). |
 | `manual_entry` | `id`, `kind` (balance/trade/valuation), `account_id`, `instrument_id`, `as_of`, `amount_p`, `units`, `note` | Facts only the user knows. |
 | `state` | `k`, `v` | Sync cursors, plus `ledger_version` and `ledger_resolved_at`. |
 | `runs` | `id`, `job`, `started`, `finished`, `ok`, `detail` | Job log. |
@@ -120,7 +120,7 @@ replay. **L** = ledger, recomputed by resolve. **A** = analytics-derived (define
 |---|---|---|
 | `txn` | `id` (= uid as an integer), `uid`, `account_id`, `ts`, `date` (generated), `direction`, `amount_p` (>0), `currency`, `amount_orig`, `merchant_id`, `merchant_raw`, `category_id`, `kind`, `rail`, `ref`, `counterparty`, `balance_after_p`, `description`, `origin` (alert statement card_statement nach_fill) | UNIQUE(uid); UNIQUE(account_id, ref, direction) WHERE ref is set. uid = hash(account key, network reference, direction) when a reference exists, else hash(account key, date, direction, amount, earliest-received source) at first sight. Facts are processed in received order, so live capture order and a rebuild give the same uid (C12). |
 | `txn_source` | `txn_id`, `source_id`, `role` (primary duplicate confirmed amount confirmation nach) | PK(txn_id, source_id, role) |
-| `trade` | `id`, `uid`, `account_id` (platform), `instrument_id`, `date`, `type`, `units`, `price`, `amount_p`, `origin` (seed document evidence alert inferred pending assert epf bank_rule cas_adjust manual), `estimated`, `note` | UNIQUE(uid). uid = hash(origin, creating source key, instrument key, type); corrections by later documents keep it. |
+| `trade` | `id`, `uid`, `account_id` (platform), `instrument_id`, `date`, `type`, `units`, `price`, `amount_p`, `origin` (document evidence alert inferred pending assert epf bank_rule cas_adjust manual), `estimated`, `note` | UNIQUE(uid). uid = hash(origin, creating source key, instrument key, type); corrections by later documents keep it. |
 | `trade_source` | `trade_id`, `source_id`, `role` (created confirmed corrected repriced matched) | PK(trade_id, source_id, role) |
 | `card_cycle` | `id` (= uid as an integer), `uid`, `account_id`, `statement_date` (printed, else the earliest statement notice; NULL when only reminders were seen), `due_date`, `total_due_p`, `min_due_p`, `credit_limit_p`, `notices` | One per billing cycle. UNIQUE(account_id, due_date). Notices merge on (card, due date). A notice without a due date joins the card's cycle due 10..35 days after its statement date, or an undated one within 10 days. Totals come from the latest statement notice; reminders only fill gaps. |
 | `card_cycle_source` | `cycle_id`, `source_id`, `role` (statement/reminder) | Every contributing message or document. |
@@ -229,9 +229,8 @@ SELECT role, source_kind, source_key, received, sender, subject, file_name FROM 
 python -m finboard rebuild | resolve | replay [sender] | reparse "from:x"   derived data from sources
 python -m finboard verify | gate                                            checks against independent truth
 python -m finboard balance <amount> [account]                              a manual balance (scripts/set-balance.sh)
-python -m finboard seed [trades.xlsx]                                       a seed spreadsheet as a document
 python -m finboard tick | nightly | live | history | mail | sms | organize | inbox | snapshot | watch
-python -m finboard migrate <old.db> <new.db> [--seed xlsx]                  import a file of the previous schema
+python -m finboard migrate <old.db> <new.db>                                import a file of the previous schema
 ```
 Only jobs that rewrite facts or the ledger hold `<db>.lock`. Capture (each message's facts are written in one
 transaction) and network-bound price jobs never take it. The watcher resolves at most once per 30 s, plus once at the
@@ -242,7 +241,7 @@ end of a burst, and serves `state.resolve_requested` (set by `POST /api/rules/ca
 | data | where | why |
 |---|---|---|
 | emails and SMS | `raw_message` | Messages can be purged and mail deleted. |
-| parsed statements, CAS, tradebooks, passbooks, seed sheet | `document.payload` | Opening a PDF needs Keychain passwords; the payload makes rebuilds offline. The PDFs stay in `data/processed` for re-parsing with new parsers. |
+| parsed statements, CAS, tradebooks, passbooks, order histories, crypto ledgers | `document.payload` | Opening a PDF needs Keychain passwords; the payload makes rebuilds offline. The PDFs stay in `data/processed` for re-parsing with new parsers. |
 | manual balances | `manual_entry` | Only the user knows them. |
 | daily valuations as seen | `snapshot` | That day's prices and balances; history before balance anchors existed. |
 | sync cursors, intake seen-list | `state` | Avoid re-downloading. |
@@ -267,8 +266,8 @@ end of a burst, and serves `state.resolve_requested` (set by `POST /api/rules/ca
 ## 10. History
 The previous schema (2026, "v2": free-text `txns`/`trades` tables, provenance as concatenated strings) ran until
 2026-12-03. Its data was imported with `python -m finboard migrate`, behind a gate comparing old and new on every
-measure. Everything not derivable was carried over: raw messages, parsed documents, manual balances, the seed sheet,
-prices and cursors. The v2 code was then removed. Results of the import (counts and percentages only):
+measure. Everything not derivable was carried over: raw messages, parsed documents, manual balances, the seed sheet
+(since removed, 2026-12-08: all trades now come from messages and documents), prices and cursors. The v2 code was then removed. Results of the import (counts and percentages only):
 
 | measure | result |
 |---|---|

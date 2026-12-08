@@ -19,16 +19,22 @@ from .invest import add, tsrc
 ORDER = {"exchange": 0, "tradebook": 1, "cas_mf": 2}
 
 
-def save(con, doc_key, kind, rows, date_from=None, date_to=None, assets=(), platform=None, meta=None, file_name=None, investor=None):
-    """rows: [{asset, cls, date, side: buy|sell, units, price, amount?, trade_id?, platform?}] with instruments resolved.
-    investor: whose statement (None = the user); it is authoritative only for that person's trades (core/investors.py)."""
+def save(con, doc_key, kind, rows, date_from=None, date_to=None, assets=(), platform=None, meta=None, file_name=None, investor=None,
+         holdings=None):
+    """rows: [{asset, cls, date, side: buy|sell, units, price, amount?, trade_id?, platform?, estimated?, note?}] with
+    instruments resolved. investor: whose statement (None = the user); it is authoritative only for that person's trades
+    (core/investors.py). holdings: {as_of, rows: [{asset, cls, units}]}, the balance the statement states on its platform
+    (applied by invest.confirmed_balances)."""
     from .documents import save as save_doc
-    if not rows and not assets:
+    if not rows and not assets and not holdings:
         return None
-    lo = date_from or min(r["date"] for r in rows)
-    hi = date_to or max(r["date"] for r in rows)
+    dates = [r["date"] for r in rows] + ([holdings["as_of"]] if holdings else [])
+    lo = date_from or min(dates)
+    hi = date_to or max(dates)
     allassets = sorted(set(assets) | {r["asset"] for r in rows})
     payload = {"rows": rows, "assets": allassets}
+    if holdings:
+        payload["holdings"] = holdings
     if investor:
         payload["investor"] = investor
     return save_doc(con, kind, doc_key, payload, lo, hi, platform=platform, meta=meta, file_name=file_name)
@@ -120,6 +126,7 @@ def _apply_exchange(con, doc, payload):
     from .invest import CLAIM
     inv = _inv(payload)
     stats = {"matched": 0, "repriced": 0, "added": 0, "review": 0}
+    moved = set()
     for i, r in enumerate(payload["rows"]):
         iid = _iid(con, r["asset"], r.get("cls"))
         typ = ("Sell",) if r["side"] == "sell" else ("Buy", "SIP")
@@ -136,7 +143,7 @@ def _apply_exchange(con, doc, payload):
                 if t["account_id"] is None and (not inv or abs(oq - r["units"]) < 1e-6):
                     con.execute("UPDATE trade SET account_id=? WHERE id=?", (aid, t["id"]))
         if abs(oq - r["units"]) < 1e-6:
-            if any(abs((t["price"] or 0) - r["price"]) > 0.005 * r["price"] for t in led):
+            if not r.get("estimated") and any(abs((t["price"] or 0) - r["price"]) > 0.005 * r["price"] for t in led):
                 for t in led:
                     con.execute("UPDATE trade SET price=?, amount_p=? WHERE id=?", (r["price"], P(r["price"] * t["units"]), t["id"]))
                     tsrc(con, t["id"], "repriced", document_id=doc["id"], line=i)
@@ -147,8 +154,23 @@ def _apply_exchange(con, doc, payload):
                 stats["matched"] += 1
         elif oq < r["units"]:
             missing = round(r["units"] - oq, 6)
+            # a depository movement seen before this confirmation was added at its settlement date (trade day + 1..6
+            # calendar days): it is this fill, not another one. Move it to the trade day at the exchange price.
+            settled = next((dict(t) for t in con.execute(
+                f"""SELECT * FROM trade WHERE instrument_id=? AND type IN ({','.join('?' * len(typ))}) AND origin='evidence'
+                    AND date > date(?, '+1 day') AND date <= date(?, '+6 day') AND ABS(units - ?) < 1e-6 AND {CLAIM}
+                    ORDER BY date, id""", (iid, *typ, r["date"], r["date"], missing, inv or ""))
+                if t["id"] not in moved), None)
+            if settled:
+                moved.add(settled["id"])
+                con.execute("UPDATE trade SET date=?, price=?, amount_p=? WHERE id=?",
+                            (r["date"], r["price"], P(r["price"] * missing), settled["id"]))
+                tsrc(con, settled["id"], "corrected", document_id=doc["id"], line=i)
+                stats["settled"] = stats.get("settled", 0) + 1
+                continue
             add(con, iid, r["date"], "Sell" if r["side"] == "sell" else "Buy", missing, r["price"], P(missing * r["price"]), "document",
-                _platform(con, iid, r, doc, inv), document_id=doc["id"], line=i)
+                _platform(con, iid, r, doc, inv), estimated=int(bool(r.get("estimated"))), note=r.get("note"),
+                document_id=doc["id"], line=i)
             stats["added"] += 1
         else:
             stats["review"] += 1

@@ -1,4 +1,4 @@
-"""Documents (statements, CAS, tradebooks, passbooks, seed sheet): stored once with their parsed payload, then expanded
+"""Documents (statements, CAS, tradebooks, passbooks): stored once with their parsed payload, then expanded
 into facts. `expand_all` re-creates every document's facts during a rebuild, without the PDF or its password.
 
 payload shapes (all JSON):
@@ -6,14 +6,13 @@ payload shapes (all JSON):
   card_statement  {account, rows: [{date, desc, amount, credit}], terms: {statement_date, due_date, min_due,
                    credit_limit}, total_due}
   bank_balance    {account, ts, balance}
-  exchange / tradebook / cas_mf   {rows: [{asset, cls, date, side, units, price, amount?, trade_id?, platform?}],
-                   assets: [...]}  (applied to trades by resolve: store/authority.py)
+  exchange / tradebook / cas_mf   {rows: [{asset, cls, date, side, units, price, amount?, trade_id?, platform?, estimated?,
+                   note?}], assets: [...], holdings?: {as_of, rows: [{asset, cls, units}]}}  (applied to trades by resolve: store/authority.py)
   cas_demat       {scope, as_of, rows: [{asset, isin, name, units, source, broker}]}
   epf_passbook    output of sources/epf_passbook.parse()
   nps_statement   {date, units: {scheme: units}, nav: {...}, value, contributed, pran?}
   ppf_statement   {date, value}
   rta_statement   {rows: [{date, asset, platform, direction, units, amount, nav}]}
-  seed_sheet      {rows: [{row, date, asset_class, asset, type, units, price, amount}]}
 """
 import datetime as dt
 import json
@@ -133,7 +132,7 @@ def expand(con, did):
             con.execute("""INSERT INTO holding_snapshot(document_id, account_id, instrument_id, instrument_hint, isin, as_of, units, scope)
                            VALUES(?,?,?,?,?,?,?,?)""",
                         (did, aid, iid, r.get("asset") or r.get("name"), r.get("isin"), p["as_of"], r["units"], p.get("scope", "depository")))
-    # exchange, tradebook, cas_mf, seed_sheet: applied to the trade ledger by resolve (store/authority.py, store/invest.py)
+    # exchange, tradebook, cas_mf: applied to the trade ledger by resolve (store/authority.py, store/invest.py)
     return did
 
 

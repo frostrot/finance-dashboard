@@ -125,7 +125,7 @@ def apply_account_config(con):
               or (a["last4"] and "?" not in a["last4"] and msgs[0] >= 3 and msgs[1] >= 2))
         status = "confirmed" if ok else "unconfirmed"
         con.execute("UPDATE account SET owner=?, status=?, included=? WHERE id=?",
-                    (owner, status, int(ok and (owner == "self" or household)), a["id"]))
+                    (owner, status, int(bool(ok) and (owner == "self" or household)), a["id"]))
     return {"merged": merged, "unconfirmed": con.execute("SELECT COUNT(*) FROM account WHERE status='unconfirmed'").fetchone()[0]}
 
 
@@ -153,7 +153,6 @@ def resolve(con):
             step("cash", lambda: cash.build(con))
             step("uids", lambda: cash.assign_uids(con))
             step("card_cycles", lambda: cards.build(con))
-            step("seed", lambda: invest.seed(con))
             step("alert_trades", lambda: invest.alert_trades(con))
             step("evidence", lambda: invest.evidence(con))
             step("documents", lambda: len(authority.apply_all(con)))
@@ -164,6 +163,7 @@ def resolve(con):
             step("epf", lambda: invest.epf(con))
             step("confirmed_balances", lambda: invest.confirmed_balances(con))
             step("bank_rules", lambda: invest.bank_rules(con))
+            step("ppf", lambda: invest.ppf_deposits(con))
             step("platforms", lambda: invest.platform_evidence(con))
             step("links", lambda: links.build(con))
             step("price_factors", lambda: __import__("finboard.store.market", fromlist=["x"]).calibrate_feeds(con))

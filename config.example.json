@@ -12,14 +12,6 @@
   },
   "document_password_templates": [],
   "_document_password_templates_comment": "extra statement-password rules for your banks, e.g. \"{N4}{id:hdfc_customer}\". Fields are listed in README step 3. Built-in rules cover the common ones.",
-  "importer": {
-    "_comment": "Optional one-time import of an existing trade log (columns: Date, Asset Class, Asset Name, Type, Units, Price, Total Amount): python -m finboard seed path/to/file.xlsx. Statements override it for every period they cover.",
-    "file": "data/seed/trades.xlsx",
-    "sheet": "Sheet1",
-    "us_stocks": [],
-    "unlisted": [],
-    "rename": {}
-  },
   "watch_folders": [
     "~/Downloads"
   ],

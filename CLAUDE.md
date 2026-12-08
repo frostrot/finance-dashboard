@@ -36,7 +36,7 @@ Follow README.md "Setup". Key commands:
   employer, family names, amounts, account numbers, dates). Institution knowledge is fine only as a *format*
   (a parser for "how HDFC words an alert", a broker name map). Everything about the person (which accounts are
   theirs, who family is, where they invest from, known balances) goes in `config.json` rules. Every fix must also
-  work for a user with different banks, brokers and no seed sheet; add a synthetic test in another bank's wording.
+  work for a user with different banks and brokers; add a synthetic test in another bank's wording.
 
 ## Conventions
 - Storage is `backend/finboard/store/` and its contract is docs/SCHEMA.md (layers, keys, views). Sources only

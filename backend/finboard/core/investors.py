@@ -75,10 +75,34 @@ def same(a, b):
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 
+_PAN = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
+
+
+def of_pan(pan):
+    """A PAN printed in a document -> investor name, or None. Each investor's PAN is kept in Keychain (service
+    finboard-cas) as `id:<mailbox label>_pan` (or `id:<investor name, lower case>_pan`); the user's own is `pan`."""
+    if not pan:
+        return None
+    from ..sources.gmail import secret
+    for b in _boxes():
+        inv = (b.get("investor") or "").strip()
+        if not inv:
+            continue
+        for key in sorted({f"id:{b.get('label') or inv.lower()}_pan", f"id:{inv.lower()}_pan"}):
+            v = secret("finboard-cas", key)
+            if v and v.strip().upper() == pan.upper():
+                return inv
+    return None
+
+
 def from_text(text):
-    """The first configured investor whose mailbox address appears in a document's text, else None."""
+    """The first configured investor whose mailbox address or PAN appears in a document's text, else None."""
     for m in _EMAIL.finditer(text or ""):
         inv = of_email(m.group(0))
+        if inv:
+            return inv
+    for m in _PAN.finditer(text or ""):
+        inv = of_pan(m.group(0))
         if inv:
             return inv
     return None

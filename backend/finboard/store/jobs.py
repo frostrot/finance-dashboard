@@ -4,11 +4,11 @@
     mail      Gmail capture + process                  sms       Messages capture + process
     organize  Gmail labels                             inbox     documents (store/inbox.py)
     resolve   derived ledger (one transaction)         snapshot  today's valuation (analytics.materialize)
-    verify    acceptance checks (analytics.verify)     seed      import a trade-log spreadsheet [path.xlsx]
+    verify    acceptance checks (analytics.verify)
     rescan    re-classify the last N days of Gmail     watch     real-time SMS/Gmail (finboard/watch.py)
     tick      live mail sms organize inbox resolve snapshot
     nightly   history + tick + verify
-Only jobs that rewrite facts or the ledger (inbox, resolve, seed) hold pipeline_lock(<db>.lock); capture writes each
+Only jobs that rewrite facts or the ledger (inbox, resolve) hold pipeline_lock(<db>.lock); capture writes each
 message atomically and price fetches are network-bound, so neither blocks the watcher (N7)."""
 import contextlib
 import datetime as dt
@@ -33,9 +33,6 @@ def one(con, name):
     if name in ("mail", "sms", "organize"):
         from ..sources import gmail, organize, sms
         return {"mail": gmail.run, "sms": sms.run, "organize": organize.run}[name](con)
-    if name == "seed":
-        from ..sources import importer
-        return importer.run(con, ARGS[0] if ARGS else None)
     if name == "rescan":
         from ..sources import gmail, organize
         days = int(ARGS[0]) if ARGS else 30
@@ -57,7 +54,7 @@ def one(con, name):
     raise SystemExit(__doc__)
 
 
-LOCKED = {"inbox", "resolve", "seed"}     # read-modify-write of facts/ledger. Capture (mail, sms, organize) only appends raw messages
+LOCKED = {"inbox", "resolve"}     # read-modify-write of facts/ledger. Capture (mail, sms, organize) only appends raw messages
                                  # and per-message facts atomically, and live/history are network-bound: no lock (N7)
 COALESCE_S = 30
 

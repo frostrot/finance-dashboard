@@ -160,6 +160,9 @@ def price_on(con, iid, date, window=7):
             if inst["asset_class"] == "Crypto":
                 sym = E.cfg().get("yahoo_overrides", {}).get(inst["name"], f"{inst['name']}-INR")
             _, hist = yahoo_chart(sym, rng="10y")
+            if inst["provider"] == "yahoo_usd":                # the cache is in rupees (store/prices.py does the same)
+                from .store import fx_rate
+                hist = {d: v * fx_rate(con, "USD", d) for d, v in hist.items() if fx_rate(con, "USD", d)}
         con.executemany("INSERT OR IGNORE INTO price(instrument_id, date, price) VALUES(?,?,?)", [(iid, d, v) for d, v in hist.items()])
     except Exception:
         return None

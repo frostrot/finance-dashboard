@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS document (
     id INTEGER PRIMARY KEY,
     doc_key TEXT NOT NULL UNIQUE,          -- file name / content hash: identity of the document
     kind TEXT NOT NULL CHECK (kind IN ('bank_statement','card_statement','cas_mf','cas_demat','exchange','tradebook',
-                                       'epf_passbook','nps_statement','ppf_statement','rta_statement','bank_balance','seed_sheet')),
+                                       'epf_passbook','nps_statement','ppf_statement','rta_statement','bank_balance')),
     file_name TEXT, sha1 TEXT, received TEXT, sender TEXT, subject TEXT,
     account_id INTEGER REFERENCES account(id),
     platform TEXT, date_from TEXT {_d('date_from')}, date_to TEXT {_d('date_to')},
@@ -265,7 +265,7 @@ CREATE TABLE IF NOT EXISTS trade (
     date TEXT NOT NULL {_d('date')},
     type TEXT NOT NULL CHECK (type IN ('Buy','SIP','Sell','Bonus','Split','Interest')),
     units REAL NOT NULL, price REAL, amount_p INTEGER NOT NULL,
-    origin TEXT NOT NULL CHECK (origin IN ('seed','document','evidence','alert','inferred','pending','assert','epf','bank_rule','cas_adjust','manual')),
+    origin TEXT NOT NULL CHECK (origin IN ('document','evidence','alert','inferred','pending','assert','epf','bank_rule','cas_adjust','manual')),
     estimated INTEGER NOT NULL DEFAULT 0,  -- 1 = an estimate (e.g. EPF contribution inferred from a salary credit)
     note TEXT
 );

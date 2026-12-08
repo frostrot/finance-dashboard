@@ -26,7 +26,7 @@ fi
 # Browser automation (optional): needs a Chromium browser (Brave/Chrome)
 if command -v npm >/dev/null; then (cd automation && npm ci --silent) || echo "npm install failed (automation is optional)"; fi
 
-mkdir -p data/{inbox,processed,failed,backups,seed,ref} logs
+mkdir -p data/{inbox,processed,failed,backups,ref} logs
 [ -f config.json ] || { cp config.example.json config.json; echo "created config.json from config.example.json, edit it next"; }
 
 # privacy guard: personal terms for the pre-commit scan, derived from your local config (never committed)

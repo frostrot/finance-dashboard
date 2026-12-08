@@ -43,10 +43,11 @@ cash        alerts (received order; one row per network reference; SMS/email twi
             → NACH fill → bank statements (authoritative in their window) → one row per reference
 uids        (account, network reference, direction) or (account, date, direction, amount, first source)
 card cycles statement + reminder notices → one cycle per (card, due date)
-trades      seed sheet → trade alerts → evidence (depository movements, MF allotments)
+trades      trade alerts → evidence (depository movements, MF allotments)
             → authoritative documents (exchange → tradebook → registrar CAS) → depository holdings correction
 classify    kind, category, merchant, payment rail (config rules; kind matrix per account type)
-            → SIP inference from bank debits → EPF → confirmed balances (config) → bank-only investments (config)
+            → SIP inference from bank debits → EPF → confirmed balances (config, and balances statements state)
+            → bank-only investments (config) → PPF deposits from bank debits
 links       card settlement, family / own transfers, investment funding, redemption payout, refunds
 calibration feed-to-fill price factors (corporate actions the price feed misses)
 sync        upsert by uid into the real tables; ledger_version bumps only when something changed
@@ -59,7 +60,7 @@ Sources describe the same event differently (bank: debit date; fund house: NAV d
 
 | Domain | Highest → lowest |
 |---|---|
-| Investments | MF registrar CAS → broker tradebook → exchange trade alert → allotment email → fund-house SMS → inferred from a bank debit → seed spreadsheet |
+| Investments | MF registrar CAS → broker tradebook → exchange trade alert → allotment email → fund-house SMS → inferred from a bank debit |
 | Bank cash | bank account statement → SMS/email alert → NACH-count fill → manual balance |
 | Card | card statement (billed amount, including surcharge and markup) merged into the alert row (exact time, merchant) |
 | Holdings check | depository CAS corrects stock units; registrar CAS is exact for MF units |

@@ -102,15 +102,13 @@ def test_bank_debit_funds_the_trade_from_a_tradebook(con):
 
 def test_registrar_statement_is_exact_and_provenance_is_rows_not_strings(con):
     from finboard.store import authority
-    documents.save(con, "seed_sheet", "seed", {"rows": [
-        {"row": 2, "date": "2026-01-05", "asset_class": "Mutual Funds", "asset": "FUND A", "type": "SIP", "units": 100.0, "price": 50, "amount": 5000},
-        {"row": 3, "date": "2026-02-05", "asset_class": "Mutual Funds", "asset": "FUND A", "type": "SIP", "units": 99.0, "price": 50, "amount": 4950}]})
+    seed(con, [("2026-01-05", "FUND A", "SIP", 100.0, 50, "Mutual Funds"), ("2026-02-05", "FUND A", "SIP", 99.0, 50, "Mutual Funds")])
     authority.save(con, "cas1", "cas_mf", [{"asset": "FUND A", "cls": "Mutual Funds", "date": "2026-01-06", "side": "buy", "units": 100.25, "price": 49.88}],
                    "2026-01-01", "2026-03-31", assets=["FUND A"])
     for _ in range(3):
         pipeline.resolve(con)
     rows = con.execute("SELECT date, units, origin FROM trade").fetchall()
-    assert [tuple(r) for r in rows] == [("2026-01-06", 100.25, "seed")]
+    assert [tuple(r) for r in rows] == [("2026-01-06", 100.25, "alert")]
     roles = sorted(r[0] for r in con.execute("SELECT role FROM trade_source"))
     assert roles == ["corrected", "created"]                                   # no growing source strings
 
@@ -415,10 +413,7 @@ def test_fuel_surcharge_line_merges_without_a_shared_name(con):
 
 def test_feed_is_calibrated_to_fills_when_it_misses_a_corporate_action(con):
     from finboard.store import entities as E
-    documents.save(con, "seed_sheet", "seed", {"rows": [
-        {"row": 2, "date": "2026-01-05", "asset_class": "Stocks", "asset": "ACME", "type": "Buy", "units": 10, "price": 500, "amount": 5000},
-        {"row": 3, "date": "2026-02-05", "asset_class": "Stocks", "asset": "ACME", "type": "Sell", "units": 10, "price": 520, "amount": 5200},
-        {"row": 4, "date": "2026-04-01", "asset_class": "Stocks", "asset": "ACME", "type": "Buy", "units": 1, "price": 99, "amount": 99}]})
+    seed(con, [("2026-01-05", "ACME", "Buy", 10, 500, "Stocks"), ("2026-02-05", "ACME", "Sell", 10, 520, "Stocks"), ("2026-04-01", "ACME", "Buy", 1, 99, "Stocks")])
     iid = E.instrument(con, "ACME", "Stocks")
     for d, p in (("2026-01-05", 100.0), ("2026-02-05", 104.0), ("2026-03-01", 101.0), ("2026-04-01", 100.0)):
         con.execute("INSERT INTO price(instrument_id, date, price) VALUES(?,?,?)", (iid, d, p))   # feed misses a 5:1 bonus
@@ -429,10 +424,16 @@ def test_feed_is_calibrated_to_fills_when_it_misses_a_corporate_action(con):
 
 
 # ---------------------------------------------------------------- authoritative trade documents (ported from v2)
-def seed(con, rows, key="seed"):
-    documents.save(con, "seed_sheet", key, {"rows": [
-        {"row": i + 2, "date": d, "asset_class": cls, "asset": a, "type": t, "units": u, "price": p, "amount": u * p}
-        for i, (d, a, t, u, p, cls) in enumerate(rows)]})
+def seed(con, rows, key="prior"):
+    """Trades already in the ledger before the documents under test: order mails that name no platform."""
+    import datetime as _dt
+    from finboard.store import store as _store
+    for i, (d, a, t, u, p, cls) in enumerate(rows):
+        ref = f"<{key}-{i}-{d}-{a}@example.com>"
+        _store.capture(con, ref, "email", _dt.datetime.fromisoformat(d + "T09:00:00"), "orders@example.com", "Order", ref)
+        raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (ref,)).fetchone()[0]
+        _store.store(con, {"kind": "trade", "date": d, "asset_hint": a, "asset_class": cls, "type": t, "units": u,
+                           "price": p, "amount": u * p, "platform": None}, raw, "email")
 
 
 def trades(con, name):

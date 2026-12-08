@@ -103,13 +103,15 @@ Keychain values (`security add-generic-password -s finboard-cas -a id:<name>_pan
 `id:` value is tried as a password. Their bank account (seen in that mailbox) counts in your cash only if you want it
 to: mark it `"family"` in `accounts.owners` to keep it out.
 
-### 4. (Optional) Import your existing trade history
-If you kept a trade log spreadsheet (columns: Date, Asset Class, Asset Name, Type, Units, Price, Total Amount):
+### 4. (Optional) Add older statements and exports
+History builds only from your email, SMS and statements; there is no hand-kept trade log. For years your mailbox no
+longer has, drop the platform's own exports into `data/inbox` (or any watch folder): broker tradebooks (CSV), order
+histories (XLSX), a crypto exchange's transaction-history CSV, a stock-plan account page (PDF), CAS and depository
+statements. Then:
 ```sh
-.venv/bin/python -m finboard seed path/to/trades.xlsx
+.venv/bin/python -m finboard inbox && .venv/bin/python -m finboard resolve
 .venv/bin/python -m finboard history          # backfill price history for the net-worth chart (2-5 min)
 ```
-Without it, history builds from your email, SMS, statements and broker exports instead.
 
 ### 5. Start the services
 ```sh
@@ -190,7 +192,7 @@ count as saved, not spent), and known balances (`confirmed_balances`).
 - **Data health** (`/health`): job health, emails/SMS no parser understood, holdings vs depository statement
 - Keyboard: `1`-`5` switch pages, `6` data health, `/` search activity, `t` theme, `Esc` closes a detail panel
 - Manual run: `.venv/bin/python -m finboard tick` (run `python -m finboard` for every job: capture, `resolve`, `rebuild`,
-  `replay`, `reparse`, `verify`, `gate`, `seed`, `balance`, ...)
+  `replay`, `reparse`, `verify`, `gate`, `balance`, ...)
 - After a parser fix, re-run it over already-captured mail (no download): `.venv/bin/python -m finboard reparse "from:example-exchange.com"`,
   or everything with `.venv/bin/python -m finboard replay`
 - Email trails can be incomplete (deleted mails, withdrawals with no email). State known facts in `config.json`
@@ -216,8 +218,8 @@ entries with `security delete-generic-password -s finboard-gmail -a <email>` (an
 backend/finboard/
   store/       the database (docs/SCHEMA.md): schema, capture, documents, resolve (cash, trades, cards, links), jobs
   core/        config, lock, mail classification, parsers/ (wording per area; text in, records out)
-  sources/     gmail, sms, organize (Gmail labels), intake + inbox (documents), statements/tradebook/epf (document
-               parsers), prices (public price feeds), importer (seed spreadsheet)
+  sources/     gmail, sms, organize (Gmail labels), intake + inbox (documents), statements/tradebook/epf/order_history/
+               crypto_ledger (document parsers), prices (public price feeds)
   analytics/   read-only views of the ledger: portfolio (FIFO, XIRR, tax), cash flow, recurring, goals, verify
   api/         Flask JSON API (docs/API.md); also serves frontend/dist
   watch.py     real-time watcher; python -m finboard <job> is the single entry point

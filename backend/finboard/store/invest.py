@@ -1,12 +1,14 @@
-"""Trade ledger, recomputed from facts every resolve (precedence: docs/ARCHITECTURE.md):
+"""Trade ledger, recomputed from facts every resolve (precedence: docs/ARCHITECTURE.md). Every trade comes from a
+message, a document or a bank transaction; there is no hand-kept trade log.
 
-  1. seed sheet rows                       (optional bootstrap; documents below override it)
-  2. trade alerts                          (broker / crypto mails with a price, NPS contributions)
-  3. evidence                              (CDSL demat movements, MF allotments, RTA statements): match, correct, add
-  4. authoritative documents               (exchange alerts, tradebooks, MF registrar CAS: store/authority.py)
-  5. depository holdings                   (stocks corrected to the latest CDSL/NSDL statement)
+  1. trade alerts                          (broker / crypto mails with a price, NPS contributions)
+  2. evidence                              (CDSL demat movements, MF allotments, RTA statements): match, correct, add
+  3. authoritative documents               (exchange alerts, tradebooks, MF registrar CAS, crypto ledgers, stock-plan
+                                            pages, order histories: store/authority.py)
+  4. depository holdings                   (every security corrected to the latest CDSL/NSDL statement)
   -- cash classification runs here (cash.classify needs these trades) --
-  6. SIP inference from bank debits, 7. EPF, 8. confirmed balances (config), 9. bank-only investments (config)
+  5. SIP inference from bank debits, 6. EPF, 7. confirmed balances (config, and balances statements state),
+  8. bank-only investments (config), 9. PPF deposits from bank debits
   10. platform from evidence: depository statement, then config platforms; otherwise unknown (never a default)
 
 Every trade carries trade_source rows (which document line / message / evidence / txn made or changed it)."""
@@ -31,7 +33,7 @@ def _source(con, raw_message_id=None, document_id=None, manual_entry_id=None, tx
 
 # a trade query restricted to one investor's accounts (core/investors.py); bind investors.key(inv)
 INV = "COALESCE((SELECT x.investor FROM account x WHERE x.id = account_id), '') = ?"
-# ... or a trade nobody has claimed yet (no account, e.g. a seed-sheet row): another investor's evidence that matches it
+# ... or a trade nobody has claimed yet (no account, e.g. an order mail that names no broker): another investor's evidence that matches it
 # one-to-one makes it theirs instead of adding a duplicate (claim()). For the user ('') this is the same as INV.
 CLAIM = f"(account_id IS NULL OR {INV})"
 
@@ -100,19 +102,7 @@ def held(con, iid, date=None, investor=None, scoped=False):
 SNAP_INV = "COALESCE((SELECT json_extract(d.payload, '$.investor') FROM document d WHERE d.id = holding_snapshot.document_id), '')"
 
 
-# ---------------------------------------------------------------- 1. seed sheet
-def seed(con):
-    n = 0
-    for d in con.execute("SELECT id, payload FROM document WHERE kind='seed_sheet' ORDER BY id").fetchall():
-        for r in json.loads(d["payload"])["rows"]:
-            iid = E.instrument(con, r["asset"], r["asset_class"])
-            add(con, iid, r["date"], r["type"], r["units"], r["price"], P(r["amount"]), "seed", r.get("platform"),
-                document_id=d["id"], line=r.get("row"))
-            n += 1
-    return n
-
-
-# ---------------------------------------------------------------- 2. trade alerts
+# ---------------------------------------------------------------- 1. trade alerts
 def alert_trades(con):
     n = 0
     for ev in con.execute("SELECT * FROM evidence WHERE kind IN ('trade','nps') ORDER BY date, id").fetchall():
@@ -142,7 +132,7 @@ def alert_trades(con):
     return n
 
 
-# ---------------------------------------------------------------- 3. evidence (demat movements, MF allotments)
+# ---------------------------------------------------------------- 2. evidence (demat movements, MF allotments)
 def evidence(con):
     stats = {}
     con.execute("UPDATE evidence SET status=NULL, note=NULL WHERE kind IN ('demat','mf')")
@@ -315,7 +305,7 @@ def _window_pass(con):
                 con.execute("UPDATE evidence SET status='matched', note=? WHERE id=?", (f"consistent over {lo}..{hi}", r["id"]))
 
 
-# ---------------------------------------------------------------- 5. depository holdings
+# ---------------------------------------------------------------- 4. depository holdings
 def snapshot_instruments(con):
     """Statement holdings whose instrument was first seen after the statement was stored get their id now."""
     for h in con.execute("SELECT id, instrument_hint, isin FROM holding_snapshot WHERE instrument_id IS NULL").fetchall():
@@ -337,7 +327,7 @@ def depository(con):
 
 
 def claim_by_statement(con):
-    """Unassigned trades (e.g. seed-sheet rows, which name no platform) in an instrument that the user's own statements
+    """Unassigned trades (e.g. order mails that name no platform) in an instrument that the user's own statements
     never list belong to the one other person whose statement does list it, when they fit inside that statement: their
     units, together with what that person already holds, are at most the holding it shows on the first date after them."""
     from ..core import investors
@@ -385,7 +375,12 @@ def _depository_for(con, inv):
     ever_broker = {r[0] for r in con.execute(f"""SELECT DISTINCT instrument_id FROM holding_snapshot WHERE account_id IS NOT NULL
                                                  AND instrument_id IS NOT NULL AND {SNAP_INV} = ?""", (inv,))}
     n = 0
-    stocks = [r[0] for r in con.execute("SELECT id FROM instrument WHERE asset_class='Stocks'")]
+    # every security the depository holds is complete in its statement: listed shares, and whatever else this person's
+    # statements have ever listed (bonds such as SGBs, unlisted shares, ETFs); funds follow the rule below
+    stocks = [r[0] for r in con.execute(f"""SELECT id FROM instrument WHERE asset_class='Stocks' UNION
+                                            SELECT DISTINCT h.instrument_id FROM holding_snapshot h JOIN instrument i ON i.id=h.instrument_id
+                                            WHERE h.scope='depository' AND i.asset_class <> 'Mutual Funds' AND {SNAP_INV.replace('holding_snapshot.', 'h.')} = ?""",
+                                         (inv,))]
     # funds held in demat: the registrar CAS has the final word on them, so the depository completes them only for a
     # person who has no registrar statement at all
     if not con.execute("SELECT 1 FROM document WHERE kind='cas_mf' AND COALESCE(json_extract(payload, '$.investor'), '') = ?",
@@ -439,8 +434,13 @@ def infer_sip(con):
         recent = (dt.date.today() - D(max(dates))).days <= 180
         if len(dates) >= 3 and held(con, iid, investor=None, scoped=True) > 0.001 and recent:
             funds[iid] = {"amount_p": amt, "last": max(dates)}
-    since = con.execute("""SELECT MAX(t.date) FROM trade t JOIN instrument i ON i.id=t.instrument_id
-                           WHERE i.asset_class='Mutual Funds' AND t.origin='seed'""").fetchone()[0] or "0000"
+    # debits up to the user's latest fund record (registrar statement or tradebook end, or a recorded purchase) are
+    # already accounted for by those records; only later debits can be purchases nobody has stated yet
+    since = max(con.execute("""SELECT MAX(date_to) FROM document WHERE kind IN ('cas_mf','tradebook')
+                               AND COALESCE(json_extract(payload, '$.investor'), '') = ''""").fetchone()[0] or "0000",
+                con.execute(f"""SELECT MAX(t.date) FROM trade t JOIN instrument i ON i.id=t.instrument_id
+                                WHERE i.asset_class='Mutual Funds' AND t.origin NOT IN ('inferred','pending') AND {INV}""",
+                            ("",)).fetchone()[0] or "0000")
     rx = re.compile(MF_COLLECTORS, re.I)
     # the user's own debits only: another investor's fills come from their own mails and statements (core/investors.py)
     flows = [r for r in con.execute("""SELECT id, ts, amount_p, direction, merchant_raw FROM txn WHERE kind IN ('investment','redemption')
@@ -514,7 +514,7 @@ def infer_sip(con):
     return {"sip_inferred": added, "unattributed": len(pool), "net_pending": round(sum(p[1] for p in pool) / 100, 2)}
 
 
-# ---------------------------------------------------------------- 7. EPF
+# ---------------------------------------------------------------- 6. EPF
 def epf(con):
     """EPF is ONE instrument per UAN: passbook contributions (best) > EPFO SMS months > estimates (one contribution per
     salary month after the last real data, flagged estimated=1). A claim with no later member id is a withdrawal."""
@@ -563,19 +563,34 @@ def epf(con):
     return {"passbook_rows": len(pb), "sms_rows": len(sms), "estimated": n}
 
 
-# ---------------------------------------------------------------- 8. confirmed balances (config)
+# ---------------------------------------------------------------- 7. confirmed balances (config and statements)
 def _effective_platform(c):
     plat_cfg = c.get("platforms", {})
     return lambda name, cls, acct: acct or plat_cfg.get(name)
 
 
+def stated_balances(con):
+    """Balances that statements state on their platform (document payload `holdings`), as confirmed_balances facts."""
+    from ..core import investors
+    out = []
+    for d in con.execute("SELECT id, platform, payload FROM document WHERE json_extract(payload, '$.holdings') IS NOT NULL ORDER BY id"):
+        p = json.loads(d["payload"])
+        h = p["holdings"]
+        plat = investors.tag(d["platform"], p.get("investor")) if p.get("investor") else d["platform"]
+        for r in h["rows"]:
+            out.append({"platform": plat, "asset": r["asset"], "cls": r.get("cls"), "units": r["units"], "as_of": h["as_of"],
+                        "document_id": d["id"], "note": "balance stated by the statement"})
+    return out
+
+
 def confirmed_balances(con):
-    """config.json confirmed_balances: {"platform": "X", "asset": "*" | name, "units": n, "as_of": date, "note": ...}.
-    The platform's ledger is reconciled to the fact with one labelled adjustment per instrument."""
+    """config.json confirmed_balances: {"platform": "X", "asset": "*" | name, "units": n, "as_of": date, "note": ...},
+    and the balances statements state (stated_balances). The platform's ledger is reconciled to the fact with one
+    labelled adjustment per instrument."""
     c = E.cfg()
     eff = _effective_platform(c)
     out = []
-    for fact in c.get("confirmed_balances", []):
+    for fact in c.get("confirmed_balances", []) + stated_balances(con):
         plat, as_of = fact["platform"], fact["as_of"]
         rows = con.execute("""SELECT t.instrument_id, i.name, i.asset_class, t.type, t.units, a.name acct FROM trade t
                               JOIN instrument i ON i.id=t.instrument_id LEFT JOIN account a ON a.id=t.account_id WHERE t.date<=? ORDER BY t.id""", (as_of,)).fetchall()
@@ -587,16 +602,18 @@ def confirmed_balances(con):
             diff = round(target - h, 8)
             if abs(diff) < 1e-9:
                 continue
-            cls = next((r["asset_class"] for r in rows if r["name"] == n), "Crypto")
+            cls = next((r["asset_class"] for r in rows if r["name"] == n), fact.get("cls") or "Crypto")
             iid = E.instrument(con, n, cls)
             px = price_on(con, iid, as_of) or 0
+            src = {"document_id": fact["document_id"]} if fact.get("document_id") else {"rule": f"confirmed_balances:{plat}:{as_of}"}
+            what = "statement" if fact.get("document_id") else "config"
             add(con, iid, as_of, "Buy" if diff > 0 else "Sell", abs(diff), px, P(abs(diff) * px), "assert", plat,
-                note=f"confirmed balance (config): {fact.get('note', '')}"[:200], rule=f"confirmed_balances:{plat}:{as_of}")
+                note=f"confirmed balance ({what}): {fact.get('note', '')}; entry/exit date unknown"[:200], **src)
             out.append((plat, n, diff))
     return out
 
 
-# ---------------------------------------------------------------- 9. bank-only investments (config)
+# ---------------------------------------------------------------- 8. bank-only investments (config), 9. PPF deposits
 def bank_rules(con):
     """config.json bank_investments: investments only visible as bank flows (e.g. P2P lending): debits -> Buy,
     credits -> Sell, at cost (1 unit = Rs 1). Each trade is created from its txn."""
@@ -613,6 +630,28 @@ def bank_rules(con):
             h += units if typ == "Buy" else -units
             add(con, iid, t["ts"][:10], typ, units, amt / units if units else 1, t["amount_p"], "bank_rule", rule.get("platform", rule["asset"]), txn_id=t["id"])
             n += 1
+    return n
+
+
+PPF_REF = re.compile(r"PPF[-/]?\d{5,}", re.I)      # a PPF account number in the payment reference (any bank's wording)
+
+
+def ppf_deposits(con):
+    """Deposits into a PPF account, from the bank debits that name a PPF account number (the statement gives only the
+    balance on its date; portfolio adds deposits after it). Created from the txn, at cost."""
+    iid = None
+    n = 0
+    for t in con.execute("SELECT * FROM txn WHERE direction='debit' ORDER BY ts, id").fetchall():
+        if not (PPF_REF.search(t["merchant_raw"] or "") or PPF_REF.search(t["description"] or "")):
+            continue
+        if iid is None:
+            r = con.execute("SELECT id FROM instrument WHERE asset_class='PPF' ORDER BY id LIMIT 1").fetchone()
+            iid = r[0] if r else E.instrument(con, "Public Provident Fund", "PPF", "ppf", "")
+        if con.execute("SELECT 1 FROM trade WHERE instrument_id=? AND date=? AND amount_p=? AND type='Buy'",
+                       (iid, t["ts"][:10], t["amount_p"])).fetchone():
+            continue
+        add(con, iid, t["ts"][:10], "Buy", 1.0, t["amount_p"] / 100, t["amount_p"], "bank_rule", None, txn_id=t["id"])
+        n += 1
     return n
 
 

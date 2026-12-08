@@ -133,6 +133,35 @@ def us_trade_confirmation(text):
     return out
 
 
+# ---------------------------------------------------------------- employee stock plan (RSU) account page
+# A stock-plan account printed from the broker's site: "Stock Plan (ABCD) ... Total Account Value $15,662.93 ... ABCD
+# $188.71", and an Orders table whose rows read "Restricted Stock 08/21/2024 Sell Restricted Stock Mkt 13 4 13"
+# (shares released, shares sold to cover tax, quantity). Each release keeps released - sold shares.
+_PLAN = re.compile(r"Stock Plan \(([A-Z][A-Z0-9.]{0,9})\)")
+_PLAN_VALUE = re.compile(r"Total Account Value[^$]{0,6}\$([\d,]+\.\d{2})")
+_PLAN_REFRESH = re.compile(r"Last Refresh:\s*([A-Z][a-z]+ \d{1,2}, \d{4})")
+_PLAN_ORDER = re.compile(r"Restricted Stock (\d\d/\d\d/\d{4}) Sell Restricted Stock \w+ (\d+(?:\.\d+)?) (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)")
+
+
+def stock_plan(text):
+    """-> {symbol, as_of, value, price, units, releases: [{date, released, sold}]} or None."""
+    m = _PLAN.search(text)
+    if not m or not _PLAN_VALUE.search(text):
+        return None
+    sym = m.group(1)
+    px = re.search(r"^" + re.escape(sym) + r"\s*\n\$([\d,]+\.\d{2})", text, re.M)
+    value = money(_PLAN_VALUE.search(text).group(1))
+    price = money(px.group(1)) if px else None
+    ref = _PLAN_REFRESH.search(text)
+    as_of = dt.datetime.strptime(ref.group(1), "%B %d, %Y").date().isoformat() if ref else None
+    releases = []
+    for o in _PLAN_ORDER.finditer(text):
+        releases.append({"date": dt.datetime.strptime(o.group(1), "%m/%d/%Y").date().isoformat(),
+                         "released": float(o.group(4)), "sold": float(o.group(3))})
+    return {"symbol": sym, "as_of": as_of, "value": value, "price": price,
+            "units": round(value / price, 3) if price else None, "releases": releases}
+
+
 # ---------------------------------------------------------------- per-account summary block
 # "Account Number : 50100012341234 ... Statement From : 01/11/2026 To 30/11/2026 ... SUMMARY / Opening Balance Debit Amount
 # Credit Amount Closing Balance / 27,174.70 3,77,847.90 5,09,144.45 1,58,471.25" (one block per account)

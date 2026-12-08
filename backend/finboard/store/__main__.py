@@ -1,6 +1,6 @@
 """finboard: python -m finboard <job> [args]
 
-Jobs (store/jobs.py):  tick | nightly | live | history | mail | sms | organize | inbox | resolve | snapshot | seed [xlsx]
+Jobs (store/jobs.py):  tick | nightly | live | history | mail | sms | organize | inbox | resolve | snapshot
                        | rescan [days] | watch
 Ledger:  rebuild               facts from sources (messages, documents, manual entries), then resolve
          replay [sender]       re-parse captured messages with today's parsers, then resolve
@@ -9,7 +9,7 @@ Ledger:  rebuild               facts from sources (messages, documents, manual e
          balance <amount> [account]   a balance you saw in your banking app (manual entry)
 Checks:  verify                acceptance checks against independent truth (analytics/verify.py); exit 1 if not ready
          gate [<old.db>]       verify's gated checks (+ old-vs-new compare when an older database is given): PASS/FAIL
-Import:  migrate <old.db> <new.db> [--seed xlsx]   build a database from a file of the previous (2026 v2) schema
+Import:  migrate <old.db> <new.db>   build a database from a file of the previous (2026 v2) schema
          compare <old.db> [<new.db>] [--gate [--allow-held N]]   old vs new totals (counts and % only)
 The database is FINBOARD_DB (default data/finboard.db). Jobs that rewrite facts or the ledger hold <db>.lock."""
 import json
@@ -25,11 +25,10 @@ def main(argv=None):
     from . import pipeline
     if job == "migrate":
         if len(args) < 2:
-            raise SystemExit("usage: python -m finboard migrate <old_v2.db> <new_v3.db> [--seed trades.xlsx]")
-        seed = args[args.index("--seed") + 1] if "--seed" in args else None
+            raise SystemExit("usage: python -m finboard migrate <old_v2.db> <new_v3.db>")
         from .migrate import migrate
         with pipeline_lock(args[1]):
-            con, stats = migrate(args[0], args[1], seed)
+            con, stats = migrate(args[0], args[1])
         print(json.dumps(stats, default=str)[:4000])
         return
     if job == "compare":

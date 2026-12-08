@@ -33,10 +33,16 @@ def mail(con, rec, mailbox):
     store.store(con, rec, raw, "email", mailbox)
 
 
-def seed(con, rows):
-    documents.save(con, "seed_sheet", "seed", {"rows": [
-        {"row": i + 2, "date": d, "asset_class": cls, "asset": a, "type": t, "units": u, "price": p, "amount": u * p}
-        for i, (d, a, t, u, p, cls) in enumerate(rows)]})
+def seed(con, rows, key="prior"):
+    """Trades already in the ledger before the documents under test: order mails that name no platform."""
+    import datetime as _dt
+    from finboard.store import store as _store
+    for i, (d, a, t, u, p, cls) in enumerate(rows):
+        ref = f"<{key}-{i}-{d}-{a}@example.com>"
+        _store.capture(con, ref, "email", _dt.datetime.fromisoformat(d + "T09:00:00"), "orders@example.com", "Order", ref)
+        raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (ref,)).fetchone()[0]
+        _store.store(con, {"kind": "trade", "date": d, "asset_hint": a, "asset_class": cls, "type": t, "units": u,
+                           "price": p, "amount": u * p, "platform": None}, raw, "email")
 
 
 def holdings(con, name):
@@ -125,7 +131,7 @@ def test_investor_cash_accounts_can_be_family_while_holdings_count(con):
     assert own["Example Broker (Jane)"] == ("self", 1)
 
 
-def test_her_mail_claims_my_unassigned_seed_row_instead_of_duplicating(con):
+def test_her_mail_claims_my_unassigned_trade_instead_of_duplicating(con):
     """A trade log may already list purchases made in the other person's name: their confirmation claims the row."""
     seed(con, [("2026-01-05", "FUND A", "SIP", 100.0, 50, "Mutual Funds"), ("2026-02-05", "FUND A", "SIP", 99.0, 50, "Mutual Funds")])
     mail(con, {"kind": "mf", "date": "2026-01-06", "fund": "FUND A", "units": 100.0, "amount": 5000.0, "nav": 50.0, "type": "SIP",

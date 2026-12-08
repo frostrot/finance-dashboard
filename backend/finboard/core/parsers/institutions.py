@@ -12,7 +12,8 @@ BANKS = {r"icici": "ICICI", r"axis(?!mf)": "Axis", r"idfc": "IDFC First", r"hdfc
 BROKERS = {r"zerodha": "Zerodha", r"groww|nextbillion": "Groww", r"upstox|rksv": "Upstox", r"angel": "Angel One", r"\bdhan\b|raise securities": "Dhan",
            r"icici securities|icicidirect": "ICICIdirect", r"hdfc securities": "HDFC Securities", r"kotak securities": "Kotak Securities",
            r"5 ?paisa": "5paisa", r"motilal": "Motilal Oswal", r"paytm money": "Paytm Money", r"indmoney|indstocks": "INDmoney",
-           r"sharekhan": "Sharekhan", r"axis securities|axisdirect": "Axis Direct", r"sbicap|sbi securities": "SBI Securities", r"fyers": "Fyers"}
+           r"sharekhan": "Sharekhan", r"axis securities|axisdirect": "Axis Direct", r"sbicap|sbi securities": "SBI Securities", r"fyers": "Fyers",
+           r"e\*trade|etrade|morgan stanley at work": "E*TRADE", r"binance": "Binance", r"wazirx": "WazirX"}
 MF_PLATFORM = {"Zerodha": "Zerodha Coin"}            # a broker's MF product name, when it has its own
 
 

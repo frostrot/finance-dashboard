@@ -1,6 +1,6 @@
 """Automatic intake of documents you download, recognised by CONTENT (never by file name).
 
-Every tick: new/changed *.pdf and *.csv files under the watch folders (config "watch_folders", default ~/Downloads,
+Every tick: new/changed *.pdf, *.csv and *.xlsx files under the watch folders (config "watch_folders", default ~/Downloads,
 up to 3 levels deep) are opened with your Keychain-derived passwords and classified. Recognised financial documents
 are copied into data/inbox (originals are never moved or deleted) and processed by the normal pipeline.
 Unrecognised files are only remembered as "seen" so they are not re-read. Identical content is processed once,
@@ -25,6 +25,7 @@ SIGNATURES = [
     # recognised but NOT ingested (tax documents mention balances/statements and must not be mistaken for them)
     ("tax_return", re.compile(r"INCOME TAX RETURN|FORM\s*NO\.?\s*16\b|Form 26AS|Annual Information Statement|Taxpayer Information Summary", re.I)),
     ("epf_passbook", re.compile(r"EPF Passbook.*Financial Year", re.S)),
+    ("stock_plan", re.compile(r"Stock Plan \([A-Z][A-Z0-9.]{0,9}\).*Total Account Value", re.S)),
     ("cas", re.compile(r"Consolidated Account Statement|CAS\b.*Depository|NSDL e-?CAS|CAMS.*KFin", re.S | re.I)),
     ("nse_trades", re.compile(r"Trade No\s+Trade Time\s+Quantity|Trades executed", re.I)),
     ("nps", re.compile(r"PRAN.*(Total Units|Transaction Statement)", re.S)),
@@ -33,7 +34,8 @@ SIGNATURES = [
     ("bank_statement", re.compile(r"(opening balance|statement of account|statement for (the )?period).*(closing balance|balance)", re.S | re.I)),
     ("mf_statement", re.compile(r"(Account Statement|Capital Gains? Statement).*(Folio|NAV)", re.S | re.I)),
 ]
-CSV_SIGNATURES = [("tradebook", re.compile(r"trade_date.*trade_type|trade_type.*trade_date", re.I))]
+CSV_SIGNATURES = [("tradebook", re.compile(r"trade_date.*trade_type|trade_type.*trade_date", re.I)),
+                  ("crypto_ledger", re.compile(r"User ID,\s*Time,\s*Account,\s*Operation,\s*Coin,\s*Change", re.I))]
 
 
 def _cfg():
@@ -51,6 +53,12 @@ def _sha(path):
 
 def classify(path, passwords):
     """Return a document type, or None. Reads locally only."""
+    if path.suffix.lower() == ".xlsx":
+        from .order_history import load_xlsx
+        try:
+            return "order_history" if load_xlsx(path) else None
+        except Exception:
+            return None
     if path.suffix.lower() == ".csv":
         head = path.read_text(errors="ignore")[:2000]
         return next((k for k, rx in CSV_SIGNATURES if rx.search(head)), None)
@@ -80,7 +88,7 @@ def collect(con):
             continue
         for path in root.rglob("*"):
             try:
-                if path.suffix.lower() not in (".pdf", ".csv") or not path.is_file() or len(path.relative_to(root).parts) > MAX_DEPTH + 1:
+                if path.suffix.lower() not in (".pdf", ".csv", ".xlsx") or not path.is_file() or len(path.relative_to(root).parts) > MAX_DEPTH + 1:
                     continue
                 s = path.stat()
                 if s.st_mtime < since or s.st_size > MAX_MB * 1e6:

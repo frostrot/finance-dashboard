@@ -9,7 +9,7 @@ import shutil
 
 from . import documents
 from .authority import save as save_trades
-from .market import SymbolMap, resolve_mf
+from .market import SymbolMap, price_on, resolve_mf
 
 
 def statement(con, text, meta, fname):
@@ -23,6 +23,9 @@ def statement(con, text, meta, fname):
         dates = [r["date"] for r in p["rows"]] or [b["date"] for b in p["balances"]]
         documents.save(con, "epf_passbook", fname, p, min(dates) if dates else None, max(dates) if dates else None, meta=m, file_name=fname)
         return {"epf_rows": len(p["rows"])}
+    sp = statements.stock_plan(text)
+    if sp is not None:
+        return stock_plan_statement(con, sp, meta, fname, text)
     sb = statements.summary_balances(parsers.detect_bank(snd, sub, text[:1500]) or "Bank", text)
     for b in sb:                     # a statement (or relationship summary) that states each account's closing balance
         documents.save(con, "bank_balance", f"{fname}:{b['account']}", b, b["ts"][:10], b["ts"][:10], account=b["account"], meta=m,
@@ -252,8 +255,112 @@ def tradebook_csv(con, path):
             name = smap.resolve(r["isin"], r["symbol"]) or r["symbol"]
         out.append({"asset": name, "cls": "Mutual Funds" if mf else "Stocks", "date": r["date"], "side": r["side"], "units": r["units"],
                     "price": r["price"], "trade_id": r.get("trade_id"), "platform": MF_PLATFORM.get(BROKER, BROKER) if mf else BROKER})
-    save_trades(con, path.name, "tradebook", out, file_name=path.name)
+    save_trades(con, f"{_sha(path)[:10]}_{path.name}", "tradebook", out, file_name=path.name)
     return {"rows": len(out)}
+
+
+def _sha(path):
+    import hashlib
+    return hashlib.sha1(path.read_bytes()).hexdigest()
+
+
+def _inr_price(con, iid, day):
+    """Close in rupees on `day` (the price cache is in rupees for every listing), or None."""
+    return price_on(con, iid, day)
+
+
+def _investor_of_code(con, code):
+    """A broker client code stated in a file -> the investor whose mailbox alone has received mail or attachments that
+    carry it (contract notes are named after it), else None."""
+    from ..core import investors
+    from ..sources import inbox as src
+    if not code or len(code) < 5:
+        return None
+    boxes = {r[0] for r in con.execute("SELECT DISTINCT mailbox FROM raw_message WHERE channel != 'sms' AND (instr(subject, ?) > 0 OR instr(body, ?) > 0)",
+                                       (code, code))}
+    for folder in (src.DONE, src.FAILED):
+        for m in folder.glob(f"*{code}*.meta.json"):
+            try:
+                boxes.add(json.loads(m.read_text()).get("mailbox"))
+            except (OSError, ValueError):
+                continue
+    boxes.discard(None)
+    return investors.of_mailbox(next(iter(boxes))) if len(boxes) == 1 else None
+
+
+def order_history_xlsx(con, path):
+    """A broker's or MF app's order-history spreadsheet -> tradebook document, attributed by the PAN/name it states."""
+    from ..core.parsers import broker_name
+    from ..sources.order_history import load_xlsx
+    d = load_xlsx(path)
+    if not d or not d["rows"]:
+        return None
+    smap = None
+    out = []
+    for r in d["rows"]:
+        if r["cls"] == "Mutual Funds":
+            from . import entities as E
+            name = E.instrument_row(con, resolve_mf(con, r["asset"], plan="Direct" if re.search(r"\bdirect\b", r["asset"], re.I) else "Regular"))["name"]
+        else:
+            smap = smap or SymbolMap(con)
+            name = smap.resolve(r.get("isin"), r["asset"]) or r["asset"]
+        out.append({**{k: v for k, v in r.items() if k != "isin"}, "asset": name})
+    lo, hi = d["period"] or (None, None)
+    inv = doc_investor({}, d["text"]) or _investor_of_code(con, d.get("client_code"))
+    save_trades(con, f"{_sha(path)[:10]}_{path.name}", "tradebook", out, lo, hi, platform=broker_name(path.name, d["text"]),
+                file_name=path.name, investor=inv)
+    return {"rows": len(out), "kind": d["kind"]}
+
+
+def crypto_ledger_csv(con, path):
+    """A crypto exchange's account ledger: daily net movements per coin as trades at that day's close (the file has no
+    rupee amounts, so prices are estimates), plus the balance it states at its end."""
+    from ..sources.crypto_ledger import BROKER, load_csv
+    from . import entities as E
+    d = load_csv(path)
+    rows = []
+    for r in d["rows"]:
+        iid = E.instrument(con, r["coin"], "Crypto")
+        px = 0.0 if r["income"] else (_inr_price(con, iid, r["date"]) or 0.0)
+        rows.append({"asset": r["coin"], "cls": "Crypto", "date": r["date"], "side": r["side"], "units": r["units"], "price": px,
+                     "amount": round(px * r["units"], 2), "estimated": True,
+                     "note": "reward/interest at nil cost" if r["income"] else "priced at the day's close (the ledger has no rupee amount)"})
+    if not rows:
+        return None
+    hold = [{"asset": c, "cls": "Crypto", "units": u} for c, u in sorted(d["holdings"].items())]
+    save_trades(con, f"{_sha(path)[:10]}_{path.name}", "exchange", rows, platform=BROKER, file_name=path.name,
+                holdings={"as_of": d["as_of"], "rows": hold})
+    return {"trades": len(rows), "as_of": d["as_of"], "holdings": d["holdings"]}
+
+
+def stock_plan_statement(con, sp, meta, fname, text=""):
+    """An employee stock plan page: each release keeps (released - sold to cover tax) shares at the release-day close
+    (the cost basis of vested shares is their value at vesting), and the page states the shares held now."""
+    from ..core.parsers import broker_name
+    from . import entities as E
+    broker = broker_name(*((meta or {}).get(k) or "" for k in ("sender", "subject")), text[:300]) or "Stock plan"
+    iid = E.instrument(con, sp["symbol"], "US Stocks")
+    by_day = {}                 # one row per day: confirmation rows are matched per (instrument, day, side)
+    for r in sp["releases"]:
+        g = by_day.setdefault(r["date"], [0.0, 0.0])
+        g[0] += r["released"]
+        g[1] += r["sold"]
+    rows = []
+    for day, (released, sold) in sorted(by_day.items()):
+        kept = released - sold
+        if kept <= 0:
+            continue
+        px = _inr_price(con, iid, day) or 0.0
+        rows.append({"asset": sp["symbol"], "cls": "US Stocks", "date": day, "side": "buy", "units": kept, "price": px,
+                     "amount": round(px * kept, 2), "estimated": True,
+                     "note": f"released {released:g}, {sold:g} sold to cover tax; valued at that day's close"})
+    hold = {"as_of": sp["as_of"], "rows": [{"asset": sp["symbol"], "cls": "US Stocks", "units": sp["units"]}]} \
+        if sp.get("units") is not None and sp.get("as_of") else None
+    if not rows and not hold:
+        return None
+    save_trades(con, fname, "exchange", rows, sp["releases"] and min(r["date"] for r in sp["releases"]) or sp["as_of"],
+                sp["as_of"], platform=broker, file_name=fname, investor=doc_investor(meta, text), holdings=hold)
+    return {"releases": len(rows), "units": sp.get("units"), "as_of": sp["as_of"]}
 
 
 def run(con):
@@ -266,9 +373,15 @@ def run(con):
         p.mkdir(parents=True, exist_ok=True)
     stats = {"downloads": intake.collect(con)}
     for f in sorted(src.INBOX.glob("*.csv")):
-        if intake.classify(f, []) == "tradebook":
+        kind = intake.classify(f, [])
+        if kind in ("tradebook", "crypto_ledger"):
             with transaction(con):
-                stats[f.name] = tradebook_csv(con, f)
+                stats[f.name] = (tradebook_csv if kind == "tradebook" else crypto_ledger_csv)(con, f)
+            shutil.move(str(f), src.DONE / f.name)
+    for f in sorted(src.INBOX.glob("*.xlsx")):
+        if intake.classify(f, []) == "order_history":
+            with transaction(con):
+                stats[f.name] = order_history_xlsx(con, f)
             shutil.move(str(f), src.DONE / f.name)
     pws = src._passwords()
     if pws:

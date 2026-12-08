@@ -1,6 +1,6 @@
 """Build a v3 database from a v2 one: carry over sources and non-derivable rows, then rebuild everything derived.
 
-    python -m finboard.store migrate <old_v2.db> <new_v3.db> [--seed path.xlsx]
+    python -m finboard.store migrate <old_v2.db> <new_v3.db>
 
 Never writes to the old file (opened read-only). What is carried over, and why:
   raw_messages                      -> raw_message (immutable capture; timestamps normalised to 19 chars)
@@ -13,7 +13,6 @@ Never writes to the old file (opened read-only). What is carried over, and why:
   state reconciliation              -> document cas_demat (depository / registrar holdings by statement date)
   evidence from RTA statements      -> document rta_statement
   account_balances statement/manual -> document bank_balance / manual_entry
-  seed sheet                        -> document seed_sheet (from the .xlsx when available, else the v2 seed rows)
   assets, prices, fx, snapshots     -> instrument (+ aliases), price, fx, snapshot
   state cursors, runs               -> state, runs
 Everything else (txns, trades, evidence status, nach, epf, unparsed, missed, mandates, valuations) is re-derived by
@@ -47,12 +46,7 @@ def _state(old, k):
     return json.loads(r[0]) if r else None
 
 
-def seed_rows_xlsx(path):
-    from ..sources.importer import rows
-    return rows(path)
-
-
-def migrate(old_path, new_path, seed_path=None, log=print):
+def migrate(old_path, new_path, log=print):
     old = _old(old_path)
     if Path(new_path).exists():
         raise SystemExit(f"{new_path} exists: migrate builds a NEW file")
@@ -159,19 +153,6 @@ def migrate(old_path, new_path, seed_path=None, log=print):
             else:
                 documents.save(new, "bank_balance", f"v2:balance:{b['account']}:{b['ts']}", {"account": b["account"], "ts": b["ts"],
                                "balance": b["balance"]}, b["ts"][:10], b["ts"][:10], account=b["account"])
-        # ---- seed sheet
-        rows, origin = None, None
-        if seed_path and Path(seed_path).exists():
-            rows, origin = seed_rows_xlsx(seed_path), Path(seed_path).name
-        else:
-            rows = [{"row": (t["source_ref"] or "").rsplit("#r", 1)[-1], "date": t["date"], "asset_class": t["asset_class"], "asset": t["asset"],
-                     "type": t["type"], "units": t["units"], "price": t["price"], "amount": t["amount"], "platform": t["platform"]}
-                    for t in old.execute("SELECT * FROM trades WHERE source LIKE 'seed_xlsx%' ORDER BY id")]
-            origin = "v2 seed rows (as corrected by later documents)"
-        if rows:
-            documents.save(new, "seed_sheet", f"seed:{origin}", {"rows": rows, "origin": origin},
-                           min(r["date"] for r in rows), max(r["date"] for r in rows), file_name=origin)
-        stats["seed_rows"] = len(rows or [])
     stats["rebuild"] = rebuild(new)
     log(json.dumps({k: v for k, v in stats.items() if k != "rebuild"}))
     return new, stats
