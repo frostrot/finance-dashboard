@@ -92,7 +92,7 @@ replay. **L** = ledger, recomputed by resolve. **A** = analytics-derived (define
 | table | columns | identity |
 |---|---|---|
 | `institution` | `id`, `name`, `kind` | UNIQUE(name) |
-| `account` | `id`, `key`, `institution_id`, `type` (bank card wallet demat broker mf_platform epf nps ppf crypto p2p loan other), `name`, `last4`, `owner` (self/family), `status` (confirmed/unconfirmed), `included`, `currency`, `opened`, `closed` | UNIQUE(key) = type : canonical institution slug : last4, e.g. `bank:hdfc:1234`, `card:icici:5678`, `platform:example broker`. An account is confirmed by config (`accounts.confirmed`, `owners`, `names`, `primary_accounts`), by statement evidence (a document, card notice, or statement/manual balance), or by ≥3 alert messages over ≥2 months with a known last4. Otherwise it is `unconfirmed`, excluded from totals (`included = 0`) and listed in `v_accounts`. Owners match the full key, an alias or the name, never a bare last4. |
+| `account` | `id`, `key`, `institution_id`, `type` (bank card wallet demat broker mf_platform epf nps ppf crypto p2p loan other), `name`, `last4`, `owner` (self/family), `status` (confirmed/unconfirmed), `included`, `currency`, `opened`, `closed`, `investor` (NULL = the user; another person's name from config `gmail.accounts[].investor`) | UNIQUE(key) = type : canonical institution slug : last4, e.g. `bank:hdfc:1234`, `card:icici:5678`, `platform:example broker`. An account is confirmed by config (`accounts.confirmed`, `owners`, `names`, `primary_accounts`), by statement evidence (a document, card notice, or statement/manual balance), or by ≥3 alert messages over ≥2 months with a known last4. Otherwise it is `unconfirmed`, excluded from totals (`included = 0`) and listed in `v_accounts`. Owners match the full key, an alias or the name, never a bare last4. |
 | `account_alias` | `alias` PK, `account_id` | Every label a parser or config has used. Labels that config `accounts.names` maps to one display name are one account. |
 | `institution_alias` | `alias` PK (canonical slug, e.g. `idfc first`), `institution_id` | One institution however a parser spells it (N4). |
 | `instrument` | `id`, `key`, `name`, `asset_class`, `sub_class`, `isin`, `amfi_code`, `symbol`, `provider`, `currency`, `liquid` | UNIQUE(key), UNIQUE(isin) WHERE isin is set; key = ISIN, else `amfi:<code>`, else `<class>:<name>` |
@@ -162,6 +162,15 @@ refund. `v_kind_violations` lists anything else.
 | `redemption_payout` | bank credit → Sell trade | the trade was created from this credit, else amount within max(₹5, 2%) and the credit 0..7 days after the sale |
 | `refund` | refund credit → earlier purchase | same account and merchant, within 90 days. Several refunds may point at one purchase while their sum stays ≤ the purchase; `v_ledger.refunded_p` shows the total (C20) |
 
+**Several investors.** One ledger can hold another person's investments (config `gmail.accounts[].investor` on the
+mailbox their mail arrives in; nothing in code names a person). Records parsed from that mailbox go to that person's
+accounts (`account.investor`; platform accounts are named `<platform> (<name>)`, bank/card accounts first seen there
+get the investor too). A trade document (`cas_mf`, `exchange`) or holdings document (`cas_demat`) carries
+`payload.investor` (from the registered email the statement states, else the mailbox it arrived in) and is applied
+only to that person's trades: registrar windows, depository completion, broker allocation, `v_holdings` splits and
+`v_reconciliation` are all per investor. Trades with no account are the user's. `account.owner` (self/family) is a
+separate choice: whether the holdings count in the user's totals.
+
 **Household (C18).** `account.owner` comes from config `accounts.owners` (label, key or last4 → `family`).
 `account.included` = 1 for my own accounts, and for family accounts only when config `household: true`. Views carry
 `owner` and `included`. Analytics excludes `included = 0` unless the API asks for `include_family=1`.
@@ -172,7 +181,7 @@ refund. `v_kind_violations` lists anything else.
 |---|---|---|
 | `v_ledger` | real money movement | `id, uid, ts, date, month (YYYY-MM), account_id, account_key, account, account_type, owner, included, institution, direction, amount_p, signed_amount_p, currency, amount_orig, kind, category_id, category, category_group_id, category_group, essential, merchant_id, merchant_key, merchant, merchant_kind, merchant_raw, rail (card upi nach imps neft rtgs atm cheque other), ref, counterparty, balance_after_p, description, origin, link_kind, linked_txn_id, linked_trade_id, refunded_p, internal, sources` |
 | `v_spending` | spend or refund (refund negative), internal excluded, included accounts only | `id, uid, date, month, account_id, account, category_group_id, category_group, category_id, category, merchant_id, merchant, amount_p, rail, essential` |
-| `v_trades` | trade | `id, uid, date, instrument_id, instrument_key, instrument, asset_class, sub_class, isin, account_id, platform_key, platform, owner, included, type, units, signed_units, price, amount_p, origin, estimated, note, funded_by_txn_id, sources` |
+| `v_trades` | trade | `id, uid, date, instrument_id, instrument_key, instrument, asset_class, sub_class, isin, account_id, platform_key, platform, owner, included, investor, type, units, signed_units, price, amount_p, origin, estimated, note, funded_by_txn_id, sources` |
 | `v_holdings` | (platform, instrument) with units > 0 | `account_id, account_key, platform, instrument_id, instrument_key, instrument, asset_class, sub_class, units, last_price, price_date, liquid` (no cost or value: FIFO and valuation belong to analytics) |
 | `v_prices` | price | `instrument_id, instrument_key, instrument, date, price` (calibrated, see §9), `feed_price` |
 | `v_valuations` | dated EPF/NPS/PPF value | `instrument_id, instrument_key, instrument, asset_class, account_id, platform, as_of, units, value_p, contributed_p, kind, detail` |

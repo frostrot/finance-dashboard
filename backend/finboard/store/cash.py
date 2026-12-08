@@ -412,7 +412,8 @@ def classify(con):
 
 
 # ---------------------------------------------------------------- deposits into an investing platform
-_DEPOSIT = re.compile(r"(?:deposit of\s*(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?))|(?:(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?)\s*deposit)", re.I)
+_DEPOSIT = re.compile(r"(?:deposit of\s*(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?))|(?:(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?)\s*deposit)|"
+                      r"(?:(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?)\s+(?:has been\s+)?added to your\s.{0,40}?\baccount\b)", re.I)
 _DEPOSIT_DID_NOT_HAPPEN = re.compile(r"\b(?:fail|declin|reject|revers|refund|cancel|unsuccessful|returned|bounced)", re.I)
 _DEPOSIT_NOT_BROKER = re.compile(r"\b(?:fixed|recurring|term|cash|cheque|security|rent(?:al)?)\s+deposit", re.I)
 _INVEST_SENDER = re.compile(r"\b(?:securities|broking|stock ?broking|brokers?|wealth|demat|invest\w*|stocks?|trading|capital markets?)\b", re.I)
@@ -433,15 +434,12 @@ def _from_investing_platform(sender, subject, body):
     return bool(_INVEST_SENDER.search(hay) or _INVEST_ACCOUNT.search(f"{subject or ''} {(body or '')[:2000]}"))
 
 
-def broker_deposits(con, tolerance=0.01, days=3):
-    """'₹50,000 deposit on hold' / 'Deposit of ₹150000 is being processed' from an investing platform names the bank debit
-    that funded it, even when the bank's own alert names no payee (e.g. a payment-aggregator transfer). That debit is
-    investment funding, not spending. Runs after classify, so it is re-derived from the stored mails every resolve.
-    One deposit -> one debit: repeated notices for one deposit ('on hold', then 'processed') count once, each claims at
-    most one bank debit naming nobody (nearest date, then nearest amount), and failed/refunded/cancelled deposits and
-    bank deposit mails (cash, cheque, FD/RD) claim nothing."""
+def deposit_notices(con, days=3):
+    """[[amount_p, first_day, last_day]] for every deposit an investing platform confirmed ('Deposit of ₹X is being
+    processed', '₹X added to your <platform> account'). Repeated notices of one amount within `days` are one deposit."""
     notices = []
-    for r in con.execute("SELECT received, sender, subject, body FROM raw_message WHERE channel='email' AND subject LIKE '%deposit%'"):
+    for r in con.execute("""SELECT received, sender, subject, body FROM raw_message WHERE channel='email'
+                            AND (subject LIKE '%deposit%' OR subject LIKE '%added to your%')"""):
         subj = r["subject"] or ""
         if _DEPOSIT_DID_NOT_HAPPEN.search(subj) or _DEPOSIT_NOT_BROKER.search(subj):
             continue
@@ -449,12 +447,23 @@ def broker_deposits(con, tolerance=0.01, days=3):
         if m and _from_investing_platform(r["sender"], subj, r["body"]):
             amt = round(float(next(g for g in m.groups() if g).replace(",", "")) * 100)
             notices.append((amt, dt.date.fromisoformat(r["received"][:10])))
-    deposits = []                                  # same amount within `days` of the previous notice: the same deposit
+    deposits = []
     for amt, day in sorted(notices):
         if deposits and deposits[-1][0] == amt and (day - deposits[-1][2]).days <= days:
             deposits[-1][2] = day
             continue
         deposits.append([amt, day, day])
+    return deposits
+
+
+def broker_deposits(con, tolerance=0.01, days=3):
+    """'₹50,000 deposit on hold' / 'Deposit of ₹150000 is being processed' from an investing platform names the bank debit
+    that funded it, even when the bank's own alert names no payee (e.g. a payment-aggregator transfer). That debit is
+    investment funding, not spending. Runs after classify, so it is re-derived from the stored mails every resolve.
+    One deposit -> one debit: repeated notices for one deposit ('on hold', then 'processed') count once, each claims at
+    most one bank debit naming nobody (nearest date, then nearest amount), and failed/refunded/cancelled deposits and
+    bank deposit mails (cash, cheque, FD/RD) claim nothing."""
+    deposits = deposit_notices(con, days)
     if not deposits:
         return 0
     debits = con.execute("""SELECT t.id, t.date, t.amount_p FROM txn t JOIN account a ON a.id=t.account_id

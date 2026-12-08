@@ -112,6 +112,8 @@ def apply_account_config(con):
     for a in con.execute("SELECT * FROM account").fetchall():
         aliases = [r[0] for r in con.execute("SELECT alias FROM account_alias WHERE account_id=?", (a["id"],))]
         refs = [a["key"], a["name"], *aliases]
+        if a["investor"] and a["type"] in ("bank", "card", "wallet"):    # "investor:<name>": all of that person's cash accounts
+            refs.append(f"investor:{a['investor']}")
         owner = next((owners[k] for k in refs if k in owners), "self")
         owner = owner if owner in ("self", "family") else "self"
         islug = (a["key"].split(":") + ["", ""])[1]

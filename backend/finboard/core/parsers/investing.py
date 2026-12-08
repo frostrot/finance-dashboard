@@ -88,14 +88,17 @@ def mf_fields(text, received):
 def coin_v3(text, received):
     """Coin 3.0 (2026+) order mails. Purchases: 'Purchase confirmation Fund Amount EXAMPLE FLEXI CAP FUND - DIRECT PLAN GROWTH
     Folio no.: 12345678, NAV: 50.00 ₹10000.0 200.000'. Failed orders: 'Order failed Fund Remarks EXAMPLE FUND - DIRECT PLAN -
-    GROWTH Payment not initiated from client end Order value: ₹5000.0000' (no units; any debit is refunded)."""
+    GROWTH Payment not initiated from client end Order value: ₹5000.0000' (no units; any debit is refunded).
+    Redemptions carry no folio: 'Redemption success Fund Amount EXAMPLE MID CAP FUND - DIRECT PLAN - GROWTH NAV: ₹100.00
+    ₹10000.00 100.000 units'. 'Order placed' mails (STP/SWP triggers, 'Sell 10.000 units Monthly') are orders, not fills:
+    the fills arrive later as allotment/redemption reports, so an order-only mail is noise."""
     out = []
     # sections: "Purchase confirmation" / "Allotment success" / "SIP ..." -> Buy, "Redemption ..." -> Sell; each lists fund rows
     # row: FUND Folio no.: N, NAV: [₹]X [Stamp Duty: ₹Y] ₹AMOUNT UNITS [units]
     body = text.split("Order failed", 1)[0]
     secs = [(m.start(), "Sell" if m.group(1) == "Redemption" else "Buy")
             for m in re.finditer(r"\b(Purchase|Allotment|SIP|Redemption)\b(?: confirmation| success| report)?", body)]
-    for m in re.finditer(r"([A-Z][A-Z0-9 &\-]+?FUND[A-Z0-9 &\-]*?) Folio no\.?: ?[\d/]+, NAV: ?₹? ?([\d,.]+)(?: Stamp Duty: ?₹? ?[\d,.]+)? ₹ ?([\d,.]+) ([\d,.]+)(?: units)?", body):
+    for m in re.finditer(r"([A-Z][A-Z0-9 &\-]+?FUND[A-Z0-9 &\-]*?)(?: Folio no\.?: ?[\d/]+,)? NAV: ?₹? ?([\d,.]+)(?: Stamp Duty: ?₹? ?[\d,.]+)? ₹ ?([\d,.]+) ([\d,.]+)(?: units)?", body):
         typ = next((t for pos, t in reversed(secs) if pos < m.start()), "Buy")
         fund = re.sub(r"^(?:.*?\b(?:Fund Amount|units)\s+)", "", m.group(1)).strip()
         out.append({"kind": "mf", "date": received.date().isoformat(), "fund": fund, "nav": money(m.group(2)),
@@ -105,6 +108,24 @@ def coin_v3(text, received):
     for m in re.finditer(r"([A-Z][A-Z0-9 &\-]+?FUND[A-Z0-9 &\-]*?) ([A-Z][a-z][^₹]*?) Order value: ?₹ ?([\d,.]+)", failed):
         out.append({"kind": "mf_failed", "date": received.date().isoformat(), "fund": m.group(1).strip(" -"),
                     "reason": m.group(2).strip(), "amount": money(m.group(3)), "platform": "Zerodha Coin"})
+    if not out and re.search(r"\bOrder placed\b", text):
+        return [{"kind": "noise"}]
+    return out
+
+
+# labelled confirmation, any platform: "SCHEME NAME Example Flexi Cap Fund Direct Growth SIP AMOUNT ₹4999.75 UNITS ALLOCATED
+# 123.456 NAV 40.50" (labels in capitals, values after them)
+LABELLED_ALLOT = re.compile(r"SCHEME NAME\s+(?P<f>.+?)\s+(?P<sip>SIP\s+)?(?:ORDER\s+|INVESTMENT\s+|PURCHASE\s+)?AMOUNT\s+(?:₹|Rs\.?|INR)?\s?(?P<a>[\d,]+(?:\.\d+)?)"
+                            r"\s+UNITS\s+(?:ALLOCATED|ALLOTTED)\s+(?P<u>[\d,]+(?:\.\d+)?)\s+NAV\s+(?:₹|Rs\.?)?\s?(?P<n>[\d,]+(?:\.\d+)?)")
+
+
+def labelled_allotment(text, received, platform):
+    out = []
+    for m in LABELLED_ALLOT.finditer(text):
+        f = m.group("f").strip()
+        out.append({"kind": "mf", "date": received.date().isoformat(), "fund": f, "amount": money(m.group("a")),
+                    "units": money(m.group("u")), "nav": money(m.group("n")), "type": "SIP" if m.group("sip") else "Buy",
+                    "platform": platform, "plan": "Direct" if re.search(r"direct", f, re.I) else None})
     return out
 
 
@@ -291,7 +312,7 @@ def parse_invest(sender, subject, body, received):
         return coin_allotment(text, received)
     if "coinmailer.zerodha" in s and re.search(r"redemption", subject, re.I):
         return coin_redemption(text, received)
-    if "noreply-coin@" in s and re.search(r"allotment|order report", subject, re.I):
+    if "noreply-coin@" in s and re.search(r"allotment|order report|redemption|order\(?s?\)? (?:placed|triggered)", subject, re.I):
         return coin_v3(text, received)
     if "zerodha" in s and re.search(r"SIP mandate order|SIP Auto step-up|SIP (?:created|registered)", text, re.I):
         return [{"kind": "noise"}]       # SIP set-up / schedule notice: no money moves; instalments arrive as allotments
@@ -312,6 +333,8 @@ def parse_invest(sender, subject, body, received):
         us = indmoney_us_order(subject, text, received)
         if us is not None:
             return us
+    if plat and LABELLED_ALLOT.search(text):
+        return labelled_allotment(text, received, plat)
     if plat:
         # Groww / INDmoney MF confirmations look like RTA mails
         if re.search(r"units? (?:have been )?allot|SIP .*(?:processed|success)|NAV", text, re.I):

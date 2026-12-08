@@ -126,6 +126,9 @@ def expand(con, did):
             if r.get("asset"):
                 iid = E.find_instrument(con, r["asset"], r.get("isin"))
             broker = r.get("broker") or broker_name(r.get("source") or "") or only     # older rows kept the DP name in `source`
+            if p.get("investor"):                                 # another person's statement: their accounts
+                from ..core import investors
+                broker = investors.tag(broker, p["investor"])
             aid = E.platform_account(con, broker, "Stocks") if broker else None
             con.execute("""INSERT INTO holding_snapshot(document_id, account_id, instrument_id, instrument_hint, isin, as_of, units, scope)
                            VALUES(?,?,?,?,?,?,?,?)""",

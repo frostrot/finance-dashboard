@@ -76,10 +76,16 @@ def card_notice(con, aid, rec, raw_id=None, doc_id=None, notice=None):
 
 
 def store(con, rec, raw_id, source, mailbox=None):
-    """One parsed record -> fact rows. Returns the fact kind (for stats)."""
+    """One parsed record -> fact rows. Returns the fact kind (for stats). A record from another investor's mailbox
+    (config gmail.accounts[].investor) is stored against that person's platforms and accounts (core/investors.py)."""
+    from ..core import investors
     kind = rec["kind"]
     if kind == "noise":
         return "noise"
+    inv = investors.of_mailbox(mailbox)
+    if inv and kind in ("mf", "mf_failed", "trade", "nps", "demat"):
+        base = rec.get("platform") or ("NPS (Protean CRA)" if kind == "nps" else None)
+        rec = {**rec, "platform": investors.tag(base, inv)}
     if kind == "mf_failed":
         con.execute("INSERT INTO mf_failed(raw_message_id, date, fund, amount_p, reason, platform) VALUES(?,?,?,?,?,?)",
                     (raw_id, rec["date"], rec["fund"], P(rec["amount"]), rec.get("reason"), rec.get("platform")))
@@ -135,18 +141,24 @@ def store(con, rec, raw_id, source, mailbox=None):
         if rec.get("balance_after") is not None:
             con.execute("INSERT OR REPLACE INTO balance(account_id, ts, balance_p, kind, raw_message_id) VALUES(?,?,?,?,?)",
                         (aid, norm_ts(rec["ts"]), P(rec["balance_after"]), "alert", raw_id))
+        if inv:                                     # an account whose alerts reach the other person's mailbox is theirs
+            con.execute("UPDATE account SET investor=? WHERE id=? AND investor IS NULL", (inv, aid))
         return "txn"
     if kind == "card_statement":
         card_notice(con, card_account(con, rec["bank"], rec.get("last4")), rec, raw_id=raw_id)
         return "card_notice"
     if kind == "demat":
-        con.execute("""INSERT INTO evidence(kind, date, asset_class, instrument_hint, isin, demat, direction, units, raw_message_id)
-                       VALUES('demat',?,?,?,?,?,?,?,?)""", (rec["date"], "Stocks", rec["name"], rec["isin"], rec.get("demat"), rec["direction"], rec["units"], raw_id))
+        con.execute("""INSERT INTO evidence(kind, date, asset_class, instrument_hint, isin, demat, direction, units, raw_message_id, platform)
+                       VALUES('demat',?,?,?,?,?,?,?,?,?)""", (rec["date"], "Stocks", rec["name"], rec["isin"], rec.get("demat"), rec["direction"],
+                                                            rec["units"], raw_id, rec.get("platform")))
         return "evidence"
     if kind == "mf":
-        if con.execute("""SELECT 1 FROM evidence WHERE kind='mf' AND raw_message_id=? AND instrument_hint=? AND date=?
-                          AND COALESCE(amount_p,0)=? AND direction=? AND COALESCE(units,-1)=COALESCE(?,-1)""",
-                       (raw_id, rec["fund"], rec["date"], P(rec.get("amount")) or 0, rec.get("type", "Buy"), rec.get("units"))).fetchone():
+        # Re-processing the same message must not add rows again, but one message may list the same allotment twice
+        # (two orders of the same fund and amount on one day): the n-th identical line is new while fewer than n exist.
+        have = con.execute("""SELECT COUNT(*) FROM evidence WHERE kind='mf' AND raw_message_id=? AND instrument_hint=? AND date=?
+                              AND COALESCE(amount_p,0)=? AND direction=? AND COALESCE(units,-1)=COALESCE(?,-1)""",
+                           (raw_id, rec["fund"], rec["date"], P(rec.get("amount")) or 0, rec.get("type", "Buy"), rec.get("units"))).fetchone()[0]
+        if have > rec.get("_nth", 0):
             return "dupes"
         con.execute("""INSERT INTO evidence(kind, date, asset_class, instrument_hint, plan, platform, direction, units, amount_p, nav, raw_message_id)
                        VALUES('mf',?,?,?,?,?,?,?,?,?,?)""",
@@ -161,7 +173,7 @@ def store(con, rec, raw_id, source, mailbox=None):
         nps_instrument(con, rec["pran"])
         con.execute("""INSERT INTO evidence(kind, date, asset_class, instrument_hint, platform, direction, units, amount_p, nav, raw_message_id)
                        VALUES('nps',?,?,?,?,?,?,?,?,?)""",
-                    (rec["date"], "NPS", f"NPS Tier 1 (PRAN xx{rec['pran'][-4:]})", "NPS (Protean CRA)", "Buy", rec["amount"], P(rec["amount"]), 1.0, raw_id))
+                    (rec["date"], "NPS", f"NPS Tier 1 (PRAN xx{rec['pran'][-4:]})", rec.get("platform") or "NPS (Protean CRA)", "Buy", rec["amount"], P(rec["amount"]), 1.0, raw_id))
         return "evidence"
     if kind == "trade":
         cls = rec["asset_class"]
@@ -242,7 +254,11 @@ def _process(con, ref, channel, received, sender, subject, body, mailbox=None):
         recs = parsers.parse_alert(sender, subject or "", body, received) or parsers.parse_invest(sender, subject or "", body, received)
     except Exception as e:                                   # a parser bug must not stop the sync; it is surfaced instead
         recs, reason = [], f"parser error: {e}"[:300]
+    seen = {}
     for r in recs:
+        sig = tuple(sorted((k, str(v)) for k, v in r.items()))
+        r["_nth"] = seen.get(sig, 0)                     # how many identical records came before this one in the message
+        seen[sig] = r["_nth"] + 1
         k = store(con, r, rid, source, mailbox)
         stats[k] = stats.get(k, 0) + 1
     if not recs and (reason != "no parser matched" or worth_reviewing(channel, sender, subject, body)):

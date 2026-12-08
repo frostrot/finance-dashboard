@@ -18,7 +18,7 @@ LEDGER_COLS = ("id", "uid", "ts", "date", "month", "account_id", "account_key", 
                "category", "category_group_id", "category_group", "essential", "merchant_id", "merchant_key", "merchant",
                "merchant_kind", "rail", "origin", "internal", "link_kind", "linked_txn_id", "linked_trade_id", "refunded_p")
 TRADE_COLS = ("id", "uid", "date", "instrument_id", "instrument_key", "instrument", "asset_class", "sub_class", "isin",
-              "account_id", "platform_key", "platform", "owner", "included", "type", "units", "price", "amount_p", "origin",
+              "account_id", "platform_key", "platform", "owner", "included", "investor", "type", "units", "price", "amount_p", "origin",
               "estimated", "note", "funded_by_txn_id")
 STREAM_COLS = ("stream_key", "direction", "type", "merchant_id", "merchant_label", "category_id", "account_id", "rail",
                "period", "period_days", "amount_p", "last_amount_p", "amount_change_p", "count", "first_date", "last_date",

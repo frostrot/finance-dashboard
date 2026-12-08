@@ -86,12 +86,12 @@ def cas_pre_correction(con, investments_value):
     trades = store.trades(con, include_family=True)
     out = []
     for r in store.reconciliation(con):
-        units = sum(SIGN.get(t["type"], 0) * t["units"] for t in trades
-                    if t["instrument_key"] == r["instrument_key"] and t["date"] <= r["as_of"]
-                    and t["origin"] not in ("document", "cas_adjust"))
+        mine = [t for t in trades if t["instrument_key"] == r["instrument_key"] and (t.get("investor") or None) == (r.get("investor") or None)]
+        units = sum(SIGN.get(t["type"], 0) * t["units"] for t in mine
+                    if t["date"] <= r["as_of"] and t["origin"] not in ("document", "cas_adjust"))
         src = r["source_units"] or 0
         ok = abs(units - src) <= max(0.01, 0.005 * abs(src))
-        has_prov = any(t["instrument_key"] == r["instrument_key"] and t["origin"] not in ("document", "cas_adjust") for t in trades)
+        has_prov = any(t["origin"] not in ("document", "cas_adjust") for t in mine)
         reason = None if ok else ("no provisional trades: known only from documents" if not has_prov else
                                   "provisional ledger has more units than the statement" if units > src else
                                   "provisional ledger has fewer units than the statement")
@@ -163,7 +163,7 @@ def card_cycles(con):
 # ---------------------------------------------------------------- consistency (by construction)
 def reconciliation(con, scope):
     return [{"ok": bool(r["ok"]), "instrument": r["instrument_key"], "label": r["instrument"], "as_of": r["as_of"],
-             "statement_units": r["source_units"], "ledger_units": r["ledger_units"]}
+             "statement_units": r["source_units"], "ledger_units": r["ledger_units"], "investor": r["investor"]}
             for r in store.reconciliation(con) if r["scope"] == scope]
 
 

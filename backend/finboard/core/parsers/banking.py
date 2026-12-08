@@ -48,7 +48,7 @@ def bank_alert(bank, subject, text, received):
             break
     if amt is None:
         return []
-    acct = re.search(r"(?:a/c|acct|\bac)(?:ount)?(?: no\.?)?\s*(?:[X*x]+|\.\.+)?\s?(\d{3,})", text, re.I)
+    acct = re.search(r"(?:a/c|acct|\bac(?:c?ount)?)(?: no\.?| number)?\s*(?:[X*x]+|\.\.+)?\s?(\d{3,})", text, re.I)
     when = parse_date(text[m.start():], received.date()) or received.date()
     info = None
     body = BOILER.split(text[m.start():], 1)[0]       # footers ("...delete it from your computer system") are not counterparties

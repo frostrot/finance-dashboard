@@ -111,6 +111,110 @@ def closing_balance(bank, text):
             "ts": dt.datetime.strptime(p.group(2), "%d-%m-%Y").isoformat(), "balance": money(m[-1][2])}
 
 
+# ---------------------------------------------------------------- US clearing-broker trade confirmation
+# Alpaca Securities' daily confirmation, which Indian apps offering US stocks pass on: "SYMBOL: ABCD" then per fill
+# "buy 6 USD 156.000000 -936.00 commission: -938.36 Nov 17, 2026" (side, qty, currency, price, gross, net, trade date)
+_US_SYMBOL = re.compile(r"^SYMBOL: ([A-Z][A-Z0-9.]{0,9})\s*$", re.M)
+_US_FILL = re.compile(r"^(buy|sell) ([\d.]+) ([A-Z]{3}) ([\d.]+) (-?[\d,.]+) (?:commission: )?(-?[\d,.]+) ([A-Z][a-z]{2} \d{1,2}, \d{4})", re.M)
+
+
+def us_trade_confirmation(text):
+    """[{symbol, side, units, price, amount (net, incl. commission), currency, date}] or None if not such a confirmation."""
+    if not re.search(r"Alpaca", text) or not _US_SYMBOL.search(text):
+        return None
+    syms = list(_US_SYMBOL.finditer(text))
+    out = []
+    for i, s in enumerate(syms):
+        part = text[s.end(): syms[i + 1].start() if i + 1 < len(syms) else len(text)]
+        for f in _US_FILL.finditer(part):
+            out.append({"symbol": s.group(1), "side": f.group(1), "units": float(f.group(2)), "currency": f.group(3),
+                        "price": float(f.group(4)), "amount": abs(money(f.group(6))),
+                        "date": dt.datetime.strptime(f.group(7), "%b %d, %Y").date().isoformat()})
+    return out
+
+
+# ---------------------------------------------------------------- per-account summary block
+# "Account Number : 50100012341234 ... Statement From : 01/11/2026 To 30/11/2026 ... SUMMARY / Opening Balance Debit Amount
+# Credit Amount Closing Balance / 27,174.70 3,77,847.90 5,09,144.45 1,58,471.25" (one block per account)
+_SUMMARY_BLOCK = re.compile(r"Opening Balance\s+Debit Amount\s+Credit Amount\s+Closing Balance\s+"
+                            r"(-?[\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})", re.I)
+_ACCT_NO = re.compile(r"Account (?:Number|No\.?)\s*:?\s*[X*\d]*?(\d{4})\b", re.I)
+_FROM_TO = re.compile(r"Statement\s+From\s*:?\s*(\d\d[-/]\d\d[-/]\d{4})\s*To\s*:?\s*(\d\d[-/]\d\d[-/]\d{4})", re.I)
+
+
+def summary_balances(bank, text):
+    """Closing balance of each account whose section ends in an opening/debit/credit/closing summary: [{account, ts,
+    balance}]. The four amounts must agree (opening - debits + credits = closing), so a mis-read never becomes a balance."""
+    out, start = [], 0
+    for m in _SUMMARY_BLOCK.finditer(text):
+        sect = text[start:m.start()]
+        start = m.end()
+        acct, per = list(_ACCT_NO.finditer(sect)), list(_FROM_TO.finditer(sect))
+        o, d, c, cl = (money(x) for x in m.groups())
+        if not (acct and per) or abs(o - d + c - cl) > 0.01:
+            continue
+        end = dt.datetime.strptime(per[-1].group(2).replace("/", "-"), "%d-%m-%Y").replace(hour=23, minute=59, second=59)
+        out.append({"account": f"{bank} Bank xx{acct[-1].group(1)}", "ts": end.isoformat(), "balance": cl})
+    return out
+
+
+# ---------------------------------------------------------------- consolidated statement: per-account closing balances
+# "Statement Period : 01-11-2026 To 30-11-2026" ... "Operative Accounts Account Number ... Opening Balance Closing Balance"
+# "SAVINGS - INR 012XXXXXX1234 YES NO 0.00 1,000.00 1,250.50"  (the last amount on an account line is its closing balance)
+_PERIOD = re.compile(r"Statement\s+(?:Period|from)\s*:?\s*(\d\d[-/]\d\d[-/]\d{4})\s*to\s*:?\s*(\d\d[-/]\d\d[-/]\d{4})", re.I)
+_MASKED_ACCT_LINE = re.compile(r"\b\d{0,6}[X*]{3,}(\d{4})\b.*?((?:[\d,]+\.\d{2}\s+)*[\d,]+\.\d{2})\s*$")
+
+
+def portfolio_balances(bank, text):
+    """Closing balance of every operative account listed in an account-summary table (statements that carry totals but
+    no transaction rows). Returns [{account, ts, balance}] or []."""
+    p = _PERIOD.search(text)
+    if not p or not re.search(r"Closing Balance", text, re.I):
+        return []
+    end = dt.datetime.strptime(p.group(2).replace("/", "-"), "%d-%m-%Y").replace(hour=23, minute=59, second=59)
+    out, seen, in_table = [], set(), False
+    for ln in text.splitlines():
+        if re.search(r"Account Number.*Closing Balance", ln, re.I):
+            in_table = True
+            continue
+        if in_table and re.match(r"\s*Total\b", ln, re.I):
+            in_table = False
+            continue
+        m = _MASKED_ACCT_LINE.search(ln) if in_table else None
+        if m and m.group(1) not in seen:
+            seen.add(m.group(1))
+            out.append({"account": f"{bank} Bank xx{m.group(1)}", "ts": end.isoformat(), "balance": money(m.group(2).split()[-1])})
+    return out
+
+
+# Documents that are recognised but carry nothing the ledger needs (broker margin/retention/weekly account statements,
+# contribution receipts): recorded as skipped so they are not retried every run.
+NOT_NEEDED = re.compile(r"Daily (?:Equity )?Margin Statement|Retention (?:Account )?Statement|Statement of accounts? of (?:Securities|Funds)|"
+                        r"Weekly (?:Equity|Account) Statements?|NCIS ACKNOWLEDGEMENT|Contribution (?:Receipt|Acknowledg)", re.I)
+
+
+# ---------------------------------------------------------------- depository participant holding statement
+# "HOLDINGS BALANCE / As on 30-11-2026 / ISIN Code Company Name Current Bal Free Bal ... Rate Value" then one line per
+# security: ISIN, name, current balance, seven more balance columns, rate, value. Any DP that prints the NSDL/CDSL
+# standard holding table this way (brokers' monthly "transaction and holding statement").
+DP_HOLDINGS = re.compile(r"HOLDINGS? BALANCE\s+As on (\d{4}-\d\d-\d\d|\d\d[-/]\d\d[-/]\d{4})", re.I)
+_DP_ROW = re.compile(r"^(IN[A-Z0-9]{10}) (.+?) ([\d,]+\.\d+)((?: [\d,]+\.\d+){7}) ([\d,]+\.\d+) ([\d,]+\.\d+)$", re.M)
+_REG_EMAIL = re.compile(r"E-?mail(?: Id)?\s*:?\s*([\w.+-]+@[\w-]+\.[\w.]+)", re.I)
+
+
+def dp_holdings(text):
+    """{as_of, email, rows: [{isin, name, units}]} from a DP holding statement, or None."""
+    m = DP_HOLDINGS.search(text)
+    if not m:
+        return None
+    d = m.group(1).replace("/", "-")
+    as_of = d if d[4] == "-" else f"{d[6:]}-{d[3:5]}-{d[:2]}"
+    rows = [{"isin": r.group(1), "name": r.group(2).strip(), "units": float(r.group(3).replace(",", ""))}
+            for r in _DP_ROW.finditer(text[m.end():])]
+    e = _REG_EMAIL.search(text[:m.start()])
+    return {"as_of": as_of, "email": e.group(1) if e else None, "rows": rows}
+
+
 SUMMARY = re.compile(r"Relationship\s*(?:\(cid:9\))?\s*Summary|Money Quotient|Portfolio Summary Statement", re.I)
 
 

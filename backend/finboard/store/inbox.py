@@ -23,10 +23,25 @@ def statement(con, text, meta, fname):
         dates = [r["date"] for r in p["rows"]] or [b["date"] for b in p["balances"]]
         documents.save(con, "epf_passbook", fname, p, min(dates) if dates else None, max(dates) if dates else None, meta=m, file_name=fname)
         return {"epf_rows": len(p["rows"])}
+    sb = statements.summary_balances(parsers.detect_bank(snd, sub, text[:1500]) or "Bank", text)
+    for b in sb:                     # a statement (or relationship summary) that states each account's closing balance
+        documents.save(con, "bank_balance", f"{fname}:{b['account']}", b, b["ts"][:10], b["ts"][:10], account=b["account"], meta=m,
+                       file_name=fname)
+    if sb:
+        return {"balances": {b["account"]: b["balance"] for b in sb}}
     if statements.SUMMARY.search(sub) or statements.SUMMARY.search(text[:3000]):
         return {"skipped": "relationship summary"}
+    if statements.NOT_NEEDED.search(sub) or statements.NOT_NEEDED.search(text[:3000]):
+        return {"skipped": "no ledger data (margin/retention/weekly broker statement or receipt)"}
+    us = statements.us_trade_confirmation(text)
+    if us is not None:
+        return us_trades(con, us, meta, fname)
+    dp = statements.dp_holdings(text)
+    if dp is not None:
+        return dp_statement(con, dp, meta, fname)
     if "Trades executed" in sub or statements.NSE_ROW.search(text):
         return nse_trades(con, text, meta, fname)
+    # nps/ppf/bank statements carry their own identity (PRAN, account number); trade documents need the owner
     if re.search(r"current value of investment in your Public Provident Fund", text):
         v = statements.ppf(text)
         if v:
@@ -57,11 +72,61 @@ def statement(con, text, meta, fname):
             documents.save(con, "bank_statement", fname, {"account": st["account"], "rows": st["rows"]}, st["date_from"], st["date_to"],
                            account=st["account"], meta=m, file_name=fname)
             return {"bank_rows": len(st["rows"])}
+        pb = statements.portfolio_balances(bank or "Bank", text)
+        for b in pb:
+            documents.save(con, "bank_balance", f"{fname}:{b['account']}", b, b["ts"][:10], b["ts"][:10], account=b["account"], meta=m,
+                           file_name=fname)
+        if pb:
+            return {"balances": {b["account"]: b["balance"] for b in pb}}
         cb = statements.closing_balance(bank or "Bank", text)
         if cb:
             documents.save(con, "bank_balance", fname, cb, cb["ts"][:10], cb["ts"][:10], account=cb["account"], meta=m, file_name=fname)
             return {"balance_as_of": cb["ts"][:10]}
     return None
+
+
+def dp_statement(con, dp, meta, fname):
+    """A depository participant's holding statement: the person's demat holdings on one date (like a depository CAS)."""
+    from ..core.parsers import broker_name
+    from . import entities as E
+    inv = doc_investor(meta, stated_email=dp["email"])
+    broker = broker_name(" ".join((meta or {}).get(k) or "" for k in ("sender", "subject")))
+    smap, rows = SymbolMap(con), []
+    for r in dp["rows"]:
+        if r["isin"].startswith("INF"):
+            name = E.instrument_row(con, resolve_mf(con, r["name"], None, isin=r["isin"]))["name"]
+        else:
+            name = smap.resolve(r["isin"], r["name"]) or r["name"]
+        rows.append({"asset": name, "isin": r["isin"], "name": r["name"], "units": r["units"], "source": "DP holding statement",
+                     "broker": broker})
+    documents.save(con, "cas_demat", fname, {"scope": "depository", "as_of": dp["as_of"], "rows": rows, **({"investor": inv} if inv else {})},
+                   dp["as_of"], dp["as_of"], file_name=fname)
+    return {"holdings": len(rows)}
+
+
+def us_trades(con, fills, meta, fname):
+    """A US broker's trade confirmation: fills summed per (symbol, day, side), cost including commission, in rupees at
+    that day's exchange rate. An exchange-kind document: it confirms or adds, never removes."""
+    from collections import defaultdict
+    from ..core.parsers import broker_name
+    from .store import fx_rate
+    broker = broker_name(*((meta or {}).get(k) or "" for k in ("sender", "subject", "body")))
+    groups = defaultdict(lambda: [0.0, 0.0, None])
+    for f in fills:
+        g = groups[(f["symbol"], f["date"], f["side"])]
+        g[0] += f["units"]
+        g[1] += f["amount"]
+        g[2] = f["currency"]
+    rows = []
+    for (sym, day, side), (units, amt, cur) in groups.items():
+        inr = round(amt * (fx_rate(con, cur, day) or 0), 2)
+        rows.append({"asset": sym, "cls": "US Stocks", "date": day, "side": side, "units": round(units, 9), "price": inr / units,
+                     "amount": inr, "currency_amount": round(amt, 2), "currency": cur})
+    if not rows:
+        return {"trades": 0}
+    days = sorted(r["date"] for r in rows)
+    save_trades(con, fname, "exchange", rows, days[0], days[-1], platform=broker, file_name=fname, investor=doc_investor(meta))
+    return {"trades": len(rows), "date": days[-1]}
 
 
 def nse_trades(con, text, meta, fname):
@@ -79,12 +144,30 @@ def nse_trades(con, text, meta, fname):
         g[0] += int(r.group("qty"))
         g[1] += float(r.group("val"))
     rows = [{"asset": s, "cls": "Stocks", "date": day, "side": side, "units": q, "price": v / q, "amount": v} for (s, side), (q, v) in groups.items()]
-    save_trades(con, fname, "exchange", rows, day, day, platform=broker, file_name=fname)
+    save_trades(con, fname, "exchange", rows, day, day, platform=broker, file_name=fname, investor=doc_investor(meta, text[:5000]))
     return {"trades": len(rows), "date": day}
 
 
-def cas(con, d, fname):
+def doc_investor(meta, text="", stated_email=None):
+    """Whose document (None = the user): the investor whose registered email the document states, else the owner of the
+    mailbox it arrived in (config gmail.accounts[].investor). A statement in the user's own name and email stays theirs
+    even if it was forwarded to another mailbox."""
+    from ..core import investors
+    from ..core.config import load_config
+    if stated_email:
+        own = {(load_config().get("gmail") or {}).get("user", "").lower()} | \
+              {(b.get("user") or "").lower() for b in (load_config().get("gmail") or {}).get("accounts") or [] if not b.get("investor")}
+        if stated_email.strip().lower() in own - {""}:
+            return None
+        inv = investors.of_email(stated_email)
+        if inv:
+            return inv
+    return investors.from_text(text) or investors.of_mailbox((meta or {}).get("mailbox"))
+
+
+def cas(con, d, fname, meta=None):
     """casparser output -> cas_mf trade document (registrar) or cas_demat holdings document (depository)."""
+    inv = doc_investor(meta, stated_email=(d.get("investor_info") or {}).get("email"))
     from ..core.parsers import broker_name
     from ..sources.inbox import TYPE_MAP, _iso
     from . import entities as E
@@ -110,8 +193,9 @@ def cas(con, d, fname):
                 holdings.append({"asset": asset, "isin": sch.get("isin"), "units": float(sch["close"]), "source": "CAMS/KFin"})
         period = d["statement_period"]
         lo, hi = _iso(period.get("from") or period.get("from_")), _iso(period["to"])
-        save_trades(con, fname, "cas_mf", rows, lo, hi, assets, file_name=fname)
-        documents.save(con, "cas_demat", f"{fname}:holdings", {"scope": "registrar", "as_of": hi, "rows": holdings}, hi, hi, file_name=fname)
+        save_trades(con, fname, "cas_mf", rows, lo, hi, assets, file_name=fname, investor=inv)
+        documents.save(con, "cas_demat", f"{fname}:holdings", {"scope": "registrar", "as_of": hi, "rows": holdings, **({"investor": inv} if inv else {})},
+                       hi, hi, file_name=fname)
         return {"mf_txns": len(rows)}
     if "accounts" in d:
         smap, rows = SymbolMap(con), []
@@ -127,7 +211,8 @@ def cas(con, d, fname):
                 iid = resolve_mf(con, mf.get("name") or mf["isin"], mf.get("amfi"), isin=mf.get("isin"))
                 rows.append({"asset": E.instrument_row(con, iid)["name"], "isin": mf.get("isin"), "units": float(mf["balance"]),
                              "source": f"{d['file_type']} {acc.get('name') or dp}", "broker": broker})
-        documents.save(con, "cas_demat", fname, {"scope": "depository", "as_of": asof, "rows": rows}, asof, asof, file_name=fname)
+        documents.save(con, "cas_demat", fname, {"scope": "depository", "as_of": asof, "rows": rows, **({"investor": inv} if inv else {})},
+                       asof, asof, file_name=fname)
         return {"holdings": len(rows)}
     return None
 
@@ -189,6 +274,9 @@ def run(con):
     if pws:
         for f in src.FAILED.glob("*.pdf"):
             shutil.move(str(f), src.INBOX / f.name)
+            meta = f.with_name(f.name + ".meta.json")          # the mail's subject/sender travel with the file
+            if meta.exists():
+                shutil.move(str(meta), src.INBOX / meta.name)
     logging.getLogger("pdfminer").setLevel(logging.ERROR)
     for f in sorted(src.INBOX.glob("*.pdf")):
         import casparser
@@ -200,12 +288,12 @@ def run(con):
             except Exception:
                 continue
         res = None
+        meta_f = f.with_name(f.name + ".meta.json")
+        meta = json.loads(meta_f.read_text()) if meta_f.exists() else {}
         with transaction(con):
             if data is not None:
-                res = cas(con, data if isinstance(data, dict) else data.model_dump(), f.name)
+                res = cas(con, data if isinstance(data, dict) else data.model_dump(), f.name, meta)
             else:
-                meta_f = f.with_name(f.name + ".meta.json")
-                meta = json.loads(meta_f.read_text()) if meta_f.exists() else {}
                 text = None
                 for pw in pws or [""]:
                     try:

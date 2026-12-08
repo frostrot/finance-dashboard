@@ -4,7 +4,7 @@
     "user": "",
     "accounts": [],
     "lookback_days_first_run": null,
-    "_comment": "user = your Gmail address. accounts = extra mailboxes [{user,label}] merged into the same net worth (scripts/add-mailbox.sh). App passwords live in macOS Keychain (service finboard-gmail). lookback null = read all mail ever."
+    "_comment": "user = your Gmail address. accounts = extra mailboxes [{user, label, investor?, organize?}] merged into the same net worth (scripts/add-mailbox.sh). investor = the name of the person whose investments arrive in that mailbox when it is not you: their holdings get their own accounts ('Groww (Name)') and their statements (CAS, depository) are applied only to their holdings, never to yours. organize = label/archive money mail there too (default only for your own mailbox). App passwords live in macOS Keychain (service finboard-gmail). lookback null = read all mail ever."
   },
   "primary_accounts": {
     "_comment": "bank -> last 4 digits of YOUR savings account, used when an SMS only names the other party (e.g. NEFT confirmations)",
@@ -101,7 +101,7 @@
     "names": {},
     "_comment": "optional: last-4 digits -> one account name (e.g. two cards sharing one statement)",
     "owners": {
-      "_comment": "optional: account key (see /api/accounts) -> 'family' for accounts whose alerts reach you but aren't yours, e.g. {\"bank:sbi:1234\": \"family\"}. Never keyed by bare last 4 digits."
+      "_comment": "optional: account key (see /api/accounts) -> 'family' for accounts whose alerts reach you but aren't yours, e.g. {\"bank:sbi:1234\": \"family\"}. \"investor:<name>\": \"family\" covers every bank/card/wallet account seen in that investor's mailbox (gmail.accounts[].investor); their investments still count. Never keyed by bare last 4 digits."
     },
     "confirmed": [],
     "_confirmed_comment": "account keys seen only in a single alert are 'unconfirmed' and kept out of totals until listed here or proven by a statement"

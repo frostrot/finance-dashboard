@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS account (
     owner TEXT NOT NULL DEFAULT 'self' CHECK (owner IN ('self','family')),   -- config accounts.owners
     status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed','unconfirmed')),  -- seen only in a few alerts: unconfirmed
     included INTEGER NOT NULL DEFAULT 1,   -- counts in totals: confirmed, and self (or family when config household=true)
-    currency TEXT NOT NULL DEFAULT 'INR', opened TEXT, closed TEXT
+    currency TEXT NOT NULL DEFAULT 'INR', opened TEXT, closed TEXT,
+    investor TEXT                          -- whose holdings: NULL = the user; another person's name (core/investors.py)
 );
 CREATE INDEX IF NOT EXISTS account_type ON account(type);
 CREATE TABLE IF NOT EXISTS account_alias (alias TEXT PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES account(id));
@@ -416,7 +417,7 @@ FROM v_ledger WHERE kind IN ('spend','refund') AND internal = 0 AND included = 1
 DROP VIEW IF EXISTS v_trades;
 CREATE VIEW v_trades AS
 SELECT t.id, t.uid, t.date, t.instrument_id, i.key instrument_key, i.name instrument, i.asset_class, i.sub_class, i.isin,
-       t.account_id, a.key platform_key, a.name platform, a.owner, a.included, t.type, t.units,
+       t.account_id, a.key platform_key, a.name platform, a.owner, a.included, a.investor, t.type, t.units,
        CASE WHEN t.type = 'Sell' THEN -t.units WHEN t.type = 'Interest' THEN 0 ELSE t.units END signed_units,
        t.price, t.amount_p, t.origin, t.estimated, t.note,
        (SELECT MIN(l.txn_id) FROM link l WHERE l.trade_id = t.id AND l.kind IN ('investment_funding','redemption_payout')) funded_by_txn_id,
@@ -433,12 +434,17 @@ FROM price p JOIN instrument i ON i.id = p.instrument_id;
 
 DROP VIEW IF EXISTS v_holdings;
 CREATE VIEW v_holdings AS
-WITH raw AS (SELECT account_id, instrument_id, SUM(signed_units) units FROM v_trades GROUP BY account_id, instrument_id),
-tot AS (SELECT instrument_id, SUM(units) units FROM raw GROUP BY instrument_id),
-share AS (SELECT instrument_id, account_id, units * 1.0 / SUM(units) OVER (PARTITION BY instrument_id) w FROM platform_allocation),
+-- units per (account, instrument); an instrument one person holds at several brokers is split by that person's
+-- depository statement (platform_allocation), never mixing two people's units (core/investors.py)
+WITH raw AS (SELECT account_id, instrument_id, COALESCE(investor, '') inv, SUM(signed_units) units FROM v_trades
+             GROUP BY account_id, instrument_id, COALESCE(investor, '')),
+alloc AS (SELECT p.instrument_id, p.account_id, COALESCE(a.investor, '') inv, p.units FROM platform_allocation p JOIN account a ON a.id = p.account_id),
+tot AS (SELECT instrument_id, inv, SUM(units) units FROM raw GROUP BY instrument_id, inv),
+share AS (SELECT instrument_id, account_id, inv, units * 1.0 / SUM(units) OVER (PARTITION BY instrument_id, inv) w FROM alloc),
 pos AS (
-    SELECT * FROM raw WHERE instrument_id NOT IN (SELECT instrument_id FROM platform_allocation)
-    UNION ALL SELECT s.account_id, s.instrument_id, tot.units * s.w FROM share s JOIN tot ON tot.instrument_id = s.instrument_id
+    SELECT r.account_id, r.instrument_id, r.units FROM raw r
+    WHERE NOT EXISTS (SELECT 1 FROM alloc x WHERE x.instrument_id = r.instrument_id AND x.inv = r.inv)
+    UNION ALL SELECT s.account_id, s.instrument_id, tot.units * s.w FROM share s JOIN tot ON tot.instrument_id = s.instrument_id AND tot.inv = s.inv
 ),
 lp AS (SELECT instrument_id, MAX(date) d FROM price GROUP BY instrument_id)
 SELECT pos.account_id, a.key account_key, a.name platform, pos.instrument_id, i.key instrument_key, i.name instrument, i.asset_class,
@@ -561,24 +567,29 @@ LEFT JOIN raw_message r ON r.id = so.raw_message_id LEFT JOIN document d ON d.id
 
 DROP VIEW IF EXISTS v_reconciliation;
 CREATE VIEW v_reconciliation AS
-WITH latest AS (SELECT scope, MAX(as_of) as_of FROM holding_snapshot GROUP BY scope),
+-- each person's latest statement against that person's ledger only (investor '' = the user; core/investors.py)
+WITH docinv AS (SELECT id, COALESCE(json_extract(payload, '$.investor'), '') inv FROM document WHERE kind = 'cas_demat'),
+hs AS (SELECT h.*, COALESCE(d.inv, '') inv FROM holding_snapshot h LEFT JOIN docinv d ON d.id = h.document_id),
+latest AS (SELECT scope, inv, MAX(as_of) as_of FROM hs GROUP BY scope, inv),
 snap AS (
-    SELECT h.instrument_id, MIN(h.account_id) account_id, h.scope, h.as_of, SUM(h.units) source_units
-    FROM holding_snapshot h JOIN latest l ON l.scope = h.scope AND l.as_of = h.as_of
-    WHERE h.instrument_id IS NOT NULL GROUP BY h.instrument_id, h.scope, h.as_of
+    SELECT h.instrument_id, MIN(h.account_id) account_id, h.scope, h.inv, h.as_of, SUM(h.units) source_units
+    FROM hs h JOIN latest l ON l.scope = h.scope AND l.inv = h.inv AND l.as_of = h.as_of
+    WHERE h.instrument_id IS NOT NULL GROUP BY h.instrument_id, h.scope, h.inv, h.as_of
 ), led AS (
-    SELECT s.instrument_id, s.scope,
-           ROUND(COALESCE((SELECT SUM(signed_units) FROM v_trades t WHERE t.instrument_id = s.instrument_id AND t.date <= s.as_of), 0), 6) ledger_units,
+    SELECT s.instrument_id, s.scope, s.inv,
+           ROUND(COALESCE((SELECT SUM(signed_units) FROM v_trades t WHERE t.instrument_id = s.instrument_id AND t.date <= s.as_of
+                           AND COALESCE(t.investor, '') = s.inv), 0), 6) ledger_units,
            -- purchases in the last 3 days may be allotted after the statement date (settlement lag)
            ROUND(COALESCE((SELECT SUM(signed_units) FROM v_trades t WHERE t.instrument_id = s.instrument_id
-                           AND t.date <= date(s.as_of, '-3 day')), 0), 6) settled_units FROM snap s
+                           AND t.date <= date(s.as_of, '-3 day') AND COALESCE(t.investor, '') = s.inv), 0), 6) settled_units FROM snap s
 )
 SELECT s.instrument_id, i.key instrument_key, i.name instrument, s.account_id, a.name platform, s.scope, s.as_of, s.source_units,
        led.ledger_units, CASE WHEN ABS(s.source_units - led.ledger_units) < 0.01 THEN 1
                               WHEN ABS(s.source_units - led.settled_units) < 0.01 THEN 1 ELSE 0 END ok,
        CASE WHEN ABS(s.source_units - led.ledger_units) >= 0.01 AND ABS(s.source_units - led.settled_units) < 0.01
-            THEN 'matches once in-flight allotments settle' END note
-FROM snap s JOIN led ON led.instrument_id = s.instrument_id AND led.scope = s.scope
+            THEN 'matches once in-flight allotments settle' END note,
+       NULLIF(s.inv, '') investor
+FROM snap s JOIN led ON led.instrument_id = s.instrument_id AND led.scope = s.scope AND led.inv = s.inv
 JOIN instrument i ON i.id = s.instrument_id LEFT JOIN account a ON a.id = s.account_id;
 
 DROP VIEW IF EXISTS v_accounts;
@@ -664,6 +675,9 @@ def _statements(script):
     return out
 
 
+ADDED_COLUMNS = [("account", "investor", "TEXT")]
+
+
 def fingerprint():
     import hashlib
     import json
@@ -691,7 +705,12 @@ def create(con):
     try:
         if current() != fp:                   # another process may have upgraded while we waited for the lock
             con.execute("CREATE TABLE IF NOT EXISTS schema_meta (k TEXT PRIMARY KEY, v TEXT)")
-            for stmt in _statements(TABLES) + _statements(VIEWS):
+            for stmt in _statements(TABLES):
+                con.execute(stmt)
+            for table, col, decl in ADDED_COLUMNS:       # columns added after a table existed (CREATE IF NOT EXISTS skips them)
+                if col not in {r[1] for r in con.execute(f"PRAGMA table_info({table})")}:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            for stmt in _statements(VIEWS):
                 con.execute(stmt)
             seed_categories(con)
             con.execute(f"PRAGMA user_version = {VERSION}")

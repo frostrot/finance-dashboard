@@ -19,31 +19,48 @@ from .invest import add, tsrc
 ORDER = {"exchange": 0, "tradebook": 1, "cas_mf": 2}
 
 
-def save(con, doc_key, kind, rows, date_from=None, date_to=None, assets=(), platform=None, meta=None, file_name=None):
-    """rows: [{asset, cls, date, side: buy|sell, units, price, amount?, trade_id?, platform?}] with instruments resolved."""
+def save(con, doc_key, kind, rows, date_from=None, date_to=None, assets=(), platform=None, meta=None, file_name=None, investor=None):
+    """rows: [{asset, cls, date, side: buy|sell, units, price, amount?, trade_id?, platform?}] with instruments resolved.
+    investor: whose statement (None = the user); it is authoritative only for that person's trades (core/investors.py)."""
     from .documents import save as save_doc
     if not rows and not assets:
         return None
     lo = date_from or min(r["date"] for r in rows)
     hi = date_to or max(r["date"] for r in rows)
     allassets = sorted(set(assets) | {r["asset"] for r in rows})
-    return save_doc(con, kind, doc_key, {"rows": rows, "assets": allassets}, lo, hi, platform=platform, meta=meta, file_name=file_name)
+    payload = {"rows": rows, "assets": allassets}
+    if investor:
+        payload["investor"] = investor
+    return save_doc(con, kind, doc_key, payload, lo, hi, platform=platform, meta=meta, file_name=file_name)
 
 
 def _iid(con, name, cls):
     return E.instrument(con, name, cls or "Stocks")
 
 
-def _platform(con, iid, row, doc):
+def _inv(payload):
+    return payload.get("investor") or None
+
+
+def _tagged(p, inv):
+    from ..core import investors
+    return investors.tag(p, inv) if inv else p
+
+
+def _platform(con, iid, row, doc, inv=None):
+    from ..core import investors
     p = row.get("platform") or doc["platform"]
     if p:
-        return p
-    r = con.execute("""SELECT a.name FROM trade t JOIN account a ON a.id=t.account_id WHERE t.instrument_id=? ORDER BY t.date DESC, t.id DESC LIMIT 1""",
-                    (iid,)).fetchone()
-    return r[0] if r else None
+        return _tagged(p, inv)
+    cond, args = investors.account_scope(inv)
+    r = con.execute(f"""SELECT a.name FROM trade t JOIN account a ON a.id=t.account_id WHERE t.instrument_id=? AND {cond}
+                        ORDER BY t.date DESC, t.id DESC LIMIT 1""", (iid, *args)).fetchone()
+    return r[0] if r else _tagged(None, inv)
 
 
 def _apply_exact(con, doc, payload):
+    from .invest import CLAIM
+    inv = _inv(payload)
     lo, hi = doc["date_from"], doc["date_to"]
     stats = {"confirmed": 0, "corrected": 0, "added": 0, "removed": 0}
     cls_of = {r["asset"]: r.get("cls") for r in payload["rows"]}
@@ -56,8 +73,8 @@ def _apply_exact(con, doc, payload):
             continue
         iid = x or _iid(con, asset, cls_of.get(asset))
         led = [dict(t) for t in con.execute(
-            """SELECT id, date, type, units, price, amount_p FROM trade WHERE instrument_id=? AND type IN ('Buy','SIP','Sell')
-               AND date BETWEEN date(?, '-4 day') AND date(?, '+4 day') ORDER BY id""", (iid, lo, hi))]
+            f"""SELECT id, date, type, units, price, amount_p, account_id FROM trade WHERE instrument_id=? AND type IN ('Buy','SIP','Sell')
+                AND date BETWEEN date(?, '-4 day') AND date(?, '+4 day') AND {CLAIM} ORDER BY id""", (iid, lo, hi, inv or ""))]
         used = set()
         for i, r in sorted(trs, key=lambda x: (x[1]["date"], x[0])):
             amt = r.get("amount") or round(r["units"] * r["price"], 2)
@@ -77,17 +94,21 @@ def _apply_exact(con, doc, payload):
                 t = best[1]
                 used.add(t["id"])
                 exact = abs(t["units"] - r["units"]) < 0.0005 and t["date"] == r["date"]
-                aid = E.platform_account(con, r.get("platform") or doc["platform"], r.get("cls")) if (r.get("platform") or doc["platform"]) else None
+                aid = E.platform_account(con, _tagged(r.get("platform") or doc["platform"], inv), r.get("cls")) \
+                    if (r.get("platform") or doc["platform"]) else None
+                if aid is None and inv and t["account_id"] is None:     # an unassigned trade this person's statement claims
+                    aid = E.platform_account(con, _platform(con, iid, r, doc, inv), r.get("cls"))
                 con.execute("UPDATE trade SET units=?, price=?, amount_p=?, date=?, account_id=COALESCE(?, account_id) WHERE id=?",
                             (r["units"], r["price"], P(amt), r["date"], aid, t["id"]))
                 tsrc(con, t["id"], "confirmed" if exact else "corrected", document_id=doc["id"], line=line)
                 stats["confirmed" if exact else "corrected"] += 1
             else:
                 tid = add(con, iid, r["date"], "Sell" if sell else "Buy", r["units"], r["price"], P(amt), "document",
-                          _platform(con, iid, r, doc), document_id=doc["id"], line=line)
+                          _platform(con, iid, r, doc, inv), document_id=doc["id"], line=line)
                 used.add(tid)
                 stats["added"] += 1
-        gone = [t["id"] for t in led if t["id"] not in used and lo <= t["date"] <= hi]
+        # another person's statement removes only that person's own trades, never unassigned ones
+        gone = [t["id"] for t in led if t["id"] not in used and lo <= t["date"] <= hi and not (inv and t["account_id"] is None)]
         con.executemany("DELETE FROM trade WHERE id=?", [(g,) for g in gone])
         stats["removed"] += len(gone)
     return stats
@@ -96,19 +117,23 @@ def _apply_exact(con, doc, payload):
 def _apply_exchange(con, doc, payload):
     """Per (instrument, day, side): ledger quantity equal -> reprice to the exchange's average price; ledger short ->
     add the difference; ledger long -> leave it (the rest may have filled on the other exchange)."""
+    from .invest import CLAIM
+    inv = _inv(payload)
     stats = {"matched": 0, "repriced": 0, "added": 0, "review": 0}
     for i, r in enumerate(payload["rows"]):
         iid = _iid(con, r["asset"], r.get("cls"))
         typ = ("Sell",) if r["side"] == "sell" else ("Buy", "SIP")
         led = [dict(t) for t in con.execute(
             f"""SELECT * FROM trade WHERE instrument_id=? AND type IN ({','.join('?' * len(typ))})
-                AND date BETWEEN date(?, '-1 day') AND date(?, '+1 day') ORDER BY id""", (iid, *typ, r["date"], r["date"]))]
+                AND date BETWEEN date(?, '-1 day') AND date(?, '+1 day') AND {CLAIM} ORDER BY id""", (iid, *typ, r["date"], r["date"], inv or ""))]
         oq = sum(t["units"] for t in led)
         plat = r.get("platform") or doc["platform"]
-        if plat:                                   # the confirmation names the broker: evidence for the platform
-            aid = E.platform_account(con, plat, r.get("cls"))
+        # the confirmation names the broker: evidence for the platform. Another person's confirmation claims unassigned
+        # trades only when they are exactly its quantity (otherwise some may be the user's)
+        if plat or (inv and abs(oq - r["units"]) < 1e-6):
+            aid = E.platform_account(con, _tagged(plat, inv), r.get("cls"))
             for t in led:
-                if t["account_id"] is None:
+                if t["account_id"] is None and (not inv or abs(oq - r["units"]) < 1e-6):
                     con.execute("UPDATE trade SET account_id=? WHERE id=?", (aid, t["id"]))
         if abs(oq - r["units"]) < 1e-6:
             if any(abs((t["price"] or 0) - r["price"]) > 0.005 * r["price"] for t in led):
@@ -123,7 +148,7 @@ def _apply_exchange(con, doc, payload):
         elif oq < r["units"]:
             missing = round(r["units"] - oq, 6)
             add(con, iid, r["date"], "Sell" if r["side"] == "sell" else "Buy", missing, r["price"], P(missing * r["price"]), "document",
-                _platform(con, iid, r, doc), document_id=doc["id"], line=i)
+                _platform(con, iid, r, doc, inv), document_id=doc["id"], line=i)
             stats["added"] += 1
         else:
             stats["review"] += 1

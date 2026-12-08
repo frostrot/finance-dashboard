@@ -95,6 +95,14 @@ Fields: `{PAN}` `{pan}` `{N4}`/`{n4}`/`{Nn4}` (first 4 letters of name: upper/lo
 opens stays in `data/failed/` and is retried automatically after you add the missing value.
 *Verify:* `scripts/add-mailbox.sh` ends with `login OK`.
 
+**Another person's investments (optional).** If a family member's investment mail arrives in their own Gmail, add
+that mailbox with `scripts/add-mailbox.sh` and give their name at the "Whose investments" prompt. Their holdings then
+live in their own accounts (`Groww (Name)`), and their CAS or depository statement corrects only their holdings,
+never yours, even when you both hold the same fund. To open their statements, store their identifiers as extra
+Keychain values (`security add-generic-password -s finboard-cas -a id:<name>_pan -T /usr/bin/security -w`); every
+`id:` value is tried as a password. Their bank account (seen in that mailbox) counts in your cash only if you want it
+to: mark it `"family"` in `accounts.owners` to keep it out.
+
 ### 4. (Optional) Import your existing trade history
 If you kept a trade log spreadsheet (columns: Date, Asset Class, Asset Name, Type, Units, Price, Total Amount):
 ```sh

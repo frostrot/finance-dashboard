@@ -21,7 +21,7 @@ DOMAINS = ["bank.in", "axisbankmail", "nse.co.in", "bseindia.in", "bseindia.com"
            "groww.in", "zerodha.com", "zerodha.net", "camsonline.com", "kfintech.com", "nsdl.co.in",
            "cdslindia.co.in", "cdslindia.com", "indmoney.com", "etrade.com", "morganstanley.com",
            "precize.in", "coindcx.com", "wazirx.com", "binance.com", "vestedfinance.com"]
-PDF_SUBJECT = re.compile(r"statement|\bCAS\b|trades executed|contract note|holding|NPS|e-?statement|account summary", re.I)
+PDF_SUBJECT = re.compile(r"statement|\bCAS\b|trades executed|contract note|trade confirmation|holding|NPS|e-?statement|account summary", re.I)
 
 
 def cfg():
@@ -50,9 +50,12 @@ def _body(msg):
     for part in msg.walk():
         ct = part.get_content_type()
         fn = part.get_filename()
-        if fn and fn.lower().endswith(".pdf"):
-            pdfs.append((_hdr(fn), part.get_payload(decode=True)))
-            continue
+        if fn and not part.is_multipart():
+            data = part.get_payload(decode=True) or b""
+            if fn.lower().endswith(".pdf") or data[:5] == b"%PDF-":      # some senders attach PDFs without the extension
+                name = _hdr(fn)
+                pdfs.append((name if name.lower().endswith(".pdf") else name + ".pdf", data))
+                continue
         if part.get_content_maintype() == "multipart":
             continue
         try:
@@ -209,7 +212,7 @@ def _ingest(con, M, user, label, uids):
         if pdfs and PDF_SUBJECT.search(subject):
             from .inbox import save_pdf                  # documents go to the inbox, recognised there by content
             for fn, data_ in pdfs:
-                save_pdf(fn, data_, sender=sender, subject=subject, received=received, body=parsers.flat(body)[:800])
+                save_pdf(fn, data_, sender=sender, subject=subject, received=received, body=parsers.flat(body)[:800], mailbox=label)
             stats["pdfs"] = stats.get("pdfs", 0) + len(pdfs)
         if capture(con, mid, "email", received, sender, subject, body, label):
             for k, v in process(con, mid, "email", received, sender, subject, body, label).items():

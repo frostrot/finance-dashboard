@@ -103,11 +103,13 @@ def platform_account(con, platform, asset_class=None):
     r = con.execute("SELECT account_id FROM account_alias WHERE alias=?", ("platform:" + platform,)).fetchone()
     if r:
         return r[0]
+    from ..core import investors
     typ = PLATFORM_TYPE.get(asset_class or "", "other")
     key = f"platform:{platform.lower()}"
-    iid = institution(con, re.sub(r"\s*\(.*\)$", "", platform), INST_KIND.get(typ, "other"))
-    con.execute("INSERT OR IGNORE INTO account(key, institution_id, type, name, status) VALUES(?,?,?,?,'confirmed')",
-                (key, iid, typ, platform))
+    base, inv = investors.split(platform)                 # 'Groww (Jane)': Jane's holdings at Groww
+    iid = institution(con, re.sub(r"\s*\(.*\)$", "", base or platform), INST_KIND.get(typ, "other"))
+    con.execute("INSERT OR IGNORE INTO account(key, institution_id, type, name, status, investor) VALUES(?,?,?,?,'confirmed',?)",
+                (key, iid, typ, platform, inv))
     aid = con.execute("SELECT id FROM account WHERE key=?", (key,)).fetchone()[0]
     con.execute("INSERT OR IGNORE INTO account_alias(alias, account_id) VALUES(?,?)", ("platform:" + platform, aid))
     return aid

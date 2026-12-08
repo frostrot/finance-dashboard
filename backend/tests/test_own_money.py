@@ -143,3 +143,43 @@ def test_identical_batch_debit_texts_are_two_payments(con):
         alert(con, "HDFC Bank xx1234", "debit", 20000, "", "2025-11-23T08:04:03", core="Debit INR 20000.00 ACH-DR-CLEARING CORP")
     pipeline.resolve(con)
     assert con.execute("SELECT COUNT(*) FROM txn WHERE origin='alert'").fetchone()[0] == 2
+
+
+def test_identical_lines_in_one_mail_are_two_purchases(con):
+    """One allotment mail listing the same fund, amount and units twice = two orders; reprocessing adds nothing."""
+    rec = {"kind": "mf", "date": "2026-11-02", "fund": "EXAMPLE INDEX FUND - DIRECT PLAN", "units": 10.0, "amount": 1000.0,
+           "nav": 100.0, "type": "Buy", "platform": "Example", "plan": "Direct"}
+    body = "x"
+    store.capture(con, "<allot@example.com>", "email", dt.datetime(2026, 11, 2, 12), "noreply@example.com", "Allotment", body)
+    raw = con.execute("SELECT id FROM raw_message WHERE ref='<allot@example.com>'").fetchone()[0]
+    for _ in range(2):                                  # the same message processed twice
+        for n in range(2):
+            store.store(con, {**rec, "_nth": n}, raw, "email")
+    assert con.execute("SELECT COUNT(*) FROM evidence WHERE raw_message_id=?", (raw,)).fetchone()[0] == 2
+
+
+def test_broker_wallet_top_up_is_not_a_fund_purchase(con):
+    """'Rs X added to your <broker> account' explains the debit to the broker: it must not wait as an MF flow."""
+    alert(con, "HDFC Bank xx1234", "debit", 250, "ACME BROKING LTD", "2026-11-02T21:49:00", core="UPI ACME BROKING LTD")
+    mail(con, "Acme Broking <no-reply@acmebroking.example>", "₹250.00 added to your Acme account",
+         "₹250.00 has been deposited to Acme equity from account 1234 through UPI", when="2026-11-02T21:49:30")
+    con.execute("UPDATE txn SET kind='investment'")
+    from finboard.store import cash
+    assert cash.deposit_notices(con)[0][0] == 25000
+
+
+def test_one_sms_absorbs_only_one_of_two_identical_mail_lines(con):
+    """An AMC SMS for one order and a platform mail listing two identical orders = two purchases, not one."""
+    def msg(ref, when):
+        store.capture(con, ref, "email", dt.datetime.fromisoformat(when), "noreply@example.com", "Allotment", ref)
+        return con.execute("SELECT id FROM raw_message WHERE ref=?", (ref,)).fetchone()[0]
+    rec = {"kind": "mf", "fund": "EXAMPLE INDEX FUND - DIRECT PLAN", "amount": 1000.0, "type": "Buy", "plan": "Direct", "platform": "X"}
+    sms = msg("<sms1@example.com>", "2026-11-02T08:00:00")
+    store.store(con, {**rec, "date": "2026-11-02", "units": None, "nav": None}, sms, "sms")
+    mail_ = msg("<mail1@example.com>", "2026-11-03T08:00:00")
+    for n in range(2):
+        store.store(con, {**rec, "date": "2026-11-03", "units": 10.0, "nav": 100.0, "_nth": n}, mail_, "email")
+    from finboard.store import invest
+    invest.evidence(con)
+    st = [r[0] for r in con.execute("SELECT status FROM evidence ORDER BY id")]
+    assert st.count("duplicate") == 1 and len(st) == 3

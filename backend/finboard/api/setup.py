@@ -3,7 +3,8 @@
 Endpoints (server.py; writes need the JSON + same-Origin guard):
   GET  /api/setup                 SetupState: steps, Gmail, identity (presence only), SMS access, profile, statements,
                                   first sync progress
-  POST /api/setup/gmail           {address, app_password}: IMAP login test (rate-limited), then Keychain + config
+  POST /api/setup/gmail           {address, app_password, investor?, organize?}: IMAP login test (rate-limited), then Keychain +
+                                  config; investor = whose investments arrive in an extra mailbox (blank = yours)
   POST /api/setup/identity        {pan?, name?, dob?, pran?}: validated, stored in the Keychain
   POST /api/setup/sms/check       live re-check of the server process's access to the Messages database
   POST /api/setup/profile         {self_names?, employer?, family_accounts?, fire_monthly_income?}: config rules
@@ -285,8 +286,15 @@ def connect_gmail(con, body):
         g["user"] = address
     else:
         accts = g.setdefault("accounts", [])
-        if not any(isinstance(x, dict) and x.get("user") == address for x in accts):
-            accts.append({"user": address, "label": address.split("@")[0]})
+        box = next((x for x in accts if isinstance(x, dict) and x.get("user") == address), None)
+        if box is None:
+            box = {"user": address, "label": address.split("@")[0]}
+            accts.append(box)
+        investor = str((body or {}).get("investor") or "").strip()[:40]     # whose investments arrive there (core/investors.py)
+        if investor:
+            box["investor"] = investor
+        if (body or {}).get("organize") is not None:
+            box["organize"] = bool(body["organize"])
     write_config(cfg)
     _set_state(con, "setup_gmail_error", None)
     return {"ok": True, "address": address, "error": None}

@@ -299,3 +299,116 @@ def test_mf_content_router_is_linear_on_long_mails():
 def test_card_fee_reversal_sms_is_a_credit(text, amount):
     r = parse_alert("alerts@kotak.com", "", text, NOW)[0]
     assert (r["kind"], r["direction"], r["account_type"], r["amount"]) == ("txn", "credit", "card", amount)
+
+
+def test_coin_v3_redemption_without_folio():
+    body = ("Hi Jane, Here are your latest mutual fund updates. Redemption success Fund Amount EXAMPLE MID CAP FUND - DIRECT PLAN - "
+            "GROWTH NAV: ₹100.50 ₹10050.00 100.000 units SAMPLE SMALL CAP FUND DIRECT PLAN GROWTH PLAN GROWTH NAV: ₹20.00 ₹4000.00 "
+            "200.000 units Amount will be credited directly to your bank account as per the settlement cycle.")
+    r = parse_invest("noreply-coin@qmailer.zerodha.net", "Coin by Zerodha - Redemption report - 01-01-2026", body, NOW)
+    assert [(x["fund"], x["amount"], x["units"], x["type"]) for x in r] == [
+        ("EXAMPLE MID CAP FUND - DIRECT PLAN - GROWTH", 10050.0, 100.0, "Sell"),
+        ("SAMPLE SMALL CAP FUND DIRECT PLAN GROWTH PLAN GROWTH", 4000.0, 200.0, "Sell")]
+
+
+@pytest.mark.parametrize("subject,body", [
+    ("Coin by Zerodha - STP(sell) order(s) triggered - 01-01-2026",
+     "Here are your latest mutual fund updates. Order placed Fund Order size EXAMPLE MID CAP FUND - DIRECT PLAN - GROWTH Sell "
+     "100.000 units Monthly Authorize the redemption before 3 PM today"),
+    ("Coin by Zerodha - STP(buy) order triggered - 01-01-2026",
+     "Here are your latest mutual fund updates. Order placed Fund Order size Example Index Fund-Direct Growth ₹5,000.00 Stp"),
+])
+def test_coin_order_placed_is_not_a_fill(subject, body):
+    assert parse_invest("noreply-coin@qmailer.zerodha.net", subject, body, NOW) == [{"kind": "noise"}]
+
+
+def test_consolidated_statement_closing_balances():
+    from finboard.sources.statements import NOT_NEEDED, portfolio_balances
+    text = ("ZETA BANK\nCONSOLIDATED STATEMENT OF ACCOUNT\nStatement Period : 01-10-2026 To 31-10-2026\n"
+            "Operative Accounts Account Number Nominee Lien Lien Amount Opening Balance Closing Balance\n"
+            "SAVINGS - INR 012XXXXXX1234 YES YES 5,000.00 9,000.00 10,250.50\n"
+            "CURRENT - INR 012XXXXXX5678 NO NO 0.00 100.00 0.00\n"
+            "Total 5,000.00 9,100.00 10,250.50\nLoans and Mortgages Account Number Sanction Limit Opening Balance Closing Balance\n"
+            "Total NIL NIL\n")
+    assert portfolio_balances("Zeta", text) == [
+        {"account": "Zeta Bank xx1234", "ts": "2026-10-31T23:59:59", "balance": 10250.5},
+        {"account": "Zeta Bank xx5678", "ts": "2026-10-31T23:59:59", "balance": 0.0}]
+    assert portfolio_balances("Zeta", "Statement Period : 01-10-2026 To 31-10-2026 no table") == []
+    assert NOT_NEEDED.search("Daily Equity Margin Statement for AB1234 - March 9, 2026")
+    assert not NOT_NEEDED.search(text)
+
+
+def test_account_number_wording_names_the_account():
+    r = parse_alert("alerts@kotak.example", "Account update for your Kotak Bank A / c",
+                    "Dear Customer, Rs.5000.00 has been debited from Kotak Bank Account Number XXXXXXXXXX1234 towards EXAMPLE "
+                    "CLEARING CORP with UMRN KKBK0000000000001 on 07-Dec-2026.", NOW)
+    assert r and r[0]["account"].endswith("xx1234") and r[0]["direction"] == "debit" and r[0]["amount"] == 5000.0
+
+
+def test_labelled_units_allocated_mail():
+    body = ("Hello Jane Doe, It's done! Mutual fund units have been allocated to your portfolio. SCHEME NAME Example Gold Fund "
+            "Direct Growth SIP AMOUNT ₹4999.75 UNITS ALLOCATED 395.3309 NAV 12.647 ORDER ID GME000000000000 VIEW ORDER")
+    r = parse_invest("noreply@groww.in", "SIP: Units allocated", body, NOW)
+    assert [(x["fund"], x["amount"], x["units"], x["nav"], x["type"], x["platform"]) for x in r] == [
+        ("Example Gold Fund Direct Growth", 4999.75, 395.3309, 12.647, "SIP", "Groww")]
+
+
+def test_dp_holding_statement():
+    from finboard.sources.statements import dp_holdings
+    text = ("BO ID: 1200000000000001 State DELHI\nName: Jane Doe Email Id: jane@example.com\nSTATEMENT OF TRANSACTION\n"
+            "From 01-11-2026 To 30-11-2026\nISIN: INF000A01AA1 ISIN Name: EXAMPLE FUND D-GROW\n"
+            "11-11-2026 30467 DEBIT Settlement 1 2 100.00 0.00\nHOLDINGS BALANCE\nAs on 30-11-2026\n"
+            "ISIN Code Company Name Current Free Bal Pldg Bal DEMAT Safe REMAT Earmark LockIn Rate Value\nBal Keep Bal\nBal\n"
+            "INE000A01011 ALPHA LTD-EQ RE 1 230.00 230.00 0.00 0.00 0.00 0.00 0.00 0.00 868.20 199686.00\n"
+            "INF000B01BB2 BETA GOLD FOF D-GROW 1,049.09 1,049.09 0.00 0.00 0.00 0.00 0.00 0.00 11.09 11634.41\n844282.18\nTotal")
+    d = dp_holdings(text)
+    assert d["as_of"] == "2026-11-30" and d["email"] == "jane@example.com"
+    assert [(r["isin"], r["name"], r["units"]) for r in d["rows"]] == [
+        ("INE000A01011", "ALPHA LTD-EQ RE 1", 230.0), ("INF000B01BB2", "BETA GOLD FOF D-GROW", 1049.09)]
+    assert dp_holdings("Opening balance 100 Closing balance 50") is None
+
+
+def test_summary_block_closing_balance():
+    from finboard.sources.statements import summary_balances
+    text = ("Account Relationship Summary\nINR SAVINGS ACCOUNTS 1000.00 CR\nAccount Number : 00000000001234 Branch\n"
+            "Statement From : 01/11/2026 To 30/11/2026 City\nSavings Account Details\nOpening Balance : 1,000.00 Limit : 0.00\n"
+            "SUMMARY\nOpening Balance Debit Amount Credit Amount Closing Balance\n1,000.00 2,50,000.00 3,00,000.50 51,000.50\n")
+    assert summary_balances("Kotak", text) == [{"account": "Kotak Bank xx1234", "ts": "2026-11-30T23:59:59", "balance": 51000.5}]
+    bad = text.replace("51,000.50", "99,000.50")                       # amounts that don't add up are not a balance
+    assert summary_balances("Kotak", bad) == []
+
+
+def test_password_template_uses_part_of_an_identifier(monkeypatch, tmp_path):
+    import json
+    from finboard.core import config
+    from finboard.sources import inbox
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"document_password_templates": ["JANE{id:jane_cust|first4}", "{id:jane_cust|last2}"]}))
+    monkeypatch.setattr(config, "CONFIG", cfg)
+    monkeypatch.setattr(inbox, "keychain_accounts", lambda: {"id:jane_cust"})
+    monkeypatch.setattr(inbox, "secret", lambda svc, a: "87654321" if a == "id:jane_cust" else None)
+    pws = inbox._passwords()
+    assert "JANE8765" in pws and "21" in pws
+
+
+def test_us_clearing_broker_trade_confirmation():
+    from finboard.sources.statements import us_trade_confirmation
+    text = ("Jane Doe\nCorrespondent: EXMP\nRepresentative: Alpaca\nORDER ID: 0000\nSYMBOL: ABCD\nGROSS NET\n"
+            "BUY/SELL QTY CURRENCY PRICE FEES Trade Date\nAMOUNT AMOUNT\n"
+            "buy 6 USD 100.000000 -600.00 commission: -601.50 Nov 17, 2026\n-1.50\n"
+            "buy 0.5 USD 100.000000 -50.00 -50.00 Nov 17, 2026\nSYMBOL: WXYZ\n"
+            "sell 2 USD 10.500000 21.00 commission: 20.90 Nov 18, 2026\n")
+    r = us_trade_confirmation(text)
+    assert [(x["symbol"], x["side"], x["units"], x["amount"], x["date"]) for x in r] == [
+        ("ABCD", "buy", 6.0, 601.5, "2026-11-17"), ("ABCD", "buy", 0.5, 50.0, "2026-11-17"), ("WXYZ", "sell", 2.0, 20.9, "2026-11-18")]
+    assert us_trade_confirmation("SYMBOL: ABCD\nbuy 1 USD 1 -1 -1 Nov 17, 2026") is None      # not a clearing-broker confirmation
+
+
+def test_pdf_attachment_without_extension_is_kept():
+    from email.message import EmailMessage
+    from finboard.sources.gmail import _body
+    m = EmailMessage()
+    m.set_content("see attached")
+    m.add_attachment(b"%PDF-1.4 synthetic", maintype="application", subtype="octet-stream", filename="Daily_Trade_Conf_2026-11-17")
+    _, pdfs = _body(m)
+    assert [fn for fn, _ in pdfs] == ["Daily_Trade_Conf_2026-11-17.pdf"]

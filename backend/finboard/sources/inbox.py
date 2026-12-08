@@ -16,7 +16,7 @@ TYPE_MAP = {"PURCHASE": "Buy", "PURCHASE_SIP": "SIP", "SWITCH_IN": "Buy", "SWITC
             "REDEMPTION": "Sell", "SWITCH_OUT": "Sell", "SWITCH_OUT_MERGER": "Sell", "DIVIDEND_REINVEST": "Buy"}
 
 
-def save_pdf(fn, data, sender="", subject="", received=None, body=""):
+def save_pdf(fn, data, sender="", subject="", received=None, body="", mailbox=None):
     INBOX.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha1(data).hexdigest()[:10]
     if any((d / f"{h}_{re.sub(r'[^A-Za-z0-9._-]', '_', fn)}").exists() for d in (DONE, FAILED)):
@@ -24,13 +24,15 @@ def save_pdf(fn, data, sender="", subject="", received=None, body=""):
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", fn)
     (INBOX / f"{h}_{safe}").write_bytes(data)
     (INBOX / f"{h}_{safe}.meta.json").write_text(json.dumps({"sender": sender, "subject": subject,
-                                                            "received": received.isoformat() if received else None, "body": body}))
+                                                            "received": received.isoformat() if received else None, "body": body,
+                                                            "mailbox": mailbox}))
 
 
 # Built-in password templates covering the rules Indian banks, RTAs, depositories and brokers print in their emails.
 # Fields: {PAN} {pan} {N4} {n4} {Nn4} (first 4 letters of name: UPPER/lower/Capitalised) {DDMM} {DDMMYYYY} {YYYY}
 # {PRAN}, and {ID} = every identifier you stored (customer IDs, CIFs, CRNs, client IDs...). Add your own in
-# config.json "document_password_templates", referencing a specific identifier as {id:<name>}.
+# config.json "document_password_templates", referencing a specific identifier as {id:<name>}, or part of it as
+# {id:<name>|first4} / {id:<name>|last4}.
 DEFAULT_TEMPLATES = [
     "{PAN}", "{pan}", "{PRAN}",
     "{N4}{DDMM}", "{n4}{DDMM}", "{Nn4}{DDMM}", "{DDMM}", "{DDMMYYYY}",
@@ -81,8 +83,12 @@ def _passwords():
         id_values = list(ids.values()) if any(f in ("ID", "ID4") for f in fields) else [None]
         for idv in id_values:
             vals = dict(base, ID=idv, ID4=idv[-4:] if idv else None, **{f"id:{k}": v for k, v in ids.items()})
-            if all(vals.get(f) for f in fields):
-                out.append(re.sub(r"\{([^}]+)\}", lambda m: vals[m.group(1)], t))
+            # {id:<name>|first4} / {id:<name>|last4}: part of a stored identifier
+            get = lambda f: (lambda v, mod: v and (v[:int(mod[5:])] if mod.startswith("first") else
+                                                   v[-int(mod[4:]):] if mod.startswith("last") else v))(
+                vals.get(f.split("|")[0]), (f.split("|") + [""])[1])
+            if all(get(f) for f in fields):
+                out.append(re.sub(r"\{([^}]+)\}", lambda m: get(m.group(1)), t))
     seen = set()
     return [p for p in out if p and not (p in seen or seen.add(p))]
 
