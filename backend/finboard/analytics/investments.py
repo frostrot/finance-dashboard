@@ -249,7 +249,7 @@ def sips(con, today=None):
     by = defaultdict(list)
     buys = defaultdict(list)
     for t in portfolio.load_trades(con):
-        if t["type"] in ("SIP", "Buy"):
+        if t["type"] in ("SIP", "Buy") and (t["amount_p"] or 0) > 0:     # nil-cost credits (interest, rewards) are no instalment
             buys[t["asset"]].append(t)
     for a, ts in buys.items():
         # statements and order mails say "Buy", not "SIP": an instalment is a SIP-typed trade, or a buy whose amount

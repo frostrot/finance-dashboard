@@ -599,3 +599,12 @@ def test_sip_instalments_recorded_as_buys(monkeypatch):
     monkeypatch.setattr(portfolio, "load_trades", lambda con: trades)
     row = investments.sips(None, today=TODAY)["rows"][0]
     assert row["status"] == "active" and row["last"] == months_ago(1, 5).isoformat() and row["count"] == 6
+
+
+def test_nil_cost_monthly_credits_are_not_a_sip(monkeypatch):
+    """Interest or rewards credited every month at nil cost (crypto Earn, for one) recur, but are no instalment."""
+    from finboard.analytics import investments, portfolio
+    t = lambda d: {"asset": "COIN", "name": "COIN", "asset_class": "Crypto", "date": d, "type": "Buy", "amount_p": 0,
+                   "platform": "Example Exchange", "platform_key": "platform:example exchange"}
+    monkeypatch.setattr(portfolio, "load_trades", lambda con: [t(months_ago(i, 28).isoformat()) for i in range(15, 0, -1)])
+    assert investments.sips(None, today=TODAY)["rows"] == []
