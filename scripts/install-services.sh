@@ -31,7 +31,9 @@ if [ -n "$OUT" ]; then
   done
   echo "rendered plists (db $DB) into $OUT"; exit 0
 fi
-[ -f "$DB" ] || { echo "$DB does not exist yet: run .venv/bin/python -m finboard tick once (it creates it)"; exit 1; }
+if [ ! -f "$DB" ]; then      # a fresh install: create the empty schema, so the server and setup page can start
+  FINBOARD_DB="$DB" "$PY" -c "from finboard.store import pipeline; pipeline.connect()" && echo "created empty database $DB"
+fi
 mkdir -p "$ROOT/logs" ~/Library/LaunchAgents
 for old in com.finance.server com.finance.tick com.finance.nightly; do      # labels used by early versions
   launchctl bootout gui/$(id -u)/$old 2>/dev/null || true; rm -f ~/Library/LaunchAgents/$old.plist

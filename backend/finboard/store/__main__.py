@@ -7,7 +7,8 @@ Ledger:  rebuild               facts from sources (messages, documents, manual e
          reparse "from:x subject:y"   the same for matching captured mail
          fingerprint           ledger content hash (idempotency checks)
          balance <amount> [account]   a balance you saw in your banking app (manual entry)
-Checks:  verify                acceptance checks against independent truth (analytics/verify.py); exit 1 if not ready
+Checks:  doctor [--json]       can this machine run finboard? environment, config, Keychain (presence), services
+         verify                acceptance checks against independent truth (analytics/verify.py); exit 1 if not ready
          gate [<old.db>]       verify's gated checks (+ old-vs-new compare when an older database is given): PASS/FAIL
 Import:  migrate <old.db> <new.db>   build a database from a file of the previous (2026 v2) schema
          compare <old.db> [<new.db>] [--gate [--allow-held N]]   old vs new totals (counts and % only)
@@ -21,6 +22,9 @@ def main(argv=None):
     if not argv:
         raise SystemExit(__doc__)
     job, args = argv[0], argv[1:]
+    if job == "doctor":
+        from .. import doctor
+        raise SystemExit(doctor.main(args))
     from ..core.lock import pipeline_lock
     from . import pipeline
     if job == "migrate":

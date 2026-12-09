@@ -7,8 +7,7 @@
     "_comment": "user = your Gmail address. accounts = extra mailboxes [{user, label, investor?, organize?}] merged into the same net worth (scripts/add-mailbox.sh). investor = the name of the person whose investments arrive in that mailbox when it is not you: their holdings get their own accounts ('Groww (Name)') and their statements (CAS, depository) are applied only to their holdings, never to yours. organize = label/archive money mail there too (default only for your own mailbox). App passwords live in macOS Keychain (service finboard-gmail). lookback null = read all mail ever."
   },
   "primary_accounts": {
-    "_comment": "bank -> last 4 digits of YOUR savings account, used when an SMS only names the other party (e.g. NEFT confirmations)",
-    "HDFC": "1234"
+    "_comment": "bank -> last 4 digits of YOUR savings account, used when an SMS only names the other party (e.g. NEFT confirmations). Leave empty until you know it; e.g. {\"HDFC\": \"1234\"}"
   },
   "document_password_templates": [],
   "_document_password_templates_comment": "extra statement-password rules for your banks, e.g. \"{N4}{id:hdfc_customer}\". Fields are listed in README step 3. Built-in rules cover the common ones.",
@@ -44,9 +43,6 @@
   "platforms": {
     "_comment": "asset -> app/broker that holds it (statements fill most of this automatically)"
   },
-  "default_platform": {
-    "_comment": "optional: asset class -> app/broker to assume when no statement names one, e.g. {\"Stocks\": \"<your broker>\"}"
-  },
   "ppf_rate": 0.071,
   "epf_rate": 0.0825,
   "gold_grams_per_unit": 1,
@@ -56,37 +52,12 @@
   "monthly_budget": {
     "_comment": "optional: monthly budget per spending category in rupees, e.g. {\"Food & Dining\": 10000, \"Shopping\": 10000}"
   },
-  "self_patterns": [
-    "^YOUR NAME"
-  ],
-  "_self_patterns_comment": "regexes matching how YOUR name appears as a UPI/NEFT payee: transfers to yourself are not spending",
-  "category_rules": [
-    {
-      "kind": "income",
-      "category": "Salary",
-      "pattern": "EMPLOYER NAME|^SAL-"
-    },
-    {
-      "kind": "investment",
-      "category": "To investment account",
-      "pattern": "^NAME ON AN ACCOUNT YOU INVEST FROM"
-    },
-    {
-      "kind": "spend",
-      "category": "Family support",
-      "pattern": "^FAMILY MEMBER NAME"
-    }
-  ],
-  "_category_rules_comment": "checked before the built-in rules; edits re-apply to your whole history on the next run",
-  "bank_investments": [
-    {
-      "_comment": "optional: bank debits that are investments with no statement of their own, e.g. a P2P platform",
-      "pattern": "^EXAMPLE P2P PLATFORM",
-      "asset": "Example P2P",
-      "class": "P2P Lending",
-      "platform": "Example P2P"
-    }
-  ],
+  "self_patterns": [],
+  "_self_patterns_comment": "regexes matching how YOUR name appears as a UPI/NEFT payee: transfers to yourself are not spending. e.g. [\"^JANE DOE\", \"^J DOE\"]. The setup page fills this in.",
+  "category_rules": [],
+  "_category_rules_comment": "checked before the built-in rules; edits re-apply to your whole history on the next run. e.g. [{\"kind\": \"income\", \"category\": \"Salary\", \"pattern\": \"EXAMPLE EMPLOYER|^SAL-\"}, {\"kind\": \"investment\", \"category\": \"To investment account\", \"pattern\": \"^NAME ON AN ACCOUNT YOU INVEST FROM\"}, {\"kind\": \"spend\", \"category\": \"Family support\", \"pattern\": \"^FAMILY MEMBER NAME\"}]. The setup page fills in the salary rule.",
+  "bank_investments": [],
+  "_bank_investments_comment": "optional: bank debits that are investments with no statement of their own, e.g. [{\"pattern\": \"^EXAMPLE P2P PLATFORM\", \"asset\": \"Example P2P\", \"class\": \"P2P Lending\", \"platform\": \"Example P2P\"}]",
   "confirmed_balances": [],
   "_confirmed_balances_comment": "facts you assert about a platform; the ledger is reconciled to them with a labelled adjustment. e.g. {\"platform\": \"OldExchange\", \"asset\": \"*\", \"units\": 0, \"as_of\": \"2021-06-01\", \"note\": \"account closed\"} or {\"platform\": \"Binance\", \"asset\": \"BTC\", \"units\": 0.05, \"as_of\": \"2026-01-31\"}",
   "accounts": {
