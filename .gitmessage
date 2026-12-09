@@ -7,7 +7,6 @@
 # wrapped at 72. No headings, internals, logs or emoji.
 #
 # Trailers last, after one blank line:
-# Requested-by: Name <email>
-# Co-authored-by: Name <email>
+# Requested-by: Name
 #
 # Full rules: CONTRIBUTING.md

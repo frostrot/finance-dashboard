@@ -20,8 +20,7 @@ them, and a restated due only splits the outstanding, never lowers it.
 
 Needs `python -m finboard rebuild` once merged.
 
-Requested-by: Jane Doe <jane@example.com>
-Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Requested-by: Jane Doe
 ```
 
 **Subject** ([Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)):
@@ -40,11 +39,11 @@ a PR comment, which does not end up in the commit.
 
 **Trailers:** the last paragraph, after one blank line, in git's `Key: value` trailer form, one per line, nothing after
 them:
-- `Requested-by: Name <email>`: the person who asked for and drove the change, when they are not the author.
-- `Co-authored-by: Name <email>`: everyone else who wrote it, AI assistants included. GitHub credits these.
+- `Requested-by: Name`: the person who asked for and drove the change. A name only, no email.
 - `Refs: #12`, `Fixes: #34` or `BREAKING CHANGE: what an existing install must do` when they apply.
 
-Use a GitHub noreply address (`<id>+<login>@users.noreply.github.com`) for people, never a personal email.
+No `Co-authored-by` lines and no tool attribution, in the PR or on the branch's commits (GitHub can carry a commit's
+co-author trailers into the squash commit).
 
 ## Tools
 

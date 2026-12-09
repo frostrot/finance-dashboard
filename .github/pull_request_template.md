@@ -3,5 +3,4 @@ is the commit subject: type(scope): imperative summary. Squash and merge
 copies this text into the commit, so no headings, lists or logs here;
 put details in a comment. See CONTRIBUTING.md.
 
-Requested-by: Name <email>
-Co-authored-by: Name <email>
+Requested-by: Name

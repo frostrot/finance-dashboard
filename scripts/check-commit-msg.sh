@@ -51,7 +51,8 @@ printf '%s\n' "$msg" | awk -v pr="$pr" '
       if (l ~ /^[ \t]*- \[[ xX]\]/)                    bad("line " i ": no checklists")
       if (l ~ /^```/)                                 bad("line " i ": no code blocks or logs")
       if (l ~ /Generated with|<!--/)                  bad("line " i ": no generated footers or HTML comments")
-      if (l ~ /^[A-Za-z-]+-by: Name <email>$/)        bad("line " i ": fill in or remove the template trailer")
+      if (l ~ /^Requested-by: Name$/)                 bad("line " i ": fill in or remove the template trailer")
+      if (tolower(l) ~ /^co-authored-by:/)            bad("line " i ": no Co-authored-by trailers (CONTRIBUTING.md)")
     }
     if (pr && body == 0)  bad("the description is empty; say what changed and why in 2 to 6 lines")
     if (pr && body > 10)  bad("the description has " body " lines; keep it to 2 to 6 and move detail to a PR comment")
