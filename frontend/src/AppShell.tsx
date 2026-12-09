@@ -92,7 +92,14 @@ function Shell() {
           <a href={location.pathname}>Show my data</a>
         </div>
       )}
-      <header className={`topbar ${scrolled ? "scrolled" : ""} ${source === "mock" ? "demo" : ""}`}>
+      {source !== "mock" && setup?.demo && (
+        <div className="demo-banner" role="alert">
+          <Icon name="alert" size={16} />
+          <span><b>Demo database, not yours.</b> Every number here belongs to a fictional person, built by <code>python -m finboard demo</code>.</span>
+          <a href="/setup">Connect your data</a>
+        </div>
+      )}
+      <header className={`topbar ${scrolled ? "scrolled" : ""} ${source === "mock" || setup?.demo ? "demo" : ""}`}>
         <div className="topbar-in">
           <Link href="/" className="brand" aria-label="finboard home">
             <span className="brand-mark"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round"><path d="M4 16l5-6 4 3 7-8" /></svg></span>

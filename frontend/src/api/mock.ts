@@ -807,6 +807,7 @@ function fire(): FireGoal {
 // Holds only presence flags and public settings; secrets passed to it are checked for shape and discarded.
 const SETUP: SetupState = {
   first_run: false,
+  demo: false,
   steps: [],
   gmail: { connected: false, addresses: [], last_error: null },
   identity: { pan: false, name: false, dob: false, pran: false },

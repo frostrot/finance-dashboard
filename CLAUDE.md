@@ -8,6 +8,7 @@ Follow README.md "Setup". Key commands:
 - one pipeline cycle: `.venv/bin/python -m finboard tick` (all jobs: `python -m finboard`; the database is `FINBOARD_DB`,
   default `data/finboard.db`; work on a scratch copy with `sqlite3 data/finboard.db ".backup /tmp/x.db"` +
   `FINBOARD_DB=/tmp/x.db`)
+- demo database (fictional, offline): `python -m finboard demo [dir] [--serve]` (default `data/demo/`, own config)
 - rebuild everything derived from sources: `python -m finboard rebuild`; checks: `python -m finboard verify` / `gate`
 - API + UI (foreground): `.venv/bin/python -m finboard.api.server` → http://127.0.0.1:8765
 - services: `scripts/install-services.sh [--db PATH]` (renders the launchd plists and restarts them; re-run after code

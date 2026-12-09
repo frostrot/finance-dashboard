@@ -3,9 +3,10 @@ import json
 import os
 from pathlib import Path
 
-# repo root: backend/finboard/core/config.py -> parents[3]; override with FINBOARD_HOME
+# repo root: backend/finboard/core/config.py -> parents[3]; override with FINBOARD_HOME. FINBOARD_CONFIG names another
+# config file (the demo profile, `python -m finboard demo`) without moving the data folder or the UI build.
 ROOT = Path(os.environ.get("FINBOARD_HOME", Path(__file__).resolve().parents[3]))
-CONFIG = ROOT / "config.json"
+CONFIG = Path(os.environ.get("FINBOARD_CONFIG") or ROOT / "config.json")
 DATA = ROOT / "data"
 
 

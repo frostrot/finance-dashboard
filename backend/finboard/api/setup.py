@@ -257,7 +257,7 @@ def setup_state(con):
              {"key": "profile", "done": bool(prof["self_names"]), "optional": True},
              {"key": "statements", "done": any(s["received"] for s in statements), "optional": True},
              {"key": "sync", "done": synced, "optional": False}]
-    return {"first_run": first_run, "steps": steps,
+    return {"first_run": first_run, "demo": _state(con, "demo") in (1, "1"), "steps": steps,
             "gmail": {"connected": connected, "addresses": addresses, "last_error": _state(con, "setup_gmail_error")},
             "identity": identity, "sms": sms, "profile": prof, "statements": statements, "sync": sync}
 

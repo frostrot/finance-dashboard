@@ -63,6 +63,12 @@ comes from your own mail, SMS and statements.
 
 *Verify:* `.venv/bin/python -m pytest backend -q` → all tests pass.
 
+*Try it first (optional):* `.venv/bin/python -m finboard demo --serve` builds a fictional person's 14 months of money
+in `data/demo/` (its own `config.json` and database; yours are never touched) and serves it at http://127.0.0.1:8765
+with a "Demo database" banner. The data goes through the real parsers and pipeline and needs no network. Stop it with
+Ctrl-C and carry on with step 2; delete `data/demo/` when you no longer want it. To serve it next to the real
+dashboard, set another port: `FIN_PORT=8766 .venv/bin/python -m finboard demo --serve`.
+
 ### 2. Edit `config.json`
 Minimum: `gmail.user` (your Gmail address) and `primary_accounts` (bank label → last 4 digits of your savings account;
 labels: `HDFC`, `ICICI`, `SBI`, `Axis`, `Kotak`, `IDFC First`, `Yes`, `IndusInd`, ... see `BANKS` in `core/parsers.py`).

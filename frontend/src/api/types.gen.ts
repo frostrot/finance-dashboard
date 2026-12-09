@@ -558,6 +558,7 @@ export interface SetupOk {
 
 export interface SetupState {
   first_run: boolean;
+  demo: boolean;
   steps: SetupStep[];
   gmail: GmailState;
   identity: IdentityState;
