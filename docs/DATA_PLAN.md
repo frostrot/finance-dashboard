@@ -284,9 +284,10 @@ one-day jump).
 2. QCOM: save the E*TRADE 2025 orders page. Dividends are untracked; they may sit in a separate brokerage
    account, whose statement would need its own parser.
 3. GROWW 1600 shares (pre-IPO) and OYO 3979 shares (unlisted): origin and cost are unknown. Ask the user.
-4. Mother's Kotak Gold Silver FoF: one SIP instalment (Oct or Nov 2026) has no mail.
-5. Nippon Small Cap: the demat holding is 859.6 units but the trades add up to 1078.7. Part of it may not be in
-   demat form.
+4. ~~Mother's Kotak Gold Silver FoF: one SIP instalment has no mail.~~ Resolved 2026-12-09: her Groww order
+   history (mailed as XLSX) has every instalment; there was no November one. The CAS check passes.
+5. ~~Nippon Small Cap: demat 859.6 vs trades 1078.7.~~ Resolved 2026-12-09: no missing trade. The 2026-02-27 SIP
+   (219.101 units) reached demat after the 2026-02-28 statement; the CAS check now allows the 3-day settlement lag.
 6. Demerger cost split: the parent keeps its full cost and TMCV is held at nil cost until the cost-of-acquisition
    split is known.
 7. The UI console check couldn't run: Homebrew node is missing libsimdjson.
