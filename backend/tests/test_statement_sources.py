@@ -118,6 +118,18 @@ def test_ppf_deposits_come_from_bank_debits_naming_a_ppf_account(con):
     assert [tuple(r) for r in rows] == [("2026-01-10", 2500000)]
 
 
+
+def test_ppf_platform_is_the_bank_that_sends_the_statement(con):
+    from finboard.store import documents
+    _txn(con, "2026-01-10T10:00:00", 25000, "NEFT/PPF-00112233445/OWN")
+    pipeline.resolve(con)
+    plat = lambda: [r[0] for r in con.execute("SELECT platform FROM v_trades WHERE asset_class='PPF'")]
+    assert plat() == [None]                             # no statement yet: unknown, never a guess
+    documents.save(con, "ppf_statement", "ppf.pdf:ppf_statement", {"date": "2026-03-31", "value": 25000},
+                   "2026-03-31", "2026-03-31", platform="Example Bank")
+    pipeline.resolve(con)
+    assert plat() == ["Example Bank"]                   # a re-run fills it in from the statement
+
 def test_statement_stated_balance_reconciles_the_platform(con):
     from finboard.store import entities as E
     iid = E.instrument(con, "ABCD", "US Stocks")

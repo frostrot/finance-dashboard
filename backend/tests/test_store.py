@@ -503,11 +503,11 @@ def test_platform_from_depository_statement_split_and_unknown(con, monkeypatch):
     out = pipeline.resolve(con)
     plat = {r[0]: r[1] for r in con.execute("SELECT instrument, platform FROM v_trades")}
     assert plat["ALPHA"] == "Zerodha"                    # the depository participant named in the statement
-    assert plat["DELTA"] == "Own Broker"                 # the person's own config statement
+    assert plat["DELTA"] is None                         # config `platforms` is ignored: unknown until a document says
     assert plat["GAMMA"] is None                         # no evidence: unknown, never the default
     split = {r[0]: r[1] for r in con.execute("SELECT platform, units FROM v_holdings WHERE instrument='BETA'")}
     assert split == {"Zerodha": 6.0, "Upstox": 4.0}      # held at two brokers: split by the statement's units
-    assert out["platforms"]["unknown"] == 1 and out["platforms"]["depository_split"] == 1
+    assert out["platforms"]["unknown"] == 2 and out["platforms"]["depository_split"] == 1
 
 
 def test_share_bought_after_statement_goes_to_the_only_demat(con):
@@ -521,3 +521,23 @@ def test_share_bought_after_statement_goes_to_the_only_demat(con):
     assert plat["OMEGA"] == "Upstox"                     # listed shares live in a demat; the person has exactly one
     assert plat["SIGMA"] is None                         # unlisted shares need not be in demat: still unknown
     assert out["platforms"]["depository_only_demat"] == 1
+
+
+
+def test_config_platforms_never_override_a_document(con):
+    """The trade's own message names the broker; a config `platforms` entry naming another app is ignored."""
+    import datetime as _dt
+    from finboard.analytics import portfolio
+    from finboard.core import config
+    cfg = json.loads(config.CONFIG.read_text())
+    cfg["platforms"] = {"ZETA": "Some Other App"}
+    config.CONFIG.write_text(json.dumps(cfg))
+    ref = "<zeta-1@example.com>"
+    store.capture(con, ref, "email", _dt.datetime(2026, 1, 5, 9), "confirm@example.com", "Trade confirmation", ref)
+    raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (ref,)).fetchone()[0]
+    store.store(con, {"kind": "trade", "date": "2026-01-05", "asset_hint": "ZETA", "asset_class": "US Stocks", "type": "Buy",
+                      "units": 2, "price": 100, "amount": 200, "platform": "Example Broker"}, raw, "email")
+    pipeline.resolve(con)
+    trades = portfolio.load_trades(con)
+    plat = portfolio.platforms_for(con, trades, portfolio.cfg())
+    assert plat[next(t["asset"] for t in trades if t["name"] == "ZETA")][0] == "Example Broker"

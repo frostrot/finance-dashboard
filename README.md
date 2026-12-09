@@ -197,7 +197,7 @@ for screenshots without personal data. Fonts are self-hosted; the UI makes no ex
 | Bank and card alerts (SMS and email) | sender (DLT header or domain) for 20+ banks, then generic Indian wordings ("debited/credited/spent/sent INR …, A/c XX1234") | it lands in **Data health → Not understood**, never silently dropped; add a parser plus a synthetic test |
 | Unknown SMS senders | any business sender writing about money is routed by the bank named in the text | same |
 | Statements, CAS, passbooks, tradebooks | file **content**, from Gmail or any watch folder | unrecognised files are ignored; tax documents are skipped |
-| Brokers / platforms | read from the document (depository participant, contract note) or the debit's payee; otherwise `default_platform` | set `platforms` / `default_platform` in config.json |
+| Brokers / platforms | read from the document (trade confirmation, contract note, depository participant, the bank sending a PPF statement); otherwise **Unknown** until a later document says | add a parser for that document; config cannot name a platform |
 
 Your own facts are config, not code: which accounts are yours (`primary_accounts`, `self_patterns`), family and
 employer names (`category_rules`), an account you invest *from* (a rule with kind `investment`, so transfers

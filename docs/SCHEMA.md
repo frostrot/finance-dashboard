@@ -86,7 +86,9 @@ replay. **L** = ledger, recomputed by resolve. **A** = analytics-derived (define
 
 `config.json` is also a source. Resolve re-applies it every run: `accounts.names`, `accounts.owners`, `household`,
 `category_rules`, `self_patterns`, `merchant_aliases`, `analytics.spend_groups`, `analytics.income_groups`,
-`analytics.essential_groups`, `platforms`, `default_platform`, `confirmed_balances` and `bank_investments`.
+`analytics.essential_groups`, `confirmed_balances` and `bank_investments`. Config never states where a holding is
+kept: a trade's platform comes from its document or the depository statement, otherwise it is unknown (`platforms`
+and `default_platform` are retired; `finboard doctor` warns when they are set).
 
 ### 3.2 Dimensions (D)
 | table | columns | identity |
