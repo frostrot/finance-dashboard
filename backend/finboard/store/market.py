@@ -182,7 +182,7 @@ def split_events(con, iid):
             r = S.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(sym)}",
                       params={"range": "10y", "interval": "1mo", "events": "split"}, timeout=20).json()
             ev = (r["chart"]["result"][0].get("events") or {}).get("splits") or {}
-            dates = [dt.datetime.utcfromtimestamp(int(t)).date().isoformat() for t in ev]
+            dates = [dt.datetime.fromtimestamp(int(t), dt.timezone.utc).date().isoformat() for t in ev]
         except Exception:
             dates = []
         now = dt.datetime.now().isoformat(timespec="seconds")

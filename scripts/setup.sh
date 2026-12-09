@@ -17,14 +17,17 @@ else
 fi
 
 # Dashboard UI: React + Vite (frontend/), built into frontend/dist, which the server serves.
-if command -v npm >/dev/null; then
-  (cd frontend && npm ci --silent && npm run build --silent) || echo "UI build failed: run 'cd frontend && npm ci && npm run build'"
+UI_OK=0
+if command -v node >/dev/null && node --version >/dev/null 2>&1 && command -v npm >/dev/null; then
+  (cd frontend && npm ci --silent && npm run build --silent) && UI_OK=1 || echo "ERROR: UI build failed: run 'cd frontend && npm ci && npm run build' to see why"
+elif command -v node >/dev/null; then
+  echo "ERROR: 'node' is installed but does not start (often a broken Homebrew library). Fix Node (brew reinstall node, or nvm/fnm), then re-run."
 else
-  echo "Node/npm not found: install Node 20+ (brew install node), then run 'cd frontend && npm ci && npm run build'"
+  echo "ERROR: Node/npm not found: install Node 20.19+ (brew install node), then re-run this script."
 fi
 
 # Browser automation (optional): needs a Chromium browser (Brave/Chrome)
-if command -v npm >/dev/null; then (cd automation && npm ci --silent) || echo "npm install failed (automation is optional)"; fi
+if [ $UI_OK = 1 ]; then (cd automation && npm ci --silent) || echo "npm install failed (automation is optional)"; fi
 
 mkdir -p data/{inbox,processed,failed,backups,ref} logs
 [ -f config.json ] || { cp config.example.json config.json; echo "created config.json from config.example.json, edit it next"; }
@@ -45,4 +48,12 @@ if [ -d .git ]; then
   printf '#!/bin/sh\nexec "$(git rev-parse --show-toplevel)/scripts/check-private-data.sh" --staged\n' > .git/hooks/pre-commit
   chmod +x .git/hooks/pre-commit
 fi
-echo "setup done. Next: edit config.json, store secrets in Keychain (README step 3), then scripts/install-services.sh"
+echo
+.venv/bin/python -m finboard doctor || true
+echo
+if [ $UI_OK = 1 ]; then
+  echo "setup done. Next: scripts/install-services.sh, then open http://127.0.0.1:8765 and follow the setup page."
+else
+  echo "setup incomplete: the dashboard UI is not built (see the ERROR above). Fix it and re-run scripts/setup.sh."
+  exit 1
+fi

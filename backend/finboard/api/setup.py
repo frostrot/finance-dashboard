@@ -52,10 +52,14 @@ def _q(s):
 
 
 def keychain_has(service, account):
-    """Presence only: no -w, so the secret is never read."""
-    r = subprocess.run([SECURITY, "find-generic-password", "-s", service, "-a", account],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return r.returncode == 0
+    """Presence only: no -w, so the secret is never read. Also accepts the pre-1.0 service names (finance-dashboard-*),
+    which the readers still fall back to (sources/gmail.secret), so an older install isn't told to re-enter them."""
+    for svc in (service, service.replace("finboard-", "finance-dashboard-", 1)):
+        r = subprocess.run([SECURITY, "find-generic-password", "-s", svc, "-a", account],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            return True
+    return False
 
 
 def keychain_store(service, account, secret):
