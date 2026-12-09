@@ -59,7 +59,7 @@ jobs:
       - name: Typecheck, tests and build
         run: npm run build
 
-  # macOS only for what is macOS-specific: installing the way a user does (setup.sh, zsh, Homebrew-style layout)
+  # macOS only for what is macOS-specific: installing the way a user does (install.sh -> setup.sh, zsh)
   # and the clean-install smoke test. Runs in parallel with the Linux jobs.
   install-macos:
     runs-on: macos-latest
@@ -74,7 +74,7 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             automation/package-lock.json
-      - name: Setup (venv, backend, UI build, doctor)
-        run: scripts/setup.sh
+      - name: Install (prerequisites, setup.sh with UI build, doctor; no launchd on CI)
+        run: scripts/install.sh --no-services
       - name: Clean-install smoke test
         run: scripts/smoke-install.sh
