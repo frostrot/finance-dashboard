@@ -54,7 +54,7 @@ if [ -d .git ]; then
   chmod +x .git/hooks/pre-commit
   printf '#!/bin/sh\nexec "$(git rev-parse --show-toplevel)/scripts/guard-main-push.sh" "$@"\n' > .git/hooks/pre-push
   chmod +x .git/hooks/pre-push
-  printf '#!/bin/sh\nexec "$(git rev-parse --show-toplevel)/scripts/check-commit-msg.sh" "$1"\n' > .git/hooks/commit-msg
+  printf '#!/bin/sh\ns="$(git rev-parse --show-toplevel)/scripts/check-commit-msg.sh"\n[ -x "$s" ] || exit 0\nexec "$s" "$1"\n' > .git/hooks/commit-msg
   chmod +x .git/hooks/commit-msg
   git config commit.template .gitmessage      # commit message format: CONTRIBUTING.md
 fi

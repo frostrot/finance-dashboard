@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 2
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: PR title and description read as a commit message
         env:
           TITLE: ${{ github.event.pull_request.title }}
@@ -26,3 +28,12 @@ jobs:
         run: |
           printf '%s\n\n%s\n' "$TITLE" "$BODY" > "$RUNNER_TEMP/msg"
           scripts/check-commit-msg.sh --pr "$RUNNER_TEMP/msg"
+      - name: No Co-authored-by in the branch's commits (GitHub copies them into the squash commit)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git log --format=%B "$BASE..$HEAD" | grep -i '^co-authored-by:'; then
+            echo "Remove these trailers from the branch's commits (git rebase -i, reword); see CONTRIBUTING.md." >&2
+            exit 1
+          fi

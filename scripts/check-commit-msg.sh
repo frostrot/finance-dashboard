@@ -9,6 +9,15 @@ pr=0
 [ "${1-}" = "--pr" ] && { pr=1; shift; }
 [ $# -eq 1 ] || { echo "usage: $0 [--pr] FILE" >&2; exit 2; }
 
+# commit-msg hook: strip Co-authored-by and generated-by lines from the commit itself, because GitHub copies a branch
+# commit's co-author trailers into the squash commit on main (CONTRIBUTING.md)
+if [ $pr = 0 ] && grep -qiE '^co-authored-by:|generated with \[?claude' "$1"; then
+  # drop them, then squeeze the blank lines they leave and trim the end
+  grep -viE '^co-authored-by:|generated with \[?claude' "$1" | cat -s | awk '{l[NR]=$0} END {n=NR; while (n>0 && l[n]=="") n--; for (i=1;i<=n;i++) print l[i]}' > "$1.tmp" || true
+  mv "$1.tmp" "$1"
+  echo "commit-msg: removed Co-authored-by / generated-by lines (CONTRIBUTING.md)" >&2
+fi
+
 # drop CRs (GitHub bodies), git comment lines and everything below a scissors line
 msg=$(tr -d '\r' < "$1" | awk '/^# -+ >8 -+$/ {exit} !/^#/ || pr {print}' pr="$pr")
 subject=$(printf '%s\n' "$msg" | sed -n 1p)
