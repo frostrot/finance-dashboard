@@ -278,3 +278,16 @@ one-day jump).
    `payroll_invested`)?
 4. Card credit limits: can statements be relied on, or should `analytics.card_limits` be set?
 5. Goals (house, education, retirement): worth a configuration section and a page?
+
+## 11. Pending data gaps (after the seed sheet was removed, 2026-12-09)
+1. AMZN 2.53 shares (INDmoney): no statement yet. The user will have the app send one.
+2. QCOM: save the E*TRADE 2025 orders page. Dividends are untracked; they may sit in a separate brokerage
+   account, whose statement would need its own parser.
+3. GROWW 1600 shares (pre-IPO) and OYO 3979 shares (unlisted): origin and cost are unknown. Ask the user.
+4. Mother's Kotak Gold Silver FoF: one SIP instalment (Oct or Nov 2026) has no mail.
+5. Nippon Small Cap: the demat holding is 859.6 units but the trades add up to 1078.7. Part of it may not be in
+   demat form.
+6. Demerger cost split: the parent keeps its full cost and TMCV is held at nil cost until the cost-of-acquisition
+   split is known.
+7. The UI console check couldn't run: Homebrew node is missing libsimdjson.
+8. data/seed/NET_WORTH.xlsx is still on disk, unused. Archive or delete it once the user decides.
