@@ -30,10 +30,14 @@ def cfg():
 
 
 def secret(service, account):
-    """Read a secret from macOS Keychain. Falls back to the pre-1.0 service names (finance-dashboard-*)."""
+    """Read a secret from macOS Keychain. Falls back to the pre-1.0 service names (finance-dashboard-*).
+    None when it is not stored, or on a system without a Keychain (Linux: parsing and analytics still work)."""
     for svc in (service, service.replace("finboard-", "finance-dashboard-", 1)):
-        r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", svc, "-a", account, "-w"],
-                           capture_output=True, text=True)
+        try:
+            r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", svc, "-a", account, "-w"],
+                               capture_output=True, text=True)
+        except FileNotFoundError:
+            return None
         if r.returncode == 0:
             return r.stdout.strip()
     return None

@@ -47,7 +47,10 @@ CORE_FIELDS = {"pan", "name", "dob", "pran", "cas"}
 def keychain_accounts():
     """Account names stored under the finboard-cas service (names only; secrets are never read here)."""
     import subprocess
-    out = subprocess.run(["/usr/bin/security", "dump-keychain"], capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["/usr/bin/security", "dump-keychain"], capture_output=True, text=True).stdout
+    except FileNotFoundError:                                     # no Keychain (not macOS)
+        return set()
     names, cur = set(), {}
     for line in out.splitlines():
         m = re.search(r'"(svce|acct)"<blob>="([^"]*)"', line)
