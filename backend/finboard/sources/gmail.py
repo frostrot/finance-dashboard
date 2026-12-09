@@ -21,6 +21,7 @@ DOMAINS = ["bank.in", "axisbankmail", "nse.co.in", "bseindia.in", "bseindia.com"
            "groww.in", "zerodha.com", "zerodha.net", "camsonline.com", "kfintech.com", "nsdl.co.in",
            "cdslindia.co.in", "cdslindia.com", "indmoney.com", "etrade.com", "morganstanley.com",
            "precize.in", "coindcx.com", "wazirx.com", "binance.com", "vestedfinance.com"]
+MAX_ATTACH_MAIL = 30_000_000     # bytes: a mail carrying statement attachments is downloaded up to this size
 PDF_SUBJECT = re.compile(r"statement|\bCAS\b|trades executed|contract note|trade confirmation|holding|NPS|e-?statement|account summary", re.I)
 
 
@@ -45,16 +46,24 @@ def _hdr(v):
         return v or ""
 
 
+DOC_EXT = (".pdf", ".csv", ".xlsx")          # the attachment types the inbox can read (intake.classify decides by content)
+_DOC_IN_STRUCTURE = re.compile(rb'\.(?:pdf|csv|xlsx)"', re.I)
+
+
 def _body(msg):
-    plain, html, pdfs = [], [], []
+    """(text, attachments): attachments are (file name, bytes) for PDF, CSV and XLSX files."""
+    plain, html, files = [], [], []
     for part in msg.walk():
         ct = part.get_content_type()
         fn = part.get_filename()
         if fn and not part.is_multipart():
             data = part.get_payload(decode=True) or b""
-            if fn.lower().endswith(".pdf") or data[:5] == b"%PDF-":      # some senders attach PDFs without the extension
-                name = _hdr(fn)
-                pdfs.append((name if name.lower().endswith(".pdf") else name + ".pdf", data))
+            name = _hdr(fn)
+            if name.lower().endswith(".pdf") or data[:5] == b"%PDF-":      # some senders attach PDFs without the extension
+                files.append((name if name.lower().endswith(".pdf") else name + ".pdf", data))
+                continue
+            if name.lower().endswith(DOC_EXT):
+                files.append((name, data))
                 continue
         if part.get_content_maintype() == "multipart":
             continue
@@ -66,7 +75,28 @@ def _body(msg):
         except Exception:
             continue
         (plain if ct == "text/plain" else html if ct == "text/html" else []).append(text)
-    return ("\n".join(plain) if plain else "\n".join(html)), pdfs
+    return ("\n".join(plain) if plain else "\n".join(html)), files
+
+
+def recognised(files):
+    """[(name, bytes, kind)] for the attachments the watch-folder intake would import (by content, never by name)."""
+    import tempfile
+    from pathlib import Path
+    from . import intake
+    from .inbox import _passwords
+    out, pws = [], None
+    with tempfile.TemporaryDirectory() as d:
+        for i, (fn, data) in enumerate(files):
+            if len(data) > intake.MAX_MB * 1e6:
+                continue
+            path = Path(d) / f"{i}{Path(fn).suffix.lower()}"
+            path.write_bytes(data)
+            if pws is None and path.suffix == ".pdf":
+                pws = _passwords()
+            kind = intake.classify(path, pws or [])
+            if kind and kind not in ("locked", "tax_return"):
+                out.append((fn, data, kind))
+    return out
 
 
 def mailboxes():
@@ -131,6 +161,7 @@ def classify_uids(M, uids, max_body=3_000_000):
     out = {}
     for chunk in (uids[i:i + 200] for i in range(0, len(uids), 200)):
         typ, msgs = M.uid("FETCH", ",".join(map(str, chunk)), "(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+        with_docs = _uids_with_documents(M, chunk)
         need_body = {}
         for item in msgs:
             if not isinstance(item, tuple):
@@ -140,15 +171,27 @@ def classify_uids(M, uids, max_body=3_000_000):
             h = email.message_from_bytes(item[1])
             row = (_hdr(h.get("From")).lower(), _hdr(h.get("Subject")), h.get("Date"))
             verdict = mailclass.decided_by_header(row[0], row[1], known, extra, ignore)
+            # a statement or order history attached by anyone (a forward from a person, an empty body) is still evidence
+            has_doc = uid in with_docs and not mailclass._listed(row[0], ignore)
             if verdict == "yes":
                 out[uid] = row
-            elif verdict == "body" and size <= max_body:
+            elif (verdict == "body" and size <= max_body) or (has_doc and size <= MAX_ATTACH_MAIL):
                 need_body[uid] = row
         for uid, msg in _fetch(M, sorted(need_body)):
-            body, _ = _body(msg)
-            if mailclass.is_finance(need_body[uid][0], need_body[uid][1], body, known, extra, ignore):
+            body, files = _body(msg)
+            if mailclass.is_finance(need_body[uid][0], need_body[uid][1], body, known, extra, ignore) or \
+                    (files and recognised(files)):
                 out[uid] = need_body[uid]
     return out
+
+
+def _uids_with_documents(M, uids):
+    """UIDs whose MIME structure names a .pdf/.csv/.xlsx attachment (structure only, nothing is downloaded)."""
+    typ, data = M.uid("FETCH", ",".join(map(str, uids)), "(UID BODYSTRUCTURE)")
+    blob = b"".join(b"".join(x) if isinstance(x, tuple) else (x or b"") for x in data or [])
+    marks = list(re.finditer(rb"\(UID (\d+)", blob))
+    return {int(m.group(1)) for m, nxt in zip(marks, marks[1:] + [None])
+            if _DOC_IN_STRUCTURE.search(blob[m.start():nxt.start() if nxt else len(blob)])}
 
 
 def _fetch(M, uids):
@@ -167,8 +210,8 @@ def _fields(msg, user, uid):
         received = email.utils.parsedate_to_datetime(msg.get("Date")).astimezone(institution_tz()).replace(tzinfo=None, microsecond=0)
     except Exception:
         received = dt.datetime.now()
-    body, pdfs = _body(msg)
-    return mid, received, _hdr(msg.get("From")).lower(), _hdr(msg.get("Subject")), body, pdfs
+    body, files = _body(msg)
+    return mid, received, _hdr(msg.get("From")).lower(), _hdr(msg.get("Subject")), body, files
 
 
 def sync_mailbox(con, box):
@@ -207,13 +250,18 @@ def _ingest(con, M, user, label, uids):
     from ..store.store import capture, process
     stats = {"seen": 0}
     for uid, msg in _fetch(M, uids):
-        mid, received, sender, subject, body, pdfs = _fields(msg, user, uid)
+        mid, received, sender, subject, body, files = _fields(msg, user, uid)
         stats["seen"] += 1
-        if pdfs and PDF_SUBJECT.search(subject):
-            from .inbox import save_pdf                  # documents go to the inbox, recognised there by content
-            for fn, data_ in pdfs:
-                save_pdf(fn, data_, sender=sender, subject=subject, received=received, body=parsers.flat(body)[:800], mailbox=label)
-            stats["pdfs"] = stats.get("pdfs", 0) + len(pdfs)
+        if files:
+            from .inbox import save_attachment           # documents go to the inbox, recognised there by content
+            # PDFs under a statement subject are kept even when no password opens them yet (retried later);
+            # anything else only when its content is recognised
+            keep = [(fn, d_) for fn, d_ in files if fn.lower().endswith(".pdf")] if PDF_SUBJECT.search(subject) else []
+            keep += [(fn, d_) for fn, d_, _k in recognised([f for f in files if f not in keep])]
+            for fn, data_ in keep:
+                save_attachment(fn, data_, sender=sender, subject=subject, received=received, body=parsers.flat(body)[:800], mailbox=label)
+            if keep:
+                stats["attachments"] = stats.get("attachments", 0) + len(keep)
         if capture(con, mid, "email", received, sender, subject, body, label):
             for k, v in process(con, mid, "email", received, sender, subject, body, label).items():
                 stats[k] = stats.get(k, 0) + v

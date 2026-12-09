@@ -16,7 +16,8 @@ TYPE_MAP = {"PURCHASE": "Buy", "PURCHASE_SIP": "SIP", "SWITCH_IN": "Buy", "SWITC
             "REDEMPTION": "Sell", "SWITCH_OUT": "Sell", "SWITCH_OUT_MERGER": "Sell", "DIVIDEND_REINVEST": "Buy"}
 
 
-def save_pdf(fn, data, sender="", subject="", received=None, body="", mailbox=None):
+def save_attachment(fn, data, sender="", subject="", received=None, body="", mailbox=None):
+    """A mail attachment (PDF, CSV or XLSX) into the inbox, with the mail's sender/subject/mailbox beside it."""
     INBOX.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha1(data).hexdigest()[:10]
     if any((d / f"{h}_{re.sub(r'[^A-Za-z0-9._-]', '_', fn)}").exists() for d in (DONE, FAILED)):

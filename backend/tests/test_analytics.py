@@ -470,6 +470,24 @@ def test_cas_check_measures_the_ledger_before_authority_correction(con):
     assert ok["INE000000001"] is True                   # a tradebook / exchange document is independent of the CAS
 
 
+def test_cas_check_allows_purchases_still_settling(con):
+    """A purchase made in the last days before the statement date reaches the demat/folio after it (settlement lag)."""
+    import datetime as dt
+    from finboard.analytics import verify
+    con.execute("INSERT INTO document(id, doc_key, kind, payload, added) VALUES (1, 'cas1', 'cas_demat', '{}', ?)", (TODAY.isoformat(),))
+    total = con.execute("SELECT SUM(units) FROM trade WHERE instrument_id = 1").fetchone()[0]
+    last_day, last_units = con.execute("SELECT date, units FROM trade WHERE instrument_id = 1 ORDER BY date DESC LIMIT 1").fetchone()
+    def check(days_after):
+        as_of = (dt.date.fromisoformat(last_day[:10]) + dt.timedelta(days=days_after)).isoformat()
+        con.execute("DELETE FROM holding_snapshot")
+        con.execute("INSERT INTO holding_snapshot(document_id, instrument_id, as_of, units, scope) VALUES (1, 1, ?, ?, 'depository')",
+                    (as_of, total - last_units))
+        return next(r for r in verify.cas_pre_correction(con, 100000)[0] if r["instrument"] == "INF000000001")
+    r = check(1)
+    assert r["ok"] is True and r["note"] == "matches once in-flight allotments settle"
+    assert check(10)["ok"] is False                     # ten days on, a missing allotment is a real gap
+
+
 def test_people_credits_net_against_spend_and_family_inbound_is_neither(con, s):
     from finboard.core import config
     from finboard.analytics import cashflow, frame, hierarchy

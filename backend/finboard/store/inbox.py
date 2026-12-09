@@ -251,7 +251,7 @@ def rta_statement(con, text, fname):
     return len(rows)
 
 
-def tradebook_csv(con, path):
+def tradebook_csv(con, path, meta=None):
     from ..core.parsers import MF_PLATFORM
     from ..sources.tradebook import BROKER, load_csv
     rows = load_csv(path)
@@ -271,7 +271,7 @@ def tradebook_csv(con, path):
         out.append({"asset": name, "cls": "Mutual Funds" if mf else "Stocks", "date": r["date"], "side": r["side"], "units": r["units"],
                     "price": r["price"], "trade_id": r.get("trade_id"), "isin": r.get("isin") or None,
                     "platform": MF_PLATFORM.get(BROKER, BROKER) if mf else BROKER})
-    save_trades(con, f"{_sha(path)[:10]}_{path.name}", "tradebook", out, file_name=path.name)
+    save_trades(con, f"{_sha(path)[:10]}_{path.name}", "tradebook", out, file_name=path.name, investor=doc_investor(meta))
     return {"rows": len(out)}
 
 
@@ -304,7 +304,7 @@ def _investor_of_code(con, code):
     return investors.of_mailbox(next(iter(boxes))) if len(boxes) == 1 else None
 
 
-def order_history_xlsx(con, path):
+def order_history_xlsx(con, path, meta=None):
     """A broker's or MF app's order-history spreadsheet -> tradebook document, attributed by the PAN/name it states."""
     from ..core.parsers import broker_name
     from ..sources.order_history import load_xlsx
@@ -322,13 +322,13 @@ def order_history_xlsx(con, path):
             name = smap.resolve(r.get("isin"), r["asset"]) or r["asset"]
         out.append({**{k: v for k, v in r.items() if k != "isin"}, "asset": name})
     lo, hi = d["period"] or (None, None)
-    inv = doc_investor({}, d["text"]) or _investor_of_code(con, d.get("client_code"))
+    inv = doc_investor(meta, d["text"]) or _investor_of_code(con, d.get("client_code"))
     save_trades(con, f"{_sha(path)[:10]}_{path.name}", "tradebook", out, lo, hi, platform=broker_name(path.name, d["text"]),
                 file_name=path.name, investor=inv)
     return {"rows": len(out), "kind": d["kind"]}
 
 
-def crypto_ledger_csv(con, path):
+def crypto_ledger_csv(con, path, meta=None):
     """A crypto exchange's account ledger: daily net movements per coin as trades at that day's close (the file has no
     rupee amounts, so prices are estimates), plus the balance it states at its end."""
     from ..sources.crypto_ledger import BROKER, load_csv
@@ -345,7 +345,7 @@ def crypto_ledger_csv(con, path):
         return None
     hold = [{"asset": c, "cls": "Crypto", "units": u} for c, u in sorted(d["holdings"].items())]
     save_trades(con, f"{_sha(path)[:10]}_{path.name}", "exchange", rows, platform=BROKER, file_name=path.name,
-                holdings={"as_of": d["as_of"], "rows": hold})
+                holdings={"as_of": d["as_of"], "rows": hold}, investor=doc_investor(meta))
     return {"trades": len(rows), "as_of": d["as_of"], "holdings": d["holdings"]}
 
 
@@ -388,16 +388,14 @@ def run(con):
     for p in (src.INBOX, src.DONE, src.FAILED):
         p.mkdir(parents=True, exist_ok=True)
     stats = {"downloads": intake.collect(con)}
-    for f in sorted(src.INBOX.glob("*.csv")):
+    sheets = {"tradebook": tradebook_csv, "crypto_ledger": crypto_ledger_csv, "order_history": order_history_xlsx}
+    for f in sorted([*src.INBOX.glob("*.csv"), *src.INBOX.glob("*.xlsx")]):
         kind = intake.classify(f, [])
-        if kind in ("tradebook", "crypto_ledger"):
+        if kind in sheets:
+            meta_f = f.with_name(f.name + ".meta.json")      # present when the file came from a mail: whose mailbox
+            meta = json.loads(meta_f.read_text()) if meta_f.exists() else {}
             with transaction(con):
-                stats[f.name] = (tradebook_csv if kind == "tradebook" else crypto_ledger_csv)(con, f)
-            shutil.move(str(f), src.DONE / f.name)
-    for f in sorted(src.INBOX.glob("*.xlsx")):
-        if intake.classify(f, []) == "order_history":
-            with transaction(con):
-                stats[f.name] = order_history_xlsx(con, f)
+                stats[f.name] = sheets[kind](con, f, meta)
             shutil.move(str(f), src.DONE / f.name)
     pws = src._passwords()
     if pws:
