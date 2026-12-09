@@ -1,7 +1,7 @@
 import { Link } from "wouter";
 import { useState } from "react";
 import { useData, type Snapshot } from "../api/DataContext";
-import { field, num, str } from "../api/types";
+import { field, num, str, type UnparsedFormat } from "../api/types";
 import { Icon } from "../components/icons";
 import { Table } from "../components/Table";
 import { Card, Page, Pill, Section, Stat } from "../components/ui";
@@ -15,6 +15,21 @@ const KIND: Record<string, string> = { exchange: "Exchange trade alert", tradebo
 type Rec = Record<string, unknown>;
 const s = (r: unknown, k: string) => { const v = field(r, k); return v == null ? "—" : String(v); };
 const okOf = (r: unknown, k = "ok") => { const v = field(r, k); return v === true || v === 1; };
+
+const firstLine = (t: string) => { const l = t.split("\n").find(x => x.trim()) || ""; return l.length > 120 ? `${l.slice(0, 120)}…` : l; };
+
+/** A masked format as a parser request: what an assistant needs, and nothing personal. */
+export function parserRequest(f: UnparsedFormat): string {
+  return [`A message format finboard does not understand yet (${f.count} message${f.count === 1 ? "" : "s"}, ${(f.first || "").slice(0, 10)} to ${(f.last || "").slice(0, 10)}).`,
+    `Channel: ${f.channel} · Sender: ${f.sender}${f.subject ? ` · Subject: ${f.subject}` : ""}`,
+    "Personal details are masked: every digit is 9; names, emails, UPI ids and PANs are <...>.", "", "```", f.sample, "```", "",
+    "Add a parser in backend/finboard/core/parsers/ with a synthetic test (CLAUDE.md), or say why it carries no money data."].join("\n");
+}
+
+function CopyFormat({ f }: { f: UnparsedFormat }) {
+  const [done, setDone] = useState(false);
+  return <button className="chip" style={{ marginTop: 8 }} onClick={async e => { e.stopPropagation(); try { await navigator.clipboard.writeText(parserRequest(f)); setDone(true); setTimeout(() => setDone(false), 1500); } catch { /* clipboard blocked */ } }}>{done ? "Copied" : "Copy as a parser request"}</button>;
+}
 
 export default function Health() {
   const { data } = useData();
@@ -124,15 +139,19 @@ export default function Health() {
         </div>
       </Section>
 
-      <Section title="Not understood" id="unparsed" note="Matched a bank or app sender, but no parser recognised them. Click a row for the snippet.">
+      <Section title="Not understood" id="unparsed" note="Messages from a bank or app that no parser recognised, grouped by wording. Personal details are masked: digits show as 9, names, emails, UPI ids and PANs as <…>. Copy one to ask for a parser.">
         <Card>
-          <div className="table-wrap"><Table rows={(sys.unparsed as Rec[]).map((r, i) => ({ ...r, _i: i }))} empty="Everything parsed." label="Messages not understood"
+          <div className="table-wrap"><Table rows={sys.unparsed_formats.map((r, i) => ({ ...r, _i: i }))} empty="Everything parsed." label="Message formats not understood"
             onRow={r => setSnip(snip === r._i ? null : r._i)} rowClass={r => (r._i === snip ? "selected" : "")} cols={[
-              { key: "received", label: "Received", render: r => <span className="muted">{s(r, "received").slice(0, 16).replace("T", " ")}</span> },
-              { key: "sender", label: "From" },
-              { key: "subject", label: "Subject", wrap: true, render: r => <>{s(r, "subject")}{r._i === snip && str(r, "snippet") && <pre className="log">{str(r, "snippet")}</pre>}</> },
+              { key: "sender", label: "From", render: r => <span className="name">{r.channel === "sms" ? "SMS · " : ""}{r.sender}</span> },
+              { key: "count", label: "Messages", num: true },
+              { key: "last", label: "Latest", render: r => <span className="muted">{(r.last || "").slice(0, 10)}</span> },
+              { key: "sample", label: "Wording (masked)", wrap: true, render: r => <>
+                {r.subject ? r.subject : r._i !== snip && <span className="muted">{firstLine(r.sample)}</span>}
+                {r._i === snip && <><pre className="log">{r.sample}</pre><CopyFormat f={r} /></>}
+              </> },
             ]} /></div>
-          {sys.unparsed_count > sys.unparsed.length && <div className="card-foot"><span className="faint">Showing the latest {sys.unparsed.length} of {sys.unparsed_count}.</span></div>}
+          <div className="card-foot"><span className="faint">{sys.unparsed_count} message{sys.unparsed_count === 1 ? "" : "s"} in {sys.unparsed_formats.length} format{sys.unparsed_formats.length === 1 ? "" : "s"}. In a terminal: <code>python -m finboard unparsed</code> prints the same, masked.</span></div>
         </Card>
       </Section>
 

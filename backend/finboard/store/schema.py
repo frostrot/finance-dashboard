@@ -609,7 +609,7 @@ FROM runs r GROUP BY job;
 DROP VIEW IF EXISTS v_unparsed;
 CREATE VIEW v_unparsed AS
 SELECT u.raw_message_id, r.received, r.sender, COALESCE(r.subject, '(SMS)') subject, substr(r.body, 1, 500) snippet,
-       u.reason, r.channel, r.mailbox
+       u.reason, r.channel, r.mailbox, r.body
 FROM unparsed u JOIN raw_message r ON r.id = u.raw_message_id;
 
 DROP VIEW IF EXISTS v_sender_coverage;

@@ -51,6 +51,6 @@ Follow README.md "Setup". Key commands:
 - Parsers return lists of dicts with a `kind`; unrecognised money-like messages go to `unparsed`, never silently dropped.
 - Derived data must be idempotent: recompute from stored source rows each run (see docs/ARCHITECTURE.md).
 - Matching between sources is one-to-one and follows the precedence table in docs/ARCHITECTURE.md.
-- Before changing a parser, check the real distribution of formats (`v_unparsed`, `v_sender_coverage`), then add a
+- Before changing a parser, check the real distribution of formats (`python -m finboard unparsed`, masked; `v_sender_coverage`), then add a
   synthetic test for every new wording.
 - Validate money logic against an independent truth (a statement balance, a CAS, a tradebook), not just "looks right".

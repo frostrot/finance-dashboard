@@ -681,9 +681,22 @@ class Review(M):
     how_to_fix: str
 
 
+class UnparsedFormat(M):
+    """One wording no parser understood, masked (core/redact.py): digits as 9, names/emails/UPI ids/PANs as <...>."""
+    channel: str
+    sender: str
+    subject: str
+    reason: Optional[str]
+    sample: str
+    count: int
+    first: Optional[str]
+    last: Optional[str]
+
+
 class System(M):
     jobs: List[Dict[str, Any]]
     unparsed: List[Dict[str, Any]]
+    unparsed_formats: List[UnparsedFormat]
     unparsed_count: int
     coverage: List[Dict[str, Any]]
     documents: List[Dict[str, Any]]

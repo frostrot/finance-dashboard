@@ -683,6 +683,10 @@ function system(): System {
       { received: ago(180), sender: "alerts@example-bank.test", subject: "Your account statement is ready", snippet: "Dear Customer, your e-statement for xx1234 ..." },
       { received: ago(1500), sender: "SMS · EX-BANK", subject: "Rs 1,250 debited via new channel", snippet: "Rs 1,250 debited from A/c xx1234 via NEWPAY ref 000000000001" },
     ],
+    unparsed_formats: [
+      { channel: "email", sender: "@example-bank.test", subject: "Your account statement is ready", reason: "no parser matched", sample: "Dear <name>,\nyour e-statement for XX9999 for the period 99-99-9999 to 99-99-9999 is attached.", count: 1, first: ago(180), last: ago(180) },
+      { channel: "sms", sender: "EX-BANK", subject: "", reason: "no parser matched", sample: "Rs 9,999 debited from A/c XX9999 via NEWPAY to <name> ref 999999999999", count: 1, first: ago(1500), last: ago(1500) },
+    ],
     unparsed_count: 2,
     coverage: [
       { channel: "email", sender: "alerts@example-bank.test", messages: 812, produced: 790, not_understood: 1 },
