@@ -1,4 +1,4 @@
-"""Dimensions shared by every v2 analytic: category groups, payment rails, merchant keys and analytics settings.
+"""Dimensions shared by every analytic: category groups, payment rails, merchant keys and analytics settings.
 
 Nothing here is about one person. Defaults describe the built-in categories (core/parsers/categories.py); a user can
 regroup them, add their own categories and tune thresholds in config.json under "analytics" (see config.example.json).

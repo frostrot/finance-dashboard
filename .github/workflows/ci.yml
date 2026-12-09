@@ -22,6 +22,8 @@ jobs:
             automation/package-lock.json
       - name: Privacy check (every tracked file)
         run: scripts/check-private-data.sh
+      - name: Python lock matches pyproject.toml
+        run: scripts/lock-deps.sh --check
       - name: Setup (venv, backend, UI build with typecheck + tests, doctor)
         run: scripts/setup.sh
       - name: Backend tests

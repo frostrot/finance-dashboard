@@ -7,5 +7,4 @@ provenance rows and links between money movements.
     cards.py      card billing cycles                     links.py     links           sync.py       upsert by uid
     entities.py   accounts, instruments, merchants        market.py    instruments, prices, feed calibration
     inbox.py      document intake                         prices.py    price jobs      jobs.py       jobs, watcher helpers
-    migrate.py / compare.py   import from the previous schema
 """

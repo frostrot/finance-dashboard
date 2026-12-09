@@ -1,5 +1,5 @@
 """`finboard verify`: measure the ledger against independent truth (RULINGS C6, N2, N3). Results go to the Health page
-(state k='verify'), and the independent checks gate the v2 -> v3 cut-over.
+(state k='verify'), and the independent checks gate a release (`finboard gate`).
 
 Independent checks (disagreement measured BEFORE any authority correction; these gate cut-over):
   alert_rollforward      per bank account: previous alert-reported balance + ledger rows in between = the next

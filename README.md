@@ -61,7 +61,8 @@ out of the inbox. It never deletes or sends mail.
 git clone <your-fork-url> finboard && cd finboard
 scripts/setup.sh
 ```
-Creates `.venv`, installs the backend (`pip install -e backend`), installs and **builds** the dashboard UI
+Creates `.venv` (Python from `.python-version`), installs the backend's pinned packages from `backend/requirements.lock`
+(then `pip install --no-deps -e backend`), installs and **builds** the dashboard UI
 (`frontend/dist`), installs automation deps, creates `data/` and `logs/`, copies `config.example.json` → `config.json`,
 and installs the privacy pre-commit hook. Takes about a minute on a fresh machine. No data is seeded: everything below
 comes from your own mail, SMS and statements.
@@ -248,6 +249,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how sources are merged and 
 New bank or broker formats are the most valuable contribution. Add a parser in `backend/finboard/core/parsers/` (banking, investing, institutions)
 plus a **synthetic** sample in `backend/tests/test_parsers.py` (never real messages), and run
 `.venv/bin/python -m pytest backend`. See [CLAUDE.md](CLAUDE.md) for conventions.
+
+Dependencies are pinned: Python in `backend/requirements.lock` (exact versions with hashes, from
+`backend/pyproject.toml`), Node in each `package-lock.json` (exact versions in `package.json`, `npm ci` installs). To add
+or upgrade a Python package, edit `backend/pyproject.toml`, run `scripts/lock-deps.sh` (`--upgrade` to move everything
+to its newest allowed version), re-run `scripts/setup.sh`, and commit the lock. CI fails if the lock is out of date.
 
 ## License
 MIT. See [LICENSE](LICENSE). This is not financial advice; tax figures are estimates.

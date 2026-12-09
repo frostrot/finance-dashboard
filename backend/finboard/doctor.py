@@ -20,7 +20,7 @@ from .core import config as core_config
 
 GMAIL_SERVICE, IDENTITY_SERVICE = "finboard-gmail", "finboard-cas"
 SERVICES = ("com.finboard.server", "com.finboard.tick", "com.finboard.watch", "com.finboard.nightly")
-PY_DEPS = ("flask", "requests", "openpyxl", "pdfplumber", "casparser")
+PY_DEPS = ("flask", "requests", "openpyxl", "pdfplumber", "casparser", "pydantic")
 # config keys that older versions used and that now do harm or nothing
 RETIRED_KEYS = {"default_platform": "platforms come from statements now; a default fills in wrong brokers",
                 "importer": "the seed spreadsheet importer was removed"}
