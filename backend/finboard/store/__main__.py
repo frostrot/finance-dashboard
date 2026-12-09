@@ -14,6 +14,7 @@ Checks:  doctor [--json]       can this machine run finboard? environment, confi
          verify                acceptance checks against independent truth (analytics/verify.py); exit 1 if not ready
          gate                  verify's gated checks: PASS/FAIL
          unparsed [N]          the N most common message formats no parser understood, personal details masked
+Demo:    demo [dir] [--serve]  a fictional person's dashboard in dir (default data/demo), built through the pipeline
 The database is FINBOARD_DB (default data/finboard.db). Jobs that rewrite facts or the ledger hold <db>.lock."""
 import json
 import sys
@@ -30,6 +31,9 @@ def main(argv=None):
     if job in ("backup", "upgrade-check", "restore"):
         from . import backup
         raise SystemExit(backup.main(job, args))
+    if job == "demo":
+        from ..demo import main as demo
+        return demo(args)
     from ..core.lock import pipeline_lock
     from . import pipeline
     if job == "gate":

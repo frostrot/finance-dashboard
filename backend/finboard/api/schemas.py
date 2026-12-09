@@ -844,6 +844,7 @@ class SyncState(M):
 
 class SetupState(M):
     first_run: bool
+    demo: bool                                     # a fictional person's database (python -m finboard demo)
     steps: List[SetupStep]
     gmail: GmailState
     identity: IdentityState
