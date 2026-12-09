@@ -3,11 +3,17 @@
 Guidance for Claude (and humans) working in this repo.
 
 ## Setup / run
-Follow README.md "Setup". Key commands:
+Installing for someone (fresh clone)? Follow AGENTS.md, the install runbook. `python -m finboard doctor` checks an
+install read-only; `scripts/smoke-install.sh` is the clean-install test (also run by CI).
+Key commands:
 - tests: `.venv/bin/python -m pytest backend -q`
+- dependencies are pinned (`backend/requirements.lock`, `*/package-lock.json`): after editing `backend/pyproject.toml`
+  run `scripts/lock-deps.sh` and commit the lock; add npm packages with `npm install <pkg>` (exact, via `.npmrc`)
 - one pipeline cycle: `.venv/bin/python -m finboard tick` (all jobs: `python -m finboard`; the database is `FINBOARD_DB`,
-  default `data/finboard.db`; work on a scratch copy with `sqlite3 data/finboard.db ".backup /tmp/x.db"` +
+  default `data/finboard.db`; work on a scratch copy with `python -m finboard backup --to /tmp/x.db` +
   `FINBOARD_DB=/tmp/x.db`)
+- schema changes: a new column on an existing table goes in `schema.ADDED_COLUMNS`; check the upgrade on a copy of an
+  existing database with `python -m finboard upgrade-check <db> --resolve` (docs/SCHEMA.md §9)
 - rebuild everything derived from sources: `python -m finboard rebuild`; checks: `python -m finboard verify` / `gate`
 - API + UI (foreground): `.venv/bin/python -m finboard.api.server` → http://127.0.0.1:8765
 - services: `scripts/install-services.sh [--db PATH]` (renders the launchd plists and restarts them; re-run after code

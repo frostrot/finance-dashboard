@@ -230,7 +230,6 @@ python -m finboard rebuild | resolve | replay [sender] | reparse "from:x"   deri
 python -m finboard verify | gate                                            checks against independent truth
 python -m finboard balance <amount> [account]                              a manual balance (scripts/set-balance.sh)
 python -m finboard tick | nightly | live | history | mail | sms | organize | inbox | snapshot | watch
-python -m finboard migrate <old.db> <new.db>                                import a file of the previous schema
 ```
 Only jobs that rewrite facts or the ledger hold `<db>.lock`. Capture (each message's facts are written in one
 transaction) and network-bound price jobs never take it. The watcher resolves at most once per 30 s, plus once at the
@@ -253,7 +252,17 @@ end of a burst, and serves `state.resolve_requested` (set by `POST /api/rules/ca
 - **Services:** `scripts/install-services.sh [--db PATH]` renders the four launchd plists (server, watch, tick, nightly)
   from `deploy/launchd/*.template` with `FINBOARD_DB`. It renders all of them first, then reloads each, and reports
   any that failed to load. `--out DIR` renders without loading (a dry run).
-- **Scratch work:** `sqlite3 data/finboard.db ".backup /tmp/x.db"`, then `FINBOARD_DB=/tmp/x.db python -m finboard ...`.
+- **Backups:** `python -m finboard backup [--label NAME] [--keep N]` (store/backup.py): SQLite's online backup API into
+  `data/backups/<db>-YYYYmmdd-HHMMSS[-label].db`, one file in rollback-journal mode, `quick_check`ed before it is
+  renamed into place. It never opens the source through `pipeline.connect`, so it never upgrades it. `restore <file>`
+  writes a backup back through the same API under the pipeline lock (after backing up the current file).
+- **Schema upgrades:** `schema.create()` runs only when the stored fingerprint differs, in one `BEGIN IMMEDIATE`
+  transaction: new tables (`CREATE TABLE IF NOT EXISTS`), `ADDED_COLUMNS` for columns added to an existing table, then
+  views. It ends by comparing every table with the declared DDL (`schema.missing_columns`) and rolls back if a column is
+  missing. **A new column on an existing table needs an `ADDED_COLUMNS` entry** (nullable or with a constant default:
+  SQLite's `ADD COLUMN` rules). A change that `ADD COLUMN` can't express (a new constraint, a type change) needs a table
+  rebuild written for it. Check any schema change with `python -m finboard upgrade-check <older.db> --resolve`.
+- **Scratch work:** `python -m finboard backup --to /tmp/x.db`, then `FINBOARD_DB=/tmp/x.db python -m finboard ...`.
   The lock file follows the database, so a scratch run never blocks the live pipeline.
 - **Gate before a release:** `python -m finboard gate` prints PASS or FAIL with reasons and exits 0 or 1. It passes when
   every `consistency` check passes, plus `alert_rollforward` (≥ 80% of alert-balance pairs within ₹1) and
@@ -265,8 +274,8 @@ end of a burst, and serves `state.resolve_requested` (set by `POST /api/rules/ca
 
 ## 10. History
 The previous schema (2026, "v2": free-text `txns`/`trades` tables, provenance as concatenated strings) ran until
-2026-12-03. Its data was imported with `python -m finboard migrate`, behind a gate comparing old and new on every
-measure. Everything not derivable was carried over: raw messages, parsed documents, manual balances, the seed sheet
+2026-12-03. Its data was imported with a one-off `migrate` job (removed 2026-12-09, along with its old-vs-new `compare`),
+behind a gate comparing old and new on every measure. Everything not derivable was carried over: raw messages, parsed documents, manual balances, the seed sheet
 (since removed, 2026-12-08: all trades now come from messages and documents), prices and cursors. The v2 code was then removed. Results of the import (counts and percentages only):
 
 | measure | result |

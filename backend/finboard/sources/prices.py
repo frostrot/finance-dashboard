@@ -38,7 +38,7 @@ def yahoo_chart(symbol, rng="5d", interval="1d", raw=True):
                 for st, sf in splits:
                     if st > t:
                         f *= sf
-            hist[dt.datetime.utcfromtimestamp(t + 19800).date().isoformat()] = float(c) * f  # IST date
+            hist[dt.datetime.fromtimestamp(t + 19800, dt.timezone.utc).date().isoformat()] = float(c) * f  # IST date
     return float(res["meta"]["regularMarketPrice"]), hist
 
 

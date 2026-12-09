@@ -18,8 +18,8 @@ given below (`→ Model`). All examples use synthetic values.
 | Base | `http://127.0.0.1:8765` (`FIN_PORT` overrides the port). Same origin as the UI; the Vite dev server proxies `/api` |
 | Security | Requests whose `Host` header is not exactly `127.0.0.1:<port>` or `localhost:<port>` get **400** `{"error":"forbidden host"}`. No CORS headers are ever sent |
 | Method | `GET`, plus one write: `POST /api/rules/category`. Every non-GET request must send `Content-Type: application/json` (else **415**) and `Origin: http://127.0.0.1:<port>` or `http://localhost:<port>` (else **403**, including a missing Origin), so a cross-site form or `text/plain` POST can't reach it |
-| Errors | `{"error": "..."}` with **400** (bad parameter), **404** (unknown id/route), **410** (`/api/all` on a v3 database), **503** (schema incomplete: `{"error":"schema unavailable","missing":["v_ledger.amount_p", ...],"hint":"..."}`). In the 503 case the UI shows an explicit "unavailable" state, never zeros |
-| Database | Every endpoint except `/api/health` and `/api/all` needs the schema-v3 views (docs/SCHEMA.md). Their columns are checked on every request against `analytics/store.py` `REQUIRED` |
+| Errors | `{"error": "..."}` with **400** (bad parameter), **404** (unknown id/route), **503** (schema incomplete: `{"error":"schema unavailable","missing":["v_ledger.amount_p", ...],"hint":"..."}`). In the 503 case the UI shows an explicit "unavailable" state, never zeros |
+| Database | Every endpoint except `/api/health` and the setup endpoints needs the schema-v3 views (docs/SCHEMA.md). Their columns are checked on every request against `analytics/store.py` `REQUIRED` |
 | Freshness | Poll `/api/version` every 5-10 s and refetch views only when `ledger_version` changes (RULINGS C4) |
 | Closed items | `/api/networth`, `/api/investments`, `/api/accounts` and `/api/liabilities` leave out accounts, cards, platforms, classes and closed positions whose value is within ₹1 of zero with nothing open, and return `hidden_closed: N`; `include_closed=1` shows them. History, activity, realised gains and every XIRR keep their flows |
 | Unknown platform | a holding with no evidence of where it is held has platform `{key: "unknown", label: "Unknown"}` (never a guessed broker) |
@@ -248,11 +248,6 @@ Works before any job has created the database. Writes use the same guard as ever
 Secrets go to the Keychain through `security -i` with the command on stdin: never in process arguments, logs or
 responses. Presence checks never read a secret back. config.json writes are atomic with a backup. Invalid input is
 400, before any network or Keychain call.
-
-### Legacy (temporary)
-`/api/all` serves the legacy UI's payload from the v2 analytics on a **v2** database only (410 on v3). It will be
-deleted at cut-over together with `analytics/legacy_v2/`. On a v2 database the server serves `frontend/legacy`; on a
-v3 database it serves `frontend/dist` when built.
 
 ## 4. Where the numbers come from
 Definitions and formulas: docs/DATA_PLAN.md section 4. Storage: docs/SCHEMA.md. Derived tables written by analytics

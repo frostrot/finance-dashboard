@@ -16,9 +16,14 @@ except read-only requests to public price APIs and IMAP access to your own Gmail
 
 ## For Claude / automated setup
 
-Follow **Setup** top to bottom. Every step has a *Verify* command; do not continue past a failing verify.
-Steps marked **USER** need a human (passwords, 2FA, macOS permission dialogs). Ask the user to run those
-(in Claude Code: prefix with `!`) and never ask them to paste a secret into chat.
+An AI assistant installing finboard should follow **[AGENTS.md](AGENTS.md)**: the install runbook, with a check after
+every step and the rules for secrets. `.venv/bin/python -m finboard doctor` tells you at any point what is missing and
+how to fix it. Steps marked **USER** need a human (passwords, 2FA, macOS permission dialogs); never ask them to paste
+a secret into chat.
+
+**Quick path:** `scripts/setup.sh`, then `scripts/install-services.sh`, then open http://127.0.0.1:8765: on a fresh
+install the dashboard opens its setup page (Gmail, identity, SMS, profile, statements, first sync). The steps below are
+the same thing done by hand.
 
 ---
 
@@ -29,9 +34,9 @@ Steps marked **USER** need a human (passwords, 2FA, macOS permission dialogs). A
 | macOS 13+ | launchd services, Keychain, Messages database | yes |
 | Python 3.11+ (installed by `uv`) | backend | yes |
 | [uv](https://docs.astral.sh/uv/) (`brew install uv`) | creates the venv and fetches Python | recommended |
-| Node 18+ (Node 20+ recommended) | builds the dashboard UI (`frontend/`, React + Vite) | yes |
+| Node 20.19+ (22 recommended) | builds the dashboard UI (`frontend/`, React + Vite 7) | yes |
 | A Chromium browser (Brave/Chrome) | optional browser automation and UI screenshots | optional |
-| `sqlite3` CLI (preinstalled on macOS) | backups and scratch copies (`.backup`) | yes |
+| `sqlite3` CLI (preinstalled on macOS) | inspecting the database by hand | yes |
 
 ## Access you will grant
 
@@ -56,16 +61,18 @@ out of the inbox. It never deletes or sends mail.
 git clone <your-fork-url> finboard && cd finboard
 scripts/setup.sh
 ```
-Creates `.venv`, installs the backend (`pip install -e backend`), installs and **builds** the dashboard UI
+Creates `.venv` (Python from `.python-version`), installs the backend's pinned packages from `backend/requirements.lock`
+(then `pip install --no-deps -e backend`), installs and **builds** the dashboard UI
 (`frontend/dist`), installs automation deps, creates `data/` and `logs/`, copies `config.example.json` → `config.json`,
 and installs the privacy pre-commit hook. Takes about a minute on a fresh machine. No data is seeded: everything below
 comes from your own mail, SMS and statements.
 
-*Verify:* `.venv/bin/python -m pytest backend -q` → all tests pass.
+*Verify:* the `finboard doctor` report at the end shows no `FAIL` (warnings about Gmail, identity, SMS and services are
+expected until the next steps). Optional: `.venv/bin/python -m pytest backend -q` → all tests pass.
 
-### 2. Edit `config.json`
+### 2. Edit `config.json` (or use the setup page)
 Minimum: `gmail.user` (your Gmail address) and `primary_accounts` (bank label → last 4 digits of your savings account;
-labels: `HDFC`, `ICICI`, `SBI`, `Axis`, `Kotak`, `IDFC First`, `Yes`, `IndusInd`, ... see `BANKS` in `core/parsers.py`).
+labels: `HDFC`, `ICICI`, `SBI`, `Axis`, `Kotak`, `IDFC First`, `Yes`, `IndusInd`, ... see `BANKS` in `core/parsers/institutions.py`).
 Optional: `self_patterns` (how your name appears as a payee), `category_rules` (employer name → Salary, family
 names, etc.), `target_allocation`, `monthly_budget`. Every key is explained inline in `config.example.json`.
 
@@ -199,10 +206,16 @@ count as saved, not spent), and known balances (`confirmed_balances`).
 - Email trails can be incomplete (deleted mails, withdrawals with no email). State known facts in `config.json`
   `confirmed_balances` (e.g. "this old exchange account is empty") and the ledger is reconciled to them.
 - Logs: `logs/*.log`
+- Backup: `.venv/bin/python -m finboard backup` writes one self-contained copy to `data/backups/` (safe while the
+  services run). `restore <file>` puts one back.
+- Upgrade: follow [AGENTS.md, Upgrading](AGENTS.md#upgrading-an-existing-install): stop the services, back up, `git pull`,
+  `scripts/setup.sh`, `python -m finboard upgrade-check --resolve` (the new code on a copy of your database), then
+  `scripts/install-services.sh`.
 
 ## Troubleshooting
 | Symptom | Fix |
 |---|---|
+| anything | `.venv/bin/python -m finboard doctor` checks the whole install and prints a fix for each problem |
 | `mail -> skipped: ...` | set `gmail.user` in config.json and run `scripts/add-mailbox.sh` |
 | `sms -> no access` | Full Disk Access is missing for the exact path printed by `install-services.sh` |
 | a PDF stays in `data/failed/` | its password isn't derivable from Keychain; the email body usually says the rule. Add the missing value (step 3) |
@@ -239,9 +252,14 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how sources are merged and 
 - The API binds to `127.0.0.1` only.
 
 ## Contributing
-New bank or broker formats are the most valuable contribution. Add a parser in `backend/finboard/core/parsers.py`
+New bank or broker formats are the most valuable contribution. Add a parser in `backend/finboard/core/parsers/` (banking, investing, institutions)
 plus a **synthetic** sample in `backend/tests/test_parsers.py` (never real messages), and run
 `.venv/bin/python -m pytest backend`. See [CLAUDE.md](CLAUDE.md) for conventions.
+
+Dependencies are pinned: Python in `backend/requirements.lock` (exact versions with hashes, from
+`backend/pyproject.toml`), Node in each `package-lock.json` (exact versions in `package.json`, `npm ci` installs). To add
+or upgrade a Python package, edit `backend/pyproject.toml`, run `scripts/lock-deps.sh` (`--upgrade` to move everything
+to its newest allowed version), re-run `scripts/setup.sh`, and commit the lock. CI fails if the lock is out of date.
 
 ## License
 MIT. See [LICENSE](LICENSE). This is not financial advice; tax figures are estimates.
