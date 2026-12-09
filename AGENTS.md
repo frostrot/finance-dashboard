@@ -16,6 +16,8 @@ fresh clone. It is the install runbook. For changing the code, read [CLAUDE.md](
 - Gmail access is read and label only: never delete or send mail.
 - Never push to or merge into `main` unless the repo owner explicitly asks in the conversation: push a branch and open a
   pull request. Don't bypass the pre-push guard otherwise.
+- Commit messages and PR titles/descriptions follow [CONTRIBUTING.md](CONTRIBUTING.md): a `type(scope): summary`
+  subject, a short plain body, trailers last. Squash and merge copies the PR text into the commit.
 - Run `.venv/bin/python -m finboard doctor` whenever you're unsure what state the install is in. It is read-only,
   never reads a secret, and prints the fix for every problem. Exit status 1 means at least one FAIL.
 - Before anything that rewrites the ledger on an existing install (`python -m finboard rebuild`, an upgrade), back up

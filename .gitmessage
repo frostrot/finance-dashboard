@@ -1,0 +1,13 @@
+
+# type(scope): imperative summary, <= 72 chars, no trailing period
+#   types: feat fix perf refactor docs test build ci chore revert
+#   "If applied, this commit will <summary>"
+#
+# Body (after one blank line): what changed and why, 2 to 6 lines,
+# wrapped at 72. No headings, internals, logs or emoji.
+#
+# Trailers last, after one blank line:
+# Requested-by: Name <email>
+# Co-authored-by: Name <email>
+#
+# Full rules: CONTRIBUTING.md
