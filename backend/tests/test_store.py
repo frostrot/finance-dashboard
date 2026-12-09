@@ -217,13 +217,48 @@ def test_reader_never_sees_a_half_resolved_ledger(con, tmp_path, monkeypatch):
     assert pipeline.ledger_version(con) == 2
 
 
-def notice(con, card, received, notice_kind, due=None, total=None, stmt=None, minimum=None):
+def notice(con, card, received, notice_kind, due=None, total=None, stmt=None, minimum=None, revised=False):
     N[0] += 1
     rid = f"sms:notice-{N[0]}"
     store.capture(con, rid, "sms", dt.datetime.fromisoformat(received + "T09:00:00"), "issuer", "", "synthetic")
     raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (rid,)).fetchone()[0]
     store.store(con, {"kind": "card_statement", "bank": "ICICI", "last4": card, "ts": received + "T09:00:00", "amount": total,
-                      "notice": notice_kind, "due_date": due, "statement_date": stmt, "min_due": minimum}, raw, "sms")
+                      "notice": notice_kind, "due_date": due, "statement_date": stmt, "min_due": minimum, "revised": revised}, raw, "sms")
+
+
+def _card(con, today):
+    from finboard.analytics.accounts import accounts
+    return next(a for a in accounts(con, today=today) if a["account_key"] == "card:icici:5678")
+
+
+def test_credits_settle_the_bill_first_and_a_revised_due_replaces_the_printed_total(con):
+    """Outstanding = total due + spend - every credit since the statement. Credits settle the bill first; when the card
+    restates the bill ("Remaining Amount of INR 800 is due"), billed = that figure - credits after it."""
+    notice(con, "5678", "2026-03-13", "statement", due="2026-04-01", total=5000, stmt="2026-03-12")
+    alert(con, "ICICI CC xx5678", "debit", 1000, "SHOP NAME", "2026-03-15T10:00:00")
+    alert(con, "ICICI CC xx5678", "credit", 300, "SHOP NAME", "2026-03-25T10:00:00", core="refund")
+    alert(con, "ICICI CC xx5678", "credit", 600, "Card payment", "2026-03-28T10:00:00", core="credit card payment received")
+    pipeline.resolve(con)
+    c = _card(con, dt.date(2026, 3, 30))
+    assert (c["billed"], c["unbilled"], c["balance"]) == (4100, 1000, 5100)          # the refund settles the bill too
+    notice(con, "5678", "2026-03-20", "reminder", due="2026-04-01", total=800, revised=True)
+    notice(con, "5678", "2026-03-29", "reminder", due="2026-04-01", total=5000)        # a plain reminder never revises
+    pipeline.resolve(con)
+    c = _card(con, dt.date(2026, 3, 30))
+    assert (c["billed"], c["unbilled"], c["balance"], c["cycle_status"]) == (0, 5100, 5100, "paid")
+    cyc = con.execute("SELECT total_due_p, revised_due_p, revised_at FROM v_card_cycles").fetchone()
+    assert tuple(cyc) == (500000, 80000, "2026-03-20T09:00:00")
+
+
+def test_undated_revised_due_joins_the_latest_cycle_and_never_starts_one(con):
+    notice(con, "5678", "2026-03-13", "statement", due="2026-04-01", total=2000, stmt="2026-03-12")
+    alert(con, "ICICI CC xx5678", "debit", 700, "SHOP NAME", "2026-04-02T10:00:00")
+    notice(con, "5678", "2026-04-05", "reminder", total=0, revised=True)              # "Revised total due Rs 0"
+    pipeline.resolve(con)
+    assert con.execute("SELECT COUNT(*), MAX(revised_due_p) FROM card_cycle").fetchone()[:] == (1, 0)
+    c = _card(con, dt.date(2026, 4, 6))
+    # the restatement moves dues between billed and unbilled; it never lowers what is owed on a guess (no credit was seen)
+    assert (c["billed"], c["unbilled"]) == (0, 2700)
 
 
 def test_statement_and_reminders_are_one_card_cycle(con):

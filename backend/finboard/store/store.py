@@ -70,9 +70,10 @@ def card_account(con, bank, last4):
 def card_notice(con, aid, rec, raw_id=None, doc_id=None, notice=None):
     """A card statement notice (the statement itself, or a reminder about it). resolve merges notices into cycles."""
     con.execute("""INSERT INTO card_notice(account_id, raw_message_id, document_id, received, notice, statement_date, due_date,
-                   total_due_p, min_due_p, credit_limit_p) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                   total_due_p, min_due_p, credit_limit_p, revised) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 (aid, raw_id, doc_id, rec["ts"][:10], notice or rec.get("notice") or "statement", rec.get("statement_date"),
-                 rec.get("due_date"), P(rec.get("amount")), P(rec.get("min_due")), P(rec.get("credit_limit"))))
+                 rec.get("due_date"), P(rec.get("amount")), P(rec.get("min_due")), P(rec.get("credit_limit")),
+                 1 if rec.get("revised") else None))
 
 
 CORPORATE = ("Bonus", "Split", "Demerger")    # trade evidence that announces a corporate action (nav = ratio)

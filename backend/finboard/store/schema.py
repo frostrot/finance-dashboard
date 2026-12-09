@@ -186,6 +186,7 @@ CREATE TABLE IF NOT EXISTS card_notice (
     notice TEXT NOT NULL CHECK (notice IN ('statement','reminder')),
     statement_date TEXT {_d('statement_date')},         -- as printed, if printed
     due_date TEXT {_d('due_date')}, total_due_p INTEGER, min_due_p INTEGER, credit_limit_p INTEGER,
+    revised INTEGER,                                    -- 1: the card restates what is still due on the bill (a reminder)
     CHECK ((raw_message_id IS NULL) <> (document_id IS NULL))
 );
 CREATE INDEX IF NOT EXISTS card_notice_acct ON card_notice(account_id, received);
@@ -289,7 +290,9 @@ CREATE TABLE IF NOT EXISTS card_cycle (
     statement_date TEXT {_d('statement_date')},  -- printed date, else earliest statement notice; NULL if only reminders seen
     due_date TEXT {_d('due_date')},
     total_due_p INTEGER, min_due_p INTEGER, credit_limit_p INTEGER,
-    notices INTEGER NOT NULL DEFAULT 0
+    notices INTEGER NOT NULL DEFAULT 0,
+    revised_due_p INTEGER,                 -- the card's latest restatement of what is still due on this bill ...
+    revised_at TEXT                        -- ... and when it was sent: credits after it settle it
 );
 CREATE UNIQUE INDEX IF NOT EXISTS card_cycle_due ON card_cycle(account_id, due_date) WHERE due_date IS NOT NULL;
 CREATE TABLE IF NOT EXISTS card_cycle_source (
@@ -475,18 +478,24 @@ WITH c0 AS (                -- a cycle known only from reminders starts card_due
     FROM pay LEFT JOIN link l ON l.kind = 'card_settlement' AND l.other_txn_id = pay.tid
     LEFT JOIN txn bt ON bt.id = l.txn_id LEFT JOIN account ba ON ba.id = bt.account_id
     GROUP BY pay.cid
+), rev AS (                 -- every card-side credit (payment, refund, reversal) after the card restated the bill
+    SELECT cyc.id cid, SUM(t.amount_p) credited_p FROM cyc JOIN txn t ON t.account_id = cyc.account_id AND t.direction = 'credit'
+         AND t.ts > cyc.revised_at AND t.date <= COALESCE(cyc.next_date, '9999')
+    WHERE cyc.revised_at IS NOT NULL GROUP BY cyc.id
 )
-SELECT cyc.id cycle_id, cyc.uid cycle_uid, cyc.account_id, a.key account_key, a.name card, a.owner, a.status, a.included, a.closed,
+SELECT cyc.id cycle_id, cyc.uid cycle_uid, cyc.account_id, a.key account_key, a.name card, a.owner, a.status account_status, a.included, a.closed,
        cyc.statement_date, cyc.start_date, cyc.notices, cyc.due_date, cyc.total_due_p,
        cyc.min_due_p, cyc.credit_limit_p, COALESCE(paid.paid_p, 0) paid_p, paid.paid_date, COALESCE(paid.payments, 0) payments,
        COALESCE(paid.linked_payments, 0) linked_payments, paid.paid_from, cyc.next_date next_statement_date,
+       cyc.revised_due_p, cyc.revised_at, COALESCE(rev.credited_p, 0) credited_since_revised_p,
        CASE WHEN cyc.total_due_p IS NULL THEN 'unknown'
+            WHEN cyc.revised_due_p IS NOT NULL AND COALESCE(rev.credited_p, 0) >= cyc.revised_due_p THEN 'paid'
             WHEN cyc.total_due_p <= 0 OR COALESCE(paid.paid_p, 0) >= cyc.total_due_p THEN 'paid'
             WHEN COALESCE(paid.paid_p, 0) > 0 THEN 'partial'
             WHEN cyc.next_date IS NOT NULL THEN 'unknown'
             WHEN cyc.due_date IS NOT NULL AND cyc.due_date < date('now', 'localtime') THEN 'unpaid'
             ELSE 'open' END status
-FROM cyc JOIN account a ON a.id = cyc.account_id LEFT JOIN paid ON paid.cid = cyc.id;
+FROM cyc JOIN account a ON a.id = cyc.account_id LEFT JOIN paid ON paid.cid = cyc.id LEFT JOIN rev ON rev.cid = cyc.id;
 
 DROP VIEW IF EXISTS v_link_coverage;
 CREATE VIEW v_link_coverage AS
@@ -675,7 +684,8 @@ def _statements(script):
     return out
 
 
-ADDED_COLUMNS = [("account", "investor", "TEXT")]
+ADDED_COLUMNS = [("account", "investor", "TEXT"), ("card_notice", "revised", "INTEGER"),
+                 ("card_cycle", "revised_due_p", "INTEGER"), ("card_cycle", "revised_at", "TEXT")]
 
 
 def missing_columns(con):

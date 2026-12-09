@@ -10,6 +10,10 @@ one bill carry the same due date, so they become one cycle with all of them as p
     Reminders never set it.
   - total / minimum / limit come from the latest statement notice. A reminder only fills gaps: its total (which may
     already show a partial payment) never overrides a statement's.
+  - A revised notice (the card restating what is still due on the bill after a payment, refund or EMI change:
+    "Remaining Amount of INR X is due by ...", "Revised total due Rs X") never sets the total; the latest one is the
+    cycle's revised_due_p / revised_at (its full send time), and analytics settles billed dues from it. Without a due date
+    it belongs to the card's latest cycle that started on or before it; it never starts a cycle.
 """
 import datetime as dt
 
@@ -51,7 +55,10 @@ def _estimate(h, received, due):
 
 
 def build(con):
-    notices = [dict(r) for r in con.execute("SELECT * FROM card_notice ORDER BY account_id, received, id")]
+    notices = [dict(r) for r in con.execute("""SELECT n.*, COALESCE(r.received, n.received || 'T23:59:59') sent FROM card_notice n
+                                                LEFT JOIN raw_message r ON r.id = n.raw_message_id ORDER BY n.account_id, n.received, n.id""")]
+    revised = [x for x in notices if x.get("revised") and not x["due_date"]]
+    notices = [x for x in notices if not (x.get("revised") and not x["due_date"])]
     cycles = []                                  # dicts: account_id, due, notices[]
     by_due = {}
     for n in [x for x in notices if x["due_date"]]:
@@ -82,12 +89,20 @@ def build(con):
             home = {"account_id": n["account_id"], "due": None, "notices": []}
             cycles.append(home)
         home["notices"].append(n)
+    for n in revised:                            # undated restatement: the card's latest cycle that started before it
+        own = [(min([x["statement_date"] or x["received"] for x in c["notices"] if x["notice"] == "statement"] or
+                    [(D(c["due"]) - dt.timedelta(days=20)).isoformat() if c["due"] else "9999"]), c)
+               for c in cycles if c["account_id"] == n["account_id"]]
+        own = [(a, c) for a, c in own if a <= n["received"]]
+        if own:
+            max(own, key=lambda x: x[0])[1]["notices"].append(n)
     akey = {r[0]: r[1] for r in con.execute("SELECT id, key FROM account")}
     habit = _habits(cycles)
     for c in cycles:
         ns = c["notices"]
         stm = sorted([x for x in ns if x["notice"] == "statement"], key=lambda x: (x["received"], x["id"]))
-        rem = sorted([x for x in ns if x["notice"] == "reminder"], key=lambda x: (x["received"], x["id"]))
+        rem = sorted([x for x in ns if x["notice"] == "reminder" and not x.get("revised")], key=lambda x: (x["received"], x["id"]))
+        rv = sorted([x for x in ns if x.get("revised") and x["total_due_p"] is not None], key=lambda x: (x["sent"], x["id"]))
         printed = sorted({x["statement_date"] for x in ns if x["statement_date"]})
         sdate = printed[0] if printed else (_estimate(habit.get(c["account_id"]), stm[0]["received"], c["due"]) if stm else None)
         vals = {}
@@ -98,9 +113,11 @@ def build(con):
             vals[col] = v
         u = ids.uid("card_cycle", akey[c["account_id"]], c["due"] or f"stmt:{sdate or min(x['received'] for x in ns)}")
         cid = ids.as_int(u)
-        con.execute("""INSERT INTO card_cycle(id, uid, account_id, statement_date, due_date, total_due_p, min_due_p, credit_limit_p, notices)
-                       VALUES(?,?,?,?,?,?,?,?,?)""", (cid, u, c["account_id"], sdate, c["due"], vals["total_due_p"], vals["min_due_p"],
-                                                     vals["credit_limit_p"], len(ns)))
+        con.execute("""INSERT INTO card_cycle(id, uid, account_id, statement_date, due_date, total_due_p, min_due_p, credit_limit_p, notices,
+                                              revised_due_p, revised_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (cid, u, c["account_id"], sdate, c["due"], vals["total_due_p"], vals["min_due_p"],
+                                                         vals["credit_limit_p"], len(ns), rv[-1]["total_due_p"] if rv else None,
+                                                         rv[-1]["sent"] if rv else None))
         for x in ns:
             sid, _ = ids.source(con, x["raw_message_id"], x["document_id"])
             con.execute("INSERT OR IGNORE INTO card_cycle_source(cycle_id, source_id, role) VALUES(?,?,?)", (cid, sid, x["notice"]))
