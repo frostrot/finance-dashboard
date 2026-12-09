@@ -130,3 +130,100 @@ def test_statement_stated_balance_reconciles_the_platform(con):
     t = con.execute("""SELECT t.date, t.type, t.units, t.origin, t.estimated FROM trade t WHERE instrument_id=? ORDER BY date""",
                     (iid,)).fetchall()
     assert [tuple(r) for r in t] == [("2025-11-15", "Buy", 8.0, "document", 1), ("2026-03-03", "Buy", 2.0, "assert", 0)]
+
+
+# US stocks through an Indian app: the clearing broker's trade confirmation and its cash ledger (synthetic wording)
+DW_CONFIRM = """Transaction EX Securities
+Confirmation
+Account Number:EXMP-001-JD000001 Account Name: Jane Doe
+Confirmation Date : 3/4/2026
+Symbol Security A/CType Action Execution Time Quantity Price Trade Date Settle Date Capacity
+WXYZ EXAMPLE WIDGETS INC COM C Buy 10:15:00 AM 3 100.50 3/4/2026 3/5/2026 Agency
+Principal Amount $301.50
+Commission $0.00
+Net Amount $301.50
+WXYZ EXAMPLE WIDGETS INC COM C Buy 10:15:00 AM 0.25 100.50 3/4/2026 3/5/2026 Agency
+Principal Amount $25.13
+Commission $1.00
+Net Amount $26.13
+QRST QUIET ROAD SYSTEMS COM C Sell 3:59:10 PM 1.5 40 3/4/2026 3/5/2026 Agency
+Principal Amount $60.00
+Commission $0.50
+Net Amount $59.50
+Clearing and execution services provided by DriveWealth, LLC member FINRA and SIPC. Page 1 of 2
+"""
+
+DW_LEDGER = """ACCOUNT STATEMENT
+01.01.2026 - 31.03.2026
+Name JANE DOE
+DriveWealth Account Number JD000001
+Date Time (in UTC) Type Amount Currency Account Balance Comment
+2026-03-31 06:00:00 AM DIV 1.20 USD 61.71 Example Widgets Inc. Dividend
+2026-03-31 06:00:00 AM DIVTAX 0.30 USD 60.51 Example Widgets Inc. Dividend Tax
+2026-03-04 08:59:10 PM SSAL 59.50 USD 60.81 Quiet Road Systems Market Sell
+2026-03-04 03:15:00 PM SPUR 327.63 USD 1.31 Example Widgets Inc. Market Buy
+2026-02-10 03:00:00 PM SPUR 50.00 USD 328.94 Other Co. Market Buy
+2026-02-01 10:00:00 AM CSR 378.94 USD 378.94 Deposit
+Page 1 31.03.2026
+"""
+
+
+def test_drivewealth_trade_confirmation():
+    fills = statements.us_trade_confirmation(DW_CONFIRM)
+    assert [(f["symbol"], f["side"], f["units"], f["price"], f["amount"], f["date"]) for f in fills] == [
+        ("WXYZ", "buy", 3.0, 100.5, 301.5, "2026-03-04"), ("WXYZ", "buy", 0.25, 100.5, 26.13, "2026-03-04"),
+        ("QRST", "sell", 1.5, 40.0, 59.5, "2026-03-04")]
+    assert statements.us_trade_confirmation("Confirmation\nWXYZ EXAMPLE C Buy 10:15:00 AM 3 1 3/4/2026 3/5/2026") is None   # no clearing broker
+    assert statements.us_broker_ledger(DW_CONFIRM) is None
+
+
+def test_us_broker_ledger_rows():
+    led = statements.us_broker_ledger(DW_LEDGER)
+    assert led["currency"] == "USD" and led["balance"] == 61.71 and led["as_of"] == "2026-03-31"
+    assert [(r["ts"], r["type"], r["amount"]) for r in led["rows"]][:3] == [
+        ("2026-02-01T10:00:00", "CSR", 378.94), ("2026-02-10T15:00:00", "SPUR", 50.0), ("2026-03-04T15:15:00", "SPUR", 327.63)]
+    assert statements.us_trade_confirmation(DW_LEDGER) is None
+
+
+def test_intake_recognises_us_broker_documents(tmp_path, monkeypatch):
+    from finboard.sources import intake
+    import pdfplumber
+
+    class FakePdf:
+        def __init__(self, text):
+            self.pages = [type("P", (), {"extract_text": lambda s, t=text: t})()]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    for text, kind in ((DW_CONFIRM, "us_trade_confirmation"), (DW_LEDGER, "us_broker_ledger")):
+        monkeypatch.setattr(pdfplumber, "open", lambda *a, t=text, **k: FakePdf(t))
+        assert intake.classify(tmp_path / "x.pdf", []) == kind
+
+
+def test_us_confirmation_becomes_trades_and_ledger_checks_them(con):
+    from finboard.store import inbox
+    con.executemany("INSERT INTO fx VALUES(?,?,?)", [("USDINR", "2026-02-01", 80.0), ("USDINR", "2026-03-04", 80.0)])
+    meta = {"sender": "jane@example.com", "subject": "Trade confirmation Vested", "received": "2026-03-05T10:00:00"}
+    with pipeline.transaction(con):
+        assert inbox.statement(con, DW_CONFIRM, meta, "confirm.pdf") == {"trades": 2, "date": "2026-03-04"}
+    pipeline.resolve(con)
+    rows = con.execute("SELECT instrument, type, units, amount_p, platform FROM v_trades ORDER BY instrument").fetchall()
+    assert [tuple(r) for r in rows] == [("QRST", "Sell", 1.5, 476000, "Vested"), ("WXYZ", "Buy", 3.25, 2621040, "Vested")]
+    with pipeline.transaction(con):
+        res = inbox.statement(con, DW_LEDGER, {"subject": "Vested transaction statement"}, "ledger.pdf")
+    assert res["ledger_rows"] == 6 and res["cash"] == 61.71
+    assert res["totals"]["DIV"] == 1.2 and res["totals"]["CSR"] == 378.94
+    # the March buy and sell match the confirmation (the sell's UTC date is the same day); February's buy has none
+    assert res["trades_without_confirmation"] == ["2026-02-10 buy USD 50.00"]
+
+
+def test_vested_broker_name_not_from_rsu_wording():
+    from finboard.core.parsers import broker_name
+    assert broker_name("Trade confirmation Vested") == "Vested"
+    assert broker_name("no-reply@alerts.vestedfinance.com") == "Vested"
+    assert broker_name("Transaction VF Securities Confirmation") == "Vested"
+    assert broker_name("Your restricted stock units have vested", "10 shares vested today") is None

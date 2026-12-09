@@ -26,6 +26,12 @@ def statement(con, text, meta, fname):
     sp = statements.stock_plan(text)
     if sp is not None:
         return stock_plan_statement(con, sp, meta, fname, text)
+    us = statements.us_trade_confirmation(text)
+    if us is not None:
+        return us_trades(con, us, meta, fname, text)
+    led = statements.us_broker_ledger(text)
+    if led is not None:
+        return us_ledger(con, led)
     sb = statements.summary_balances(parsers.detect_bank(snd, sub, text[:1500]) or "Bank", text)
     for b in sb:                     # a statement (or relationship summary) that states each account's closing balance
         documents.save(con, "bank_balance", f"{fname}:{b['account']}", b, b["ts"][:10], b["ts"][:10], account=b["account"], meta=m,
@@ -36,9 +42,6 @@ def statement(con, text, meta, fname):
         return {"skipped": "relationship summary"}
     if statements.NOT_NEEDED.search(sub) or statements.NOT_NEEDED.search(text[:3000]):
         return {"skipped": "no ledger data (margin/retention/weekly broker statement or receipt)"}
-    us = statements.us_trade_confirmation(text)
-    if us is not None:
-        return us_trades(con, us, meta, fname)
     dp = statements.dp_holdings(text)
     if dp is not None:
         return dp_statement(con, dp, meta, fname)
@@ -110,13 +113,13 @@ def dp_statement(con, dp, meta, fname):
     return {"holdings": len(rows)}
 
 
-def us_trades(con, fills, meta, fname):
+def us_trades(con, fills, meta, fname, text=""):
     """A US broker's trade confirmation: fills summed per (symbol, day, side), cost including commission, in rupees at
     that day's exchange rate. An exchange-kind document: it confirms or adds, never removes."""
     from collections import defaultdict
     from ..core.parsers import broker_name
     from .store import fx_rate
-    broker = broker_name(*((meta or {}).get(k) or "" for k in ("sender", "subject", "body")))
+    broker = broker_name(*((meta or {}).get(k) or "" for k in ("sender", "subject", "body"))) or broker_name(text[:3000])
     groups = defaultdict(lambda: [0.0, 0.0, None])
     for f in fills:
         g = groups[(f["symbol"], f["date"], f["side"])]
@@ -133,6 +136,31 @@ def us_trades(con, fills, meta, fname):
     days = sorted(r["date"] for r in rows)
     save_trades(con, fname, "exchange", rows, days[0], days[-1], platform=broker, file_name=fname, investor=doc_investor(meta))
     return {"trades": len(rows), "date": days[-1]}
+
+
+def us_ledger(con, led):
+    """A US broker's cash ledger (deposits, buys, sells, dividends, interest, fees; amounts without share counts). It
+    creates no trades: each day's buys and sells are checked against the trade confirmations already stored, and the
+    days with no matching confirmation are reported, so the missing confirmations can be fetched."""
+    from collections import defaultdict
+    confirmed = defaultdict(float)
+    for (payload,) in con.execute("SELECT payload FROM document WHERE kind='exchange'"):
+        for r in json.loads(payload).get("rows", []):
+            if r.get("currency") == led["currency"] and r.get("currency_amount") is not None:
+                confirmed[(r["date"], r["side"])] += r["currency_amount"]
+    stated = defaultdict(float)
+    totals = defaultdict(float)
+    for r in led["rows"]:
+        totals[r["type"]] += r["amount"]
+        side = {"SPUR": "buy", "SSAL": "sell"}.get(r["type"])
+        if side:
+            stated[(r["ts"][:10], side)] += r["amount"]
+    def matched(d, side, amt):                 # the ledger's UTC date can run a day past the US trade date
+        prev = (dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat()
+        return any(abs(confirmed.get((x, side), 0.0) - amt) <= 0.02 for x in (d, prev))
+    unconfirmed = sorted(f"{d} {side} {led['currency']} {amt:.2f}" for (d, side), amt in stated.items() if not matched(d, side, amt))
+    return {"ledger_rows": len(led["rows"]), "totals": {k: round(v, 2) for k, v in sorted(totals.items())},
+            "cash": led["balance"], "as_of": led["as_of"], "trades_without_confirmation": unconfirmed}
 
 
 def nse_trades(con, text, meta, fname):

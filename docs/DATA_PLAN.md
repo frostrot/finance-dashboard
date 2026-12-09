@@ -280,7 +280,8 @@ one-day jump).
 5. Goals (house, education, retirement): worth a configuration section and a page?
 
 ## 11. Pending data gaps (after the seed sheet was removed, 2026-12-09)
-1. AMZN 2.53 shares (INDmoney): no statement yet. The user will have the app send one.
+1. ~~AMZN 2.53 shares (INDmoney): no statement yet.~~ Resolved 2026-12-10: held on Vested, not INDmoney. Vested's mailed
+   DriveWealth trade confirmation gives 2.527535 units; its cash ledger (account statement) is read and checks the buy.
 2. QCOM: save the E*TRADE 2025 orders page. Dividends are untracked; they may sit in a separate brokerage
    account, whose statement would need its own parser.
 3. GROWW 1600 shares (pre-IPO) and OYO 3979 shares (unlisted): origin and cost are unknown. Ask the user.
