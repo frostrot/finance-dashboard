@@ -579,6 +579,16 @@ def api_review():
     return respond("Review", {"period": per.to_json(), **summary.uncategorised(c.rows(per.start, per.end), arg_int("top", 25, 1, 200))})
 
 
+def private_words():
+    """Names in config.json (self patterns, payee rules, investors) that the masked views of messages hide."""
+    from ..core.config import load_config
+    from ..core.redact import config_words
+    try:
+        return config_words(load_config())
+    except (SystemExit, OSError, ValueError):
+        return set()
+
+
 @app.get("/api/system")
 def api_system():
     """Data health: jobs, unparsed, sender coverage, documents, link coverage, kind violations, reconciliation,
@@ -587,7 +597,7 @@ def api_system():
     span = store.txn_span(c.con)
     keys = month_keys(add_months(c.t.replace(day=1), -23), c.t)
     status = cashflow.completeness(c.con, keys, c.t, c.fam)
-    return respond("System", {**store.health(c.con), "reconciliation": store.reconciliation(c.con),
+    return respond("System", {**store.health(c.con, private_words()), "reconciliation": store.reconciliation(c.con),
                               "verify": store.read_state_json(c.con, "verify"),
                               "months": [{"month": k, **status[k]} for k in keys],
                               "feeds": store.feed_state(c.con), "latest_price_date": store.latest_price_date(c.con),

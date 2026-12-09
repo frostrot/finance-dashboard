@@ -12,6 +12,7 @@ Identity: instruments are keyed by `instrument_key` (names are display labels an
 """
 import datetime as dt
 import json
+import re
 
 LEDGER_COLS = ("id", "uid", "ts", "date", "month", "account_id", "account_key", "account", "account_type", "owner",
                "included", "institution", "direction", "amount_p", "currency", "amount_orig", "kind", "category_id",
@@ -40,7 +41,7 @@ REQUIRED = {
     "v_provenance": ("entity", "entity_id", "entity_uid", "role", "source_kind", "channel", "received", "sender", "subject",
                      "file_name"),
     "v_jobs": ("job", "last_run", "last_ok", "failures_24h"),
-    "v_unparsed": ("received", "sender", "subject", "snippet", "reason"),
+    "v_unparsed": ("received", "sender", "subject", "snippet", "reason", "channel", "body"),
     "v_sender_coverage": ("channel", "sender", "messages", "produced", "not_understood"),
     "v_documents": ("kind", "date_from", "date_to", "docs", "rows"),
     "snapshot": ("date", "json"),
@@ -334,9 +335,46 @@ def provenance(con, entity, entity_id):
                          WHERE entity=? AND entity_id=? ORDER BY role, received""", (entity, entity_id))
 
 
-def health(con):
+def _sender(sender, channel):
+    """A sender for display: an address as its domain only (a person may forward mail), anything else masked."""
+    from ..core.redact import mask
+    s = (sender or "").strip()
+    m = re.search(r"@([A-Za-z0-9.-]+)", s)
+    if m and m.group(1).lower().endswith(".sms"):                     # an SMS header (sources/sms.py): "JD-BANK"
+        return mask(m.group(1)[:-4].upper())
+    return f"@{m.group(1).lower()}" if m else mask(s)
+
+
+def unparsed_formats(con, private=(), limit=100):
+    """Messages no parser understood, grouped by sender and masked format: one row per distinct wording, with a
+    masked sample. Personal details never leave this function unmasked (core/redact.py)."""
+    from ..core.redact import mask, readable, template
+    groups = {}
+    for r in con.execute("SELECT received, sender, subject, body, reason, channel FROM v_unparsed ORDER BY received DESC"):
+        sender = _sender(r["sender"], r["channel"])
+        subject = mask(r["subject"], private) if r["channel"] != "sms" else ""
+        text = readable(r["body"])
+        key = (r["channel"], sender, template(subject, private), template(text[:400], private)[:160])
+        g = groups.get(key)
+        if g is None:
+            groups[key] = g = {"channel": r["channel"], "sender": sender, "subject": subject, "reason": r["reason"],
+                               "sample": mask(text[:1200], private), "count": 0, "first": r["received"],
+                               "last": r["received"]}
+        g["count"] += 1
+        g["first"] = min(g["first"] or "", r["received"] or "") or None
+    return sorted(groups.values(), key=lambda g: (-g["count"], g["last"] or ""))[:limit]
+
+
+def health(con, private=()):
+    """Data health. Unrecognised messages are returned masked (core/redact.py), with `private` = config_words()."""
+    from ..core.redact import mask
+    unparsed = _rows(con, "SELECT received, sender, subject, snippet, reason, channel FROM v_unparsed ORDER BY received DESC LIMIT 200")
+    for r in unparsed:
+        r.update(sender=_sender(r["sender"], r["channel"]), subject=mask(r["subject"], private),
+                 snippet=mask(r["snippet"], private))
     return {"jobs": _rows(con, "SELECT * FROM v_jobs ORDER BY job"),
-            "unparsed": _rows(con, "SELECT received, sender, subject, snippet, reason FROM v_unparsed ORDER BY received DESC LIMIT 200"),
+            "unparsed": unparsed,
+            "unparsed_formats": unparsed_formats(con, private),
             "unparsed_count": con.execute("SELECT COUNT(*) FROM v_unparsed").fetchone()[0],
             "coverage": _rows(con, "SELECT * FROM v_sender_coverage ORDER BY not_understood DESC, messages DESC LIMIT 200"),
             "documents": _rows(con, "SELECT * FROM v_documents ORDER BY date_to DESC LIMIT 200"),

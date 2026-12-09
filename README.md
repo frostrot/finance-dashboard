@@ -155,6 +155,7 @@ Use your **PAN in capitals** as the password wherever a form asks you to set one
 | 7 | **NPS** (if you have NPS) | NPS contributions and value | Nothing to do: the CRA's SMS report each contribution and a quarterly investment value. *Optional:* drop the CRA transaction statement into `~/Downloads` for units per scheme. |
 | 8 | *Optional:* broker tradebook CSV | Exact fills between statements | e.g. Zerodha Console → Reports → Tradebook → CSV into `~/Downloads`. |
 
+Per-source detail (what to request, password rules, what only you can do): [docs/ONBOARDING.md](docs/ONBOARDING.md).
 Documents downloaded to `~/Downloads` (or `watch_folders`) are recognised by content within 5 minutes; file names
 don't matter and nothing needs renaming. *Verify:* **Data health → Authoritative documents** lists each statement with
 the date range it governs, and **Holdings reconciliation** shows ✓ for every holding.
