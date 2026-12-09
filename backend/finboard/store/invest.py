@@ -9,7 +9,7 @@ message, a document or a bank transaction; there is no hand-kept trade log.
   -- cash classification runs here (cash.classify needs these trades) --
   5. SIP inference from bank debits, 6. EPF, 7. confirmed balances (config, and balances statements state),
   8. bank-only investments (config), 9. PPF deposits from bank debits
-  10. platform from evidence: depository statement, then config platforms; otherwise unknown (never a default)
+  10. platform from evidence: the trade's document, then the depository statement; otherwise unknown (never config)
 
 Every trade carries trade_source rows (which document line / message / evidence / txn made or changed it)."""
 import datetime as dt
@@ -729,9 +729,6 @@ def epf(con):
 
 
 # ---------------------------------------------------------------- 7. confirmed balances (config and statements)
-def _effective_platform(c):
-    plat_cfg = c.get("platforms", {})
-    return lambda name, cls, acct: acct or plat_cfg.get(name)
 
 
 def stated_balances(con):
@@ -753,13 +750,12 @@ def confirmed_balances(con):
     and the balances statements state (stated_balances). The platform's ledger is reconciled to the fact with one
     labelled adjustment per instrument."""
     c = E.cfg()
-    eff = _effective_platform(c)
     out = []
     for fact in c.get("confirmed_balances", []) + stated_balances(con):
         plat, as_of = fact["platform"], fact["as_of"]
         rows = con.execute("""SELECT t.instrument_id, i.name, i.asset_class, t.type, t.units, a.name acct FROM trade t
                               JOIN instrument i ON i.id=t.instrument_id LEFT JOIN account a ON a.id=t.account_id WHERE t.date<=? ORDER BY t.id""", (as_of,)).fetchall()
-        rows = [r for r in rows if eff(r["name"], r["asset_class"], r["acct"]) == plat]
+        rows = [r for r in rows if r["acct"] == plat]
         names = sorted({r["name"] for r in rows}) if fact.get("asset", "*") == "*" else [fact["asset"]]
         for n in names:
             h = sum(-r["units"] if r["type"] == "Sell" else (0 if r["type"] == "Interest" else r["units"]) for r in rows if r["name"] == n)
@@ -806,6 +802,9 @@ def ppf_deposits(con):
     balance on its date; portfolio adds deposits after it). Created from the txn, at cost."""
     iid = None
     n = 0
+    r = con.execute("""SELECT platform FROM document WHERE kind='ppf_statement' AND coalesce(platform,'')<>''
+                       ORDER BY date_to DESC, id DESC LIMIT 1""").fetchone()
+    plat = r[0] if r else None            # the bank whose statement shows the account; otherwise unknown
     for t in con.execute("SELECT * FROM txn WHERE direction='debit' ORDER BY ts, id").fetchall():
         if not (PPF_REF.search(t["merchant_raw"] or "") or PPF_REF.search(t["description"] or "")):
             continue
@@ -815,8 +814,11 @@ def ppf_deposits(con):
         if con.execute("SELECT 1 FROM trade WHERE instrument_id=? AND date=? AND amount_p=? AND type='Buy'",
                        (iid, t["ts"][:10], t["amount_p"])).fetchone():
             continue
-        add(con, iid, t["ts"][:10], "Buy", 1.0, t["amount_p"] / 100, t["amount_p"], "bank_rule", None, txn_id=t["id"])
+        add(con, iid, t["ts"][:10], "Buy", 1.0, t["amount_p"] / 100, t["amount_p"], "bank_rule", plat, txn_id=t["id"])
         n += 1
+    if plat and iid is not None:          # deposits stored before a statement named the bank take it now
+        con.execute("UPDATE trade SET account_id=? WHERE instrument_id=? AND origin='bank_rule' AND account_id IS NULL",
+                    (E.platform_account(con, plat, "PPF"), iid))
     return n
 
 
@@ -827,12 +829,10 @@ def platform_evidence(con):
       2. the depository statement: an instrument held at exactly one depository participant takes that broker; one
          held at several is allocated per broker by the statement's units (platform_allocation, used by v_holdings); a listed share with no statement row
          (bought after the latest one) takes the broker when every depository statement names exactly one demat
-      3. config.json "platforms": {instrument name: platform}, the person's own statement
-      4. otherwise unknown (account NULL; the API shows "Unknown")"""
-    c = E.cfg()
-    plat_cfg = {k: v for k, v in (c.get("platforms") or {}).items() if not k.startswith("_")}
+      3. otherwise unknown (account NULL; the API shows "Unknown"), filled in by a later statement on a re-run.
+    Config never names a platform: a guess there outranked the documents and showed holdings at the wrong broker."""
     stats = {"document": con.execute("SELECT COUNT(*) FROM trade WHERE account_id IS NOT NULL").fetchone()[0],
-             "depository": 0, "depository_split": 0, "config": 0, "unknown": 0}
+             "depository": 0, "depository_split": 0, "unknown": 0}
     con.execute("DELETE FROM platform_allocation")
     brokers = {}
     for r in con.execute("""SELECT instrument_id, account_id, as_of, SUM(units) units FROM holding_snapshot
@@ -875,9 +875,6 @@ def platform_evidence(con):
             # broker, a share bought after the latest statement is held there too
             con.execute("UPDATE trade SET account_id=? WHERE id=?", (demat[0], r["id"]))
             stats["depository_only_demat"] += 1
-        elif plat_cfg.get(r["name"]):
-            con.execute("UPDATE trade SET account_id=? WHERE id=?", (E.platform_account(con, plat_cfg[r["name"]], r["asset_class"]), r["id"]))
-            stats["config"] += 1
         else:
             stats["unknown"] += 1
     return stats

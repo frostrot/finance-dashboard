@@ -54,7 +54,9 @@ def statement(con, text, meta, fname):
     if re.search(r"current value of investment in your Public Provident Fund", text):
         v = statements.ppf(text)
         if v:
-            documents.save(con, "ppf_statement", f"{fname}:ppf_statement", v, v["date"], v["date"], meta=m, file_name=fname)
+            # the bank that sends the statement keeps the account: that is the PPF's platform (none detected: unknown)
+            documents.save(con, "ppf_statement", f"{fname}:ppf_statement", v, v["date"], v["date"], meta=m, file_name=fname,
+                           platform=parsers.detect_bank(snd, sub, text[:1500]))
         return v
     if re.search(r"PRAN|Pension Management", text) and "Total Units" in text:
         v = statements.nps(text)

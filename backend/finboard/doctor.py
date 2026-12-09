@@ -24,6 +24,7 @@ SERVICES = ("com.finboard.server", "com.finboard.tick", "com.finboard.watch", "c
 PY_DEPS = ("flask", "requests", "openpyxl", "pdfplumber", "casparser", "pydantic")
 # config keys that older versions used and that now do harm or nothing
 RETIRED_KEYS = {"default_platform": "platforms come from statements now; a default fills in wrong brokers",
+                "platforms": "ignored: where a holding is kept comes from its documents (unknown until one says)",
                 "importer": "the seed spreadsheet importer was removed"}
 MIN_NODE = (20, 19)      # Vite 7
 IS_MAC = sys.platform == "darwin"

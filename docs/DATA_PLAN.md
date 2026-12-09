@@ -30,7 +30,7 @@ Configuration analytics reads (config.json; all optional, defaults in `analytics
 `liquid_name_pattern`, `liquid_classes`, `emergency_fund_months` (6), `burn_months` (6), `rebalance_band` (0.05),
 `card_due_days` (20; used only when a statement has no due date), `card_limits` (account key → limit, when
 statements omit it), `closed_accounts` (account keys), `recurring_exclude_categories`, plus `target_allocation`,
-`monthly_budget`, `epf_rate`, `ppf_rate`, `platforms`, `default_platform`.
+`monthly_budget`, `epf_rate`, `ppf_rate` (`platforms` and `default_platform` are retired: platforms come from documents).
 
 ## 2. Research: what a great dashboard shows an Indian investor
 
@@ -70,7 +70,7 @@ gigurra.github.io/subscription-detector/algorithm.
 | Card statements | 176 statement summaries with total due only (v2 had no due date, minimum due or limit) | v3 `card_cycle` carries them; until parsers fill them, due dates are estimated and labelled |
 | Bank balances | anchors exist for 1 of 3 bank accounts | cash for the other accounts is unknown, not zero; reported as such |
 | Investments | 772 trades since 2020 across 9 asset classes; 262 SIP instalments across 12 funds | SIP discipline and XIRR are well supported |
-| Trade platform | 69 % of v2 trade rows had no platform | v3 platform accounts + depository attribution; config `platforms` fills the rest |
+| Trade platform | 69 % of v2 trade rows had no platform | v3 platform accounts + depository attribution; the rest stays unknown until a document names it |
 | Trade provenance | v2 `source` strings grew on every resolve (a concatenation bug) | v3 provenance rows (`trade_source`) |
 | Prices | 74 instruments, daily | history valuation is exact on dates with prices |
 | Snapshots | only days since snapshots began | cash history before that is unknown; `networth_daily.cash_p` is NULL there |

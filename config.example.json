@@ -40,9 +40,6 @@
   "manual_prices": {
     "_comment": "INR per unit for assets with no public price feed (pre-IPO / unlisted shares)"
   },
-  "platforms": {
-    "_comment": "asset -> app/broker that holds it (statements fill most of this automatically)"
-  },
   "ppf_rate": 0.071,
   "epf_rate": 0.0825,
   "gold_grams_per_unit": 1,

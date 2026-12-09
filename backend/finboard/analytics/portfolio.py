@@ -262,12 +262,10 @@ def platform_of(plat, asset):
 
 
 def platforms_for(con, trades, c):
-    """instrument key -> (platform label, platform key). Config `platforms` (keyed by instrument key or display name)
-    beats the depository statement, which beats the account of the instrument's latest trade."""
+    """instrument key -> (platform label, platform key), from evidence only: the depository statement beats the account
+    of the instrument's latest trade (set from its document or message). No evidence: absent (shown as Unknown)."""
     out = {}
-    by_name = {}
     for t in trades:
-        by_name[t["name"]] = t["asset"]
         if t.get("platform"):
             out[t["asset"]] = (t["platform"], t.get("platform_key"))
     keys = {t["platform"].lower(): t["platform_key"] for t in trades if t.get("platform") and t.get("platform_key")}
@@ -278,9 +276,6 @@ def platforms_for(con, trades, c):
         if r.get("platform"):
             pl = MF_PLATFORM.get(r["platform"], r["platform"]) if r["instrument_key"] in mf else r["platform"]
             out[r["instrument_key"]] = (pl, key_of(pl))       # a broker's MF product keeps its own name (Coin)
-    for k, v in c.get("platforms", {}).items():
-        if not k.startswith("_"):
-            out[by_name.get(k, k)] = (v, key_of(v))
     return out
 
 
