@@ -37,6 +37,8 @@ Key commands:
   The pre-commit hook enforces this; don't bypass it with `--no-verify`.
 - Never ask a user to paste secrets into chat; use the Keychain commands in README step 3.
 - Gmail access is read and label only. Never delete or send mail.
+- **Never push to or merge into `main`.** Push a branch and open a pull request; only the repo owner merges. Don't
+  bypass the pre-push guard (`FINBOARD_ALLOW_MAIN_PUSH`, `--no-verify`, `core.hooksPath`).
 - The SMS reader needs Full Disk Access for the venv Python. Your own shell usually lacks it, so test SMS changes
   through the launchd job (`launchctl kickstart -k gui/$(id -u)/com.finboard.tick`) or with synthetic tests.
 

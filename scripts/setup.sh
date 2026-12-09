@@ -52,6 +52,8 @@ PY
 if [ -d .git ]; then
   printf '#!/bin/sh\nexec "$(git rev-parse --show-toplevel)/scripts/check-private-data.sh" --staged\n' > .git/hooks/pre-commit
   chmod +x .git/hooks/pre-commit
+  printf '#!/bin/sh\nexec "$(git rev-parse --show-toplevel)/scripts/guard-main-push.sh" "$@"\n' > .git/hooks/pre-push
+  chmod +x .git/hooks/pre-push
 fi
 [ -n "${FINBOARD_SKIP_DOCTOR-}" ] || { echo; .venv/bin/python -m finboard doctor || true; }   # install.sh runs it last
 echo
