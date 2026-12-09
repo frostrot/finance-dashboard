@@ -412,3 +412,59 @@ def test_pdf_attachment_without_extension_is_kept():
     m.add_attachment(b"%PDF-1.4 synthetic", maintype="application", subtype="octet-stream", filename="Daily_Trade_Conf_2026-11-17")
     _, pdfs = _body(m)
     assert [fn for fn, _ in pdfs] == ["Daily_Trade_Conf_2026-11-17.pdf"]
+
+
+# ---------------------------------------------------------------- card messages that move no money / restate the bill
+@pytest.mark.parametrize("sender,subject,text", [
+    ("noreply@idfcfirstbank.com", "", "Dear Customer, Txn of INR 9000.00 has been successfully converted to EMIs on your "
+     "IDFC FIRST Bank Credit Card ending with XX1234 at 15.0% p.a. for 3 months."),
+    ("alwaysyoufirst@emailers.idfcfirst.bank.in", "EMI conversion successful on your Example Credit Card XX1234",
+     "Dear Cardmember, EMI conversion successful on your Example Credit Card XX1234. Transaction Amount: INR 9,000.00 "
+     "Merchant: SHOP NAME Tenure: 3 months EMI Amount: INR 3,050.00"),
+    ("alerts@icicibank.com", "", "Dear Customer, your transaction of Rs 20,000.00 using ICICI Bank Credit Card XX5678 has been "
+     "converted into EMI on 07-07-26."),
+    ("alerts@hdfcbank.net", "", "EMI Foreclosed! EMI of Rs.9000.00 on your HDFC Bank Credit Card ending XX1234 is foreclosed."),
+    ("noreply@idfcfirstbank.com", "", "SR#1000000001 for charge reversal of Rs.500.00 on IDFC FIRST Bank Credit Card ending xx1234 "
+     "is raised as a one-time goodwill gesture. You'll get an update in 7 working days."),
+])
+def test_emi_conversion_and_reversal_requests_move_no_money(sender, subject, text):
+    """An EMI conversion restates a purchase already booked; a reversal request is a promise. Neither is a card row."""
+    assert parse_alert(sender, subject, text, NOW) == [{"kind": "noise"}]
+
+
+def test_spend_alert_offering_emi_is_still_a_spend():
+    r = parse_alert("alerts@icicibank.com", "", "Rs 5,000.00 spent on ICICI Bank Card XX5678 on 10-Jan-26 at SHOP NAME. "
+                    "Avl Lmt: Rs 1,50,000.00. To convert this txn to EMI give a missed call. Know more about EMI conversion", NOW)[0]
+    assert (r["kind"], r["direction"], r["amount"]) == ("txn", "debit", 5000.00)
+
+
+def test_merchant_refund_credited_to_card_is_a_refund_with_the_revised_due():
+    r = parse_alert("alerts@icicibank.com", "", "EXAMPLE TRAVEL WEB refund of Rs 4,100.00 credited to ICICI Bank Credit Card "
+                    "XX5678 on 12-JAN-26. Revised total due Rs 0, minimum due Rs .00", NOW)
+    assert (r[0]["kind"], r[0]["direction"], r[0]["amount"], r[0]["merchant"]) == ("txn", "credit", 4100.00, "EXAMPLE TRAVEL WEB")
+    assert parsers_categorize_kind(r[0]) == "refund"
+    assert {k: r[1][k] for k in ("kind", "last4", "amount", "notice", "revised")} == \
+        {"kind": "card_statement", "last4": "5678", "amount": 0.0, "notice": "reminder", "revised": True}
+
+
+def parsers_categorize_kind(rec):
+    return categorize(rec["direction"], rec["merchant"], rec["core"], [], [], account_type="card")[0]
+
+
+@pytest.mark.parametrize("sender,text,amount,due", [
+    ("noreply@idfcfirstbank.com", "Minimum amount due was paid for the November statement on your Example Credit Card XX1234."
+     "Remaining Amount of INR 1500.5 is due by 04/02/2026. Available Limit: INR 1,00,000.00", 1500.5, "2026-02-04"),
+    ("alerts@axisbank.com", "Payment received on your Axis Bank Credit Card XX4321. Balance amount due Rs. 1,250.00 by 20-01-2026.",
+     1250.0, "2026-01-20"),
+])
+def test_card_restating_the_bill_is_a_revised_notice(sender, text, amount, due):
+    out = parse_alert(sender, "", text, NOW)
+    r = [x for x in out if x["kind"] == "card_statement"][0]
+    assert (r["amount"], r["revised"], r["notice"], r["due_date"]) == (amount, True, "reminder", due)
+    assert all(x["kind"] == "card_statement" for x in out)     # neither message states the payment's amount
+
+
+def test_payment_alert_with_the_revised_due_keeps_the_payment():
+    out = parse_alert("alerts@hdfcbank.net", "", "Payment of Rs 4,000.00 has been received on your HDFC Bank Credit Card XX1234 "
+                      "on 12-01-2026. Remaining amount due Rs 1,000.00", NOW)
+    assert [(x["kind"], x.get("direction"), x["amount"]) for x in out] == [("txn", "credit", 4000.0), ("card_statement", None, 1000.0)]

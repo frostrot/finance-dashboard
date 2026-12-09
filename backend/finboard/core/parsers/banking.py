@@ -107,6 +107,10 @@ _CARD_PAY = [
     r"Payment of (?:Rs\.?|INR) ?(?P<amt>[\d,.]+) (?:was |has been )?received (?:on|towards) your .*?Card (?:ending (?:with )?|no\.? )?XX(?P<l4>\d{4})(?: (?:through [\w ]+ )?on (?P<d>[\w ,-]+?\d{2,4}))?",
     r"(?:payment|amount) of (?:Rs\.?|INR) ?(?P<amt>[\d,.]+) .*?credited to your .*?Card (?:ending|no\.?|XX) ?XX?(?P<l4>\d{4})",
 ]
+# "EXAMPLE TRAVEL WEB refund of Rs 4,100.00 credited to ICICI Bank Credit Card XX1234 on 24-NOV-26": a merchant refund,
+# not a bill payment, although it is "credited to" the card
+_CARD_REFUND_CREDITED = (r"(?:(?P<m>[A-Za-z][\w &.*'-]{1,40}?) )?refund of (?:INR|Rs\.?|₹) ?(?P<amt>[\d,]+(?:\.\d+)?) (?:has been |is )?"
+                         r"credited to .*?Card (?:no\.? |ending (?:with )?)?(?:XX|x+|\*+)(?P<l4>\d{4})")
 _CARD_REFUND = r"(?:refund|reversal|credit|transaction) of ?(?:INR|Rs\.?) ?(?P<amt>[\d,.]+) (?:on your |.*?)Card (?:ending (?:with )?|no\.? )XX(?P<l4>\d{4})(?=.*(?:reversed|refund|credited))"
 
 
@@ -122,6 +126,11 @@ def card_alert(bank, subject, text, received):
             return [{"kind": "txn", "ts": dt.datetime.combine(when, t).isoformat(), "account": f"{bank} CC xx{g['l4']}",
                      "account_type": "card", "direction": "debit", "amount": money(g["amt"]), "currency": cur_code(g["cur"]),
                      "merchant": g["m"].strip()[:60], "core": m.group(0), "raw": text[:700]}]
+    m = re.search(_CARD_REFUND_CREDITED, text, re.I)
+    if m:
+        return [{"kind": "txn", "ts": received.isoformat(), "account": f"{bank} CC xx{m.group('l4')}", "account_type": "card",
+                 "direction": "credit", "amount": money(m.group("amt")), "currency": "INR",
+                 "merchant": (m.group("m") or "Refund").strip()[:60], "core": "refund", "raw": text[:700]}]
     for p in _CARD_PAY:
         m = re.search(p, text, re.I)
         if m:
@@ -325,12 +334,41 @@ def alert_digest(bank, text):
     return out
 
 
+# Messages about card money that move none themselves (any issuer):
+#   EMI conversion / foreclosure restates a purchase already booked ("Txn of INR 9,000.00 has been converted to EMIs",
+#   "EMI conversion successful ... Transaction Amount: INR 9,000.00", "EMI of Rs.9000.00 ... is foreclosed");
+#   a service request for a reversal is a promise, not a credit ("SR#123 for charge reversal of Rs.500.00 ... is raised").
+_NO_MONEY = re.compile(r"converted (?:in)?to EMIs?\b|EMI conversion (?:is |was |has been )?successful|EMI (?:has been |is )?foreclosed|"
+                       r"\bEMI Foreclosed\b|\b(?:SR|service request)\s?(?:#|no\.?)?\s?\d+\b.{0,120}?\bis raised\b", re.I)
+# The card's own figure for what is still owed on an issued bill, after a payment, refund or EMI change:
+#   "Remaining Amount of INR 1500.5 is due by 04/12/2026" (IDFC), "Revised total due Rs 0, minimum due Rs .00" (ICICI)
+_REVISED_DUE = re.compile(r"(?:Remaining|Revised|Balance) (?:total )?(?:Amount |Amt\.? )?(?:due|payable|outstanding)?\s*(?:of|is|:)?\s*"
+                          r"(?:INR|Rs\.?|₹)\s?" + NUM + r"(?:\s+is)?(?:\s+(?:due|payable))?(?:\s+(?:by|on)\s+(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}))?", re.I)
+
+
+def revised_due(bank, text, received):
+    """A card notice that restates the amount still due on the current bill ('reminder' with `revised`): billed dues
+    are then that figure minus what reached the card after it, rather than the printed total."""
+    m = _REVISED_DUE.search(text)
+    card = re.search(r"Card (?:no\.? |ending (?:with |in )?)?(?:XX|x{2,}|\*+)\s?(\d{4})\b", text, re.I)
+    if not (m and card and re.search(r"due|payable|outstanding", m.group(0), re.I)):
+        return []
+    due = parse_date(m.group(2), received.date(), 60) if m.group(2) else None
+    return [{"kind": "card_statement", "bank": bank, "last4": card.group(1), "amount": money(m.group(1)), "ts": received.isoformat(),
+             "notice": "reminder", "revised": True, **({"due_date": due.isoformat()} if due else {})}]
+
+
 def parse_alert(sender, subject, body, received):
     from ..mailclass import sender_text                    # "alerts@xyzbank.com" -> "xyz bank": glued names still match
     bank = next((v for k, v in BANKS.items() if re.search(k, sender.lower()) or re.search(k, sender_text(sender))), None)
     if not bank:
         return card_bill_paid(sender, subject or "", flat(body), received) if subject else []
     text = flat(body)
+    if _NO_MONEY.search(f"{subject} {text}"):
+        return [{"kind": "noise"}]
+    rev = revised_due(bank, text, received)
+    if rev:                                           # may come with the credit that caused it (a refund, a payment)
+        return card_alert(bank, subject or "", text, received) + rev
     if not subject:                                   # SMS
         for p in _SMS_STATEMENT:
             m = re.search(p, text, re.I)

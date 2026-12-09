@@ -27,8 +27,12 @@ def _included(row, include_family):
 def accounts(con, today=None, settings=None, include_family=False):
     """Bank/wallet: latest balance anchor rolled forward with every ledger row since; `anchor.error` is how far the
     roll-forward missed the next anchor (alerts don't report every debit).
-    Card: latest statement cycle. billed = total due - card-side payments since the statement; unbilled = spend since
-    the statement - refunds since - payments beyond the bill; balance = billed + unbilled."""
+    Card: latest statement cycle. outstanding = total due + spend since the statement - every card-side credit since
+    (payments, refunds, reversals). Credits settle the bill first (as issuers apply them), so billed = total due - credits
+    since the statement; when the card has restated what is still due on the bill (cycle.revised_due_p: "Remaining
+    Amount of INR X is due"), billed = that figure - credits after it. unbilled = outstanding - billed. The restatement
+    only splits the outstanding: a gap between it and the credits seen is something the card booked without an alert
+    (an EMI conversion, a foreclosure), and the outstanding stays what the statement and the ledger show."""
     today = today or dt.date.today()
     out = []
     for b in store.balances_latest(con):
@@ -65,11 +69,15 @@ def accounts(con, today=None, settings=None, include_family=False):
             continue
         since = (cyc["statement_date"] or cyc["start_date"]) if cyc else (today - dt.timedelta(days=30)).isoformat()
         f = store.account_flow(con, aid, since + "T23:59:59")
-        due_p = cyc["total_due_p"] if cyc else 0
+        due_p = (cyc["total_due_p"] or 0) if cyc else 0
         paid_p = cyc["paid_p"] if cyc else f["payments_p"]
-        refunds_p = f["credit_p"] - f["payments_p"]
-        billed_p = max(0, due_p - paid_p)
-        unbilled_p = max(0, f["debit_p"] - refunds_p - max(0, f["payments_p"] - due_p))
+        outstanding_p = max(0, due_p + f["debit_p"] - f["credit_p"])
+        if cyc and cyc.get("revised_due_p") is not None and cyc.get("revised_at"):
+            billed_p = max(0, cyc["revised_due_p"] - store.account_flow(con, aid, cyc["revised_at"])["credit_p"])
+        else:
+            billed_p = max(0, due_p - f["credit_p"])
+        billed_p = min(billed_p, outstanding_p)
+        unbilled_p = outstanding_p - billed_p
         last = store.account_last_ts(con, aid)
         ts = max(x for x in (last, since) if x)
         days = (today - D(ts[:10])).days
