@@ -24,8 +24,8 @@ jobs:
         run: scripts/check-private-data.sh
       - name: Python lock matches pyproject.toml
         run: scripts/lock-deps.sh --check
-      - name: Setup (venv, backend, UI build with typecheck + tests, doctor)
-        run: scripts/setup.sh
+      - name: Install (prerequisites, setup.sh with UI build + tests, doctor; no launchd on CI)
+        run: scripts/install.sh --no-services
       - name: Backend tests
         run: .venv/bin/python -m pytest backend -q
       - name: Clean-install smoke test

@@ -53,10 +53,11 @@ if [ -d .git ]; then
   printf '#!/bin/sh\nexec "$(git rev-parse --show-toplevel)/scripts/check-private-data.sh" --staged\n' > .git/hooks/pre-commit
   chmod +x .git/hooks/pre-commit
 fi
+[ -n "${FINBOARD_SKIP_DOCTOR-}" ] || { echo; .venv/bin/python -m finboard doctor || true; }   # install.sh runs it last
 echo
-.venv/bin/python -m finboard doctor || true
-echo
-if [ $UI_OK = 1 ]; then
+if [ $UI_OK = 1 ] && [ -n "${FINBOARD_SKIP_DOCTOR-}" ]; then
+  echo "setup done"
+elif [ $UI_OK = 1 ]; then
   echo "setup done. Next: scripts/install-services.sh, then open http://127.0.0.1:8765 and follow the setup page."
 else
   echo "setup incomplete: the dashboard UI is not built (see the ERROR above). Fix it and re-run scripts/setup.sh."
