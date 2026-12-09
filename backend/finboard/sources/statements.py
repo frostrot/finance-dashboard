@@ -118,8 +118,32 @@ _US_SYMBOL = re.compile(r"^SYMBOL: ([A-Z][A-Z0-9.]{0,9})\s*$", re.M)
 _US_FILL = re.compile(r"^(buy|sell) ([\d.]+) ([A-Z]{3}) ([\d.]+) (-?[\d,.]+) (?:commission: )?(-?[\d,.]+) ([A-Z][a-z]{2} \d{1,2}, \d{4})", re.M)
 
 
+# DriveWealth's confirmation, which apps such as Vested pass on: one line per fill, then its money block ending in
+# "Net Amount $343.57" (principal plus commission and fees for a buy, minus them for a sell):
+# "ABCD EXAMPLE CORP COM C Buy 9:38:03 AM 2 171.784 4/9/2025 4/10/2025 Agency" (symbol, security, account type, action,
+# execution time, quantity, price, trade date, settle date, capacity)
+_DW_FILL = re.compile(r"^([A-Z][A-Z0-9.]{0,9}) .+? (Buy|Sell) \d{1,2}:\d\d:\d\d [AP]M ([\d.]+) ([\d.]+) (\d{1,2}/\d{1,2}/\d{4}) "
+                      r"\d{1,2}/\d{1,2}/\d{4}\b", re.M)
+_DW_NET = re.compile(r"Net Amount\s*\$\s*([\d,]+\.\d{2})")
+
+
+def _drivewealth_fills(text):
+    fills = list(_DW_FILL.finditer(text))
+    out = []
+    for i, f in enumerate(fills):
+        net = _DW_NET.search(text, f.end(), fills[i + 1].start() if i + 1 < len(fills) else len(text))
+        units, price = float(f.group(3)), float(f.group(4))
+        out.append({"symbol": f.group(1), "side": f.group(2).lower(), "units": units, "currency": "USD", "price": price,
+                    "amount": money(net.group(1)) if net else round(units * price, 2),
+                    "date": dt.datetime.strptime(f.group(5), "%m/%d/%Y").date().isoformat()})
+    return out
+
+
 def us_trade_confirmation(text):
-    """[{symbol, side, units, price, amount (net, incl. commission), currency, date}] or None if not such a confirmation."""
+    """[{symbol, side, units, price, amount (net, incl. commission), currency, date}] or None if not such a confirmation
+    (Alpaca's or DriveWealth's, the two clearing brokers behind Indian apps offering US stocks)."""
+    if re.search(r"DriveWealth", text) and re.search(r"Confirmation", text) and _DW_FILL.search(text):
+        return _drivewealth_fills(text)
     if not re.search(r"Alpaca", text) or not _US_SYMBOL.search(text):
         return None
     syms = list(_US_SYMBOL.finditer(text))
@@ -131,6 +155,35 @@ def us_trade_confirmation(text):
                         "price": float(f.group(4)), "amount": abs(money(f.group(6))),
                         "date": dt.datetime.strptime(f.group(7), "%b %d, %Y").date().isoformat()})
     return out
+
+
+# ---------------------------------------------------------------- US broker cash ledger (DriveWealth account statement)
+# "Date Time (in UTC) Type Amount Currency Account Balance Comment", then rows such as
+# "2025-04-09 01:38:03 PM SPUR 435.27 USD 0.00 Example Corp Market Buy". Types: CSR deposit, CSD withdrawal, SPUR buy,
+# SSAL sell, DIV/DIVM dividend, DIVTAX dividend tax, INT interest, FEE fees, JNLC bonus/journal, ... The ledger has amounts
+# but no share counts, so it never creates trades; its buys and sells are checked against the trade confirmations.
+_LEDGER_HEAD = re.compile(r"Date Time \(in UTC\)\s+Type\s+Amount\s+Currency\s+Account Balance", re.I)
+_LEDGER_ROW = re.compile(r"^(\d{4}-\d\d-\d\d) (\d{1,2}:\d\d:\d\d [AP]M) ([A-Z_]+) (-?[\d,]*\.?\d+) ([A-Z]{3}) (-?[\d,]*\.?\d+)(?: (.*))?$", re.M)
+_LEDGER_ACCT = re.compile(r"Account Number\s*:?\s*([A-Z0-9-]{6,})")
+
+
+def us_broker_ledger(text):
+    """-> {account, currency, rows: [{ts (UTC), type, amount, balance, comment}], balance, as_of} or None."""
+    if not _LEDGER_HEAD.search(text):
+        return None
+    rows = []
+    for r in _LEDGER_ROW.finditer(text):
+        ts = dt.datetime.strptime(f"{r.group(1)} {r.group(2)}", "%Y-%m-%d %I:%M:%S %p")
+        rows.append({"ts": ts.isoformat(), "type": r.group(3), "amount": money(r.group(4)), "currency": r.group(5),
+                     "balance": money(r.group(6)), "comment": (r.group(7) or "").strip()})
+    if not rows:
+        return None
+    # the closing balance is the latest row as printed (newest-first or oldest-first; rows of one second keep their order)
+    last = rows[0] if rows[0]["ts"] >= rows[-1]["ts"] else rows[-1]
+    rows.sort(key=lambda x: x["ts"])
+    acct = _LEDGER_ACCT.search(text)
+    return {"account": acct.group(1) if acct else None, "currency": last["currency"], "rows": rows,
+            "balance": last["balance"], "as_of": last["ts"][:10]}
 
 
 # ---------------------------------------------------------------- employee stock plan (RSU) account page
