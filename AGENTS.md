@@ -58,8 +58,8 @@ Open **http://127.0.0.1:8765**. On a fresh install it opens the setup page, whic
 
 | Step | What the person does | Needed? |
 |---|---|---|
-| Gmail | Create an app password at https://myaccount.google.com/apppasswords (needs 2-Step Verification on), paste it into the page with the address. The page tests the login, then stores it in the Keychain. Add more mailboxes (e.g. a family member whose investments count) the same way. | yes |
-| Identity | PAN, name as on statements, date of birth (PRAN optional). Used only to open password-protected statements; stored in the Keychain. | yes |
+| Gmail | Create an app password at https://myaccount.google.com/apppasswords (needs 2-Step Verification on), paste it into the page with the address. The page tests the login, then stores it in the Keychain (off macOS: the 0600 `.env`, see README step 3). Add more mailboxes (e.g. a family member whose investments count) the same way. | yes |
+| Identity | PAN, name as on statements, date of birth (PRAN optional). Used only to open password-protected statements; stored in the Keychain (off macOS: the 0600 `.env`). | yes |
 | SMS | On the iPhone: Settings → Messages → Text Message Forwarding → this Mac. On the Mac: System Settings → Privacy & Security → Full Disk Access → `+` → `Cmd-Shift-G` → paste the Python path from step 2. | optional, recommended |
 | Profile | How their name appears as a payee, employer (for salary), family accounts, FIRE target. | optional |
 | Statements | Request the CAS and e-statements listed on the page (one-time, see README step 7). | optional, recommended |

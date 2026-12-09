@@ -245,8 +245,9 @@ Works before any job has created the database. Writes use the same guard as ever
 | `POST /api/setup/statements` | `{key, requested}` | `SetupOk`: remembers that a statement was requested |
 | `POST /api/setup/sync` | `{}` | `SetupOk`: starts the first sync in the background (one at a time); progress in `GET /api/setup` |
 
-Secrets go to the Keychain through `security -i` with the command on stdin: never in process arguments, logs or
-responses. Presence checks never read a secret back. config.json writes are atomic with a backup. Invalid input is
+Secrets go through `core/secrets.py`: on macOS to the Keychain through `security -i` with the command on stdin
+(elsewhere to a 0600 `.env` file): never in process arguments, logs or
+responses. Presence checks never return a secret (the Keychain one never reads it). config.json writes are atomic with a backup. Invalid input is
 400, before any network or Keychain call.
 
 ## 4. Where the numbers come from

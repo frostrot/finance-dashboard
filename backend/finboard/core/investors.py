@@ -79,17 +79,17 @@ _PAN = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
 
 
 def of_pan(pan):
-    """A PAN printed in a document -> investor name, or None. Each investor's PAN is kept in Keychain (service
-    finboard-cas) as `id:<mailbox label>_pan` (or `id:<investor name, lower case>_pan`); the user's own is `pan`."""
+    """A PAN printed in a document -> investor name, or None. Each investor's PAN is kept in the secret store (core/secrets,
+    service finboard-cas) as `id:<mailbox label>_pan` (or `id:<investor name, lower case>_pan`); the user's own is `pan`."""
     if not pan:
         return None
-    from ..sources.gmail import secret
+    from . import secrets
     for b in _boxes():
         inv = (b.get("investor") or "").strip()
         if not inv:
             continue
         for key in sorted({f"id:{b.get('label') or inv.lower()}_pan", f"id:{inv.lower()}_pan"}):
-            v = secret("finboard-cas", key)
+            v = secrets.get(secrets.CAS, key)
             if v and v.strip().upper() == pan.upper():
                 return inv
     return None

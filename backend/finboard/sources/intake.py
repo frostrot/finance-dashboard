@@ -1,7 +1,7 @@
 """Automatic intake of documents you download, recognised by CONTENT (never by file name).
 
 Every tick: new/changed *.pdf, *.csv and *.xlsx files under the watch folders (config "watch_folders", default ~/Downloads,
-up to 3 levels deep) are opened with your Keychain-derived passwords and classified. Recognised financial documents
+up to 3 levels deep) are opened with your stored identifiers (core/secrets) and classified. Recognised financial documents
 are copied into data/inbox (originals are never moved or deleted) and processed by the normal pipeline.
 Unrecognised files are only remembered as "seen" so they are not re-read. Identical content is processed once,
 whatever the file is called or however many times it is downloaded.

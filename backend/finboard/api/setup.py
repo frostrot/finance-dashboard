@@ -3,16 +3,17 @@
 Endpoints (server.py; writes need the JSON + same-Origin guard):
   GET  /api/setup                 SetupState: steps, Gmail, identity (presence only), SMS access, profile, statements,
                                   first sync progress
-  POST /api/setup/gmail           {address, app_password, investor?, organize?}: IMAP login test (rate-limited), then Keychain +
+  POST /api/setup/gmail           {address, app_password, investor?, organize?}: IMAP login test (rate-limited), then secret store +
                                   config; investor = whose investments arrive in an extra mailbox (blank = yours)
-  POST /api/setup/identity        {pan?, name?, dob?, pran?}: validated, stored in the Keychain
+  POST /api/setup/identity        {pan?, name?, dob?, pran?}: validated, stored in the secret store
   POST /api/setup/sms/check       live re-check of the server process's access to the Messages database
   POST /api/setup/profile         {self_names?, employer?, family_accounts?, fire_monthly_income?}: config rules
   POST /api/setup/statements      {key, requested}: remember that a statement was requested
   POST /api/setup/sync            start the first sync in the background (it takes the job lock itself)
 
-Secrets: stored with `security -i`, the command written to its stdin, so they never appear in argv (ps), logs or
-responses. Presence is checked without -w (the secret is never read back). config.json writes are atomic with a
+Secrets: stored through core/secrets (macOS Keychain via `security -i` with the command on stdin, so they never appear
+in argv (ps); elsewhere a 0600 .env file), never in logs or responses. Presence is checked without reading the secret
+back from the Keychain. config.json writes are atomic with a
 backup (api/rules.write_config).
 """
 import datetime as dt
@@ -29,11 +30,10 @@ import time
 from collections import deque
 from pathlib import Path
 
-from ..core import config as core_config
+from ..core import config as core_config, secrets
 from .rules import write_config
 
-SECURITY = "/usr/bin/security"
-GMAIL_SERVICE, IDENTITY_SERVICE = "finboard-gmail", "finboard-cas"
+GMAIL_SERVICE, IDENTITY_SERVICE = secrets.GMAIL, secrets.CAS
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 LOGIN_TESTS, LOGIN_WINDOW_S = 5, 600
 
@@ -46,31 +46,17 @@ class RateLimited(SetupError):
     pass
 
 
-# ---------------------------------------------------------------- Keychain (replaceable in tests)
-def _q(s):
-    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+# ---------------------------------------------------------------- secret store (replaceable in tests)
+def secret_has(service, account):
+    """Presence only (core/secrets.has; accepts the pre-1.0 Keychain names, so an older install isn't asked again)."""
+    return secrets.has(service, account)
 
 
-def keychain_has(service, account):
-    """Presence only: no -w, so the secret is never read. Also accepts the pre-1.0 service names (finance-dashboard-*),
-    which the readers still fall back to (sources/gmail.secret), so an older install isn't told to re-enter them."""
-    for svc in (service, service.replace("finboard-", "finance-dashboard-", 1)):
-        r = subprocess.run([SECURITY, "find-generic-password", "-s", svc, "-a", account],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if r.returncode == 0:
-            return True
-    return False
-
-
-def keychain_store(service, account, secret):
-    """Store via `security -i` with the command on stdin: the secret is never an argument of any process."""
-    if any(c in str(secret) for c in "\r\n\0") or any(c in str(account) for c in "\r\n\0"):
-        raise SetupError("invalid characters")
-    cmd = f"add-generic-password -U -s {_q(service)} -a {_q(account)} -T {SECURITY} -w {_q(secret)}\n"
-    r = subprocess.run([SECURITY, "-i"], input=cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
-                       timeout=20)
-    if r.returncode != 0:
-        raise SetupError("the Keychain refused the item (is the login keychain unlocked?)")
+def secret_store(service, account, value):
+    try:
+        secrets.store(service, account, value)
+    except secrets.SecretsError as e:
+        raise SetupError(str(e)) from None
 
 
 def imap_login(address, password):
@@ -236,8 +222,8 @@ def setup_state(con):
     cfg = _cfg()
     g = cfg.get("gmail") or {}
     addresses = [a for a in [g.get("user")] + [x.get("user") for x in g.get("accounts") or [] if isinstance(x, dict)] if a]
-    connected = bool(addresses) and all(keychain_has(GMAIL_SERVICE, a) for a in addresses)
-    identity = {k: keychain_has(IDENTITY_SERVICE, k) for k in ("pan", "name", "dob", "pran")}
+    connected = bool(addresses) and all(secret_has(GMAIL_SERVICE, a) for a in addresses)
+    identity = {k: secret_has(IDENTITY_SERVICE, k) for k in ("pan", "name", "dob", "pran")}
     sms = sms_state(con)
     prof = profile_state(cfg)
     docs = _documents(con)
@@ -283,7 +269,7 @@ def connect_gmail(con, body):
     if not ok:
         _set_state(con, "setup_gmail_error", err)
         return {"ok": False, "address": address, "error": err}
-    keychain_store(GMAIL_SERVICE, address, pw)
+    secret_store(GMAIL_SERVICE, address, pw)
     cfg = _cfg()
     g = cfg.setdefault("gmail", {})
     if not g.get("user") or g["user"] == address:
@@ -340,7 +326,7 @@ def store_identity(con, body):
     if not vals:
         raise SetupError("nothing to store")
     for k, v in vals.items():
-        keychain_store(IDENTITY_SERVICE, k, v)
+        secret_store(IDENTITY_SERVICE, k, v)
     return {"ok": True, "stored": sorted(vals), "error": None}
 
 
