@@ -30,6 +30,12 @@ node --version && uv --version                            # both must print a ve
 If `node --version` prints a `dyld: Library not loaded` error, Homebrew's Node is broken: `brew update && brew upgrade
 && brew reinstall node`, or install Node 22 with nvm/fnm (`frontend/.nvmrc`). Vite needs Node 20.19+.
 
+**One command for steps 1 and 2:** `scripts/install.sh` (after `git clone`) runs the prerequisite checks, step 1,
+step 2 and `finboard doctor`, then opens the setup page (step 3). It stops with the fix if a prerequisite is missing,
+and it refuses to move services that already run another checkout (`--force` to do it on purpose, `--no-services` to
+leave them alone). On an existing database it backs up (`pre-install`) and runs `upgrade-check` first. Use the steps
+below to see or redo one part, and use them to check its result.
+
 ## 1. Clone and install
 ```sh
 git clone <repo-url> finboard && cd finboard

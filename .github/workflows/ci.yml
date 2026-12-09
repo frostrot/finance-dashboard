@@ -5,9 +5,63 @@ on:
     branches: [main]
   pull_request:
 
+# a new push to the same branch or PR cancels the run it replaces
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  install-and-test:
-    # macOS: the app targets it (launchd, Keychain, zsh scripts), so CI installs it the way a user does
+  # Fast checks on Linux: the code under test is platform-neutral (Keychain, launchd and Messages are faked in tests).
+  # The repo scripts are zsh, which Ubuntu runners lack, so jobs that call them install it first.
+  privacy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install zsh
+        run: sudo apt-get install -y -qq zsh >/dev/null
+      - name: Privacy check (every tracked file)
+        run: scripts/check-private-data.sh
+
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install zsh
+        run: sudo apt-get install -y -qq zsh >/dev/null
+      - name: Python lock matches pyproject.toml
+        run: scripts/lock-deps.sh --check
+      - name: Install backend from the lock
+        run: |
+          uv venv --python "$(cat .python-version)" .venv
+          uv pip install --python .venv/bin/python --require-hashes -r backend/requirements.lock
+          uv pip install --python .venv/bin/python --no-deps -e backend
+      - name: Backend tests
+        run: .venv/bin/python -m pytest backend -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      # build = typecheck + vitest + mock validation + vite build + dist check
+      - name: Typecheck, tests and build
+        run: npm run build
+
+  # macOS only for what is macOS-specific: installing the way a user does (install.sh -> setup.sh, zsh)
+  # and the clean-install smoke test. Runs in parallel with the Linux jobs.
+  install-macos:
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -20,13 +74,7 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             automation/package-lock.json
-      - name: Privacy check (every tracked file)
-        run: scripts/check-private-data.sh
-      - name: Python lock matches pyproject.toml
-        run: scripts/lock-deps.sh --check
-      - name: Setup (venv, backend, UI build with typecheck + tests, doctor)
-        run: scripts/setup.sh
-      - name: Backend tests
-        run: .venv/bin/python -m pytest backend -q
+      - name: Install (prerequisites, setup.sh with UI build, doctor; no launchd on CI)
+        run: scripts/install.sh --no-services
       - name: Clean-install smoke test
         run: scripts/smoke-install.sh

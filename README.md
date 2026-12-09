@@ -21,9 +21,11 @@ every step and the rules for secrets. `.venv/bin/python -m finboard doctor` tell
 how to fix it. Steps marked **USER** need a human (passwords, 2FA, macOS permission dialogs); never ask them to paste
 a secret into chat.
 
-**Quick path:** `scripts/setup.sh`, then `scripts/install-services.sh`, then open http://127.0.0.1:8765: on a fresh
-install the dashboard opens its setup page (Gmail, identity, SMS, profile, statements, first sync). The steps below are
-the same thing done by hand.
+**Quick path:** `scripts/install.sh`. It checks the prerequisites, runs `scripts/setup.sh` and
+`scripts/install-services.sh`, runs `finboard doctor` and opens http://127.0.0.1:8765: on a fresh install the dashboard
+opens its setup page (Gmail, identity, SMS, profile, statements, first sync). It is safe to re-run; on an existing
+database it backs up and runs `upgrade-check` before restarting the services. `--no-services` sets up a checkout without
+touching launchd (CI, a second clone). The steps below are the same thing done by hand.
 
 ---
 

@@ -3,7 +3,8 @@
 Guidance for Claude (and humans) working in this repo.
 
 ## Setup / run
-Installing for someone (fresh clone)? Follow AGENTS.md, the install runbook. `python -m finboard doctor` checks an
+Installing for someone (fresh clone)? Follow AGENTS.md, the install runbook; `scripts/install.sh` does all of it in one
+command (`--no-services` leaves launchd alone). `python -m finboard doctor` checks an
 install read-only; `scripts/smoke-install.sh` is the clean-install test (also run by CI).
 Key commands:
 - tests: `.venv/bin/python -m pytest backend -q`

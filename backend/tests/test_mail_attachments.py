@@ -7,6 +7,7 @@ from email.message import EmailMessage
 
 import pytest
 
+from finboard.core import secrets
 from finboard.sources import gmail, inbox as src, intake
 from finboard.store import inbox as store_inbox, pipeline
 
@@ -88,6 +89,7 @@ def con(tmp_path, monkeypatch):
         monkeypatch.setattr(src, name, d)
     monkeypatch.setattr(intake, "INBOX", src.INBOX)
     monkeypatch.setattr(src, "_passwords", lambda: [])
+    monkeypatch.setattr(secrets, "get", lambda *a: None)         # never read the real secret store
     c = pipeline.connect(tmp_path / "t.db")
     yield c
     c.close()
