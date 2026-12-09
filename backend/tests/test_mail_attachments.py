@@ -88,6 +88,7 @@ def con(tmp_path, monkeypatch):
         monkeypatch.setattr(src, name, d)
     monkeypatch.setattr(intake, "INBOX", src.INBOX)
     monkeypatch.setattr(src, "_passwords", lambda: [])
+    monkeypatch.setattr(gmail, "secret", lambda *a: None)        # never read the real Keychain
     c = pipeline.connect(tmp_path / "t.db")
     yield c
     c.close()
