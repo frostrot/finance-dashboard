@@ -33,7 +33,7 @@ def connect(path=None, create=True):
     ver = con.execute("PRAGMA user_version").fetchone()[0]
     if ver not in (0, schema.VERSION) or (ver == 0 and con.execute("SELECT 1 FROM sqlite_master WHERE name='txns'").fetchone()):
         con.close()
-        raise SystemExit(f"{p} is not a finboard database (user_version={ver}); an older-schema file is imported with `python -m finboard migrate <old> <new>`")
+        raise SystemExit(f"{p} is not a finboard database of this version (user_version={ver}, expected {schema.VERSION})")
     if create:
         schema.create(con)
     return con

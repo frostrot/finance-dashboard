@@ -691,6 +691,7 @@ export interface SyncState {
 export interface System {
   jobs: Record<string, unknown>[];
   unparsed: Record<string, unknown>[];
+  unparsed_formats: UnparsedFormat[];
   unparsed_count: number;
   coverage: Record<string, unknown>[];
   documents: Record<string, unknown>[];
@@ -842,6 +843,17 @@ export interface TxnList {
   limit: number;
   offset: number;
   facets?: Record<string, Facet[]> | null;
+}
+
+export interface UnparsedFormat {
+  channel: string;
+  sender: string;
+  subject: string;
+  reason: string | null;
+  sample: string;
+  count: number;
+  first: string | null;
+  last: string | null;
 }
 
 export interface Upcoming {

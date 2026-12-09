@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,20 +7,21 @@ name = "finboard"
 version = "0.1.0"
 description = "Local, private personal-finance dashboard: net worth, investments and cash flow from email, SMS, statements and broker exports."
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = [
   "flask>=3.0",
   "requests>=2.31",
   "openpyxl>=3.1",
   "pdfplumber>=0.11",
   "casparser>=0.7",
+  "pydantic>=2.6",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
 [project.scripts]
-finboard = "finboard.cli:main"
+finboard = "finboard.store.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

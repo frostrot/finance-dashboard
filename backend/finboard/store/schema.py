@@ -609,7 +609,7 @@ FROM runs r GROUP BY job;
 DROP VIEW IF EXISTS v_unparsed;
 CREATE VIEW v_unparsed AS
 SELECT u.raw_message_id, r.received, r.sender, COALESCE(r.subject, '(SMS)') subject, substr(r.body, 1, 500) snippet,
-       u.reason, r.channel, r.mailbox
+       u.reason, r.channel, r.mailbox, r.body
 FROM unparsed u JOIN raw_message r ON r.id = u.raw_message_id;
 
 DROP VIEW IF EXISTS v_sender_coverage;
@@ -678,6 +678,23 @@ def _statements(script):
 ADDED_COLUMNS = [("account", "investor", "TEXT")]
 
 
+def missing_columns(con):
+    """Columns that TABLES declares but the database lacks: a column added to an existing table without an
+    ADDED_COLUMNS entry (CREATE TABLE IF NOT EXISTS skips tables that exist). Empty on a correct upgrade."""
+    import sqlite3
+    ref = sqlite3.connect(":memory:")
+    try:
+        for stmt in _statements(TABLES):
+            ref.execute(stmt)
+        out = []
+        for (t,) in ref.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+            have = {r[1] for r in con.execute(f"PRAGMA table_info({t})")}
+            out += [f"{t}.{r[1]}" for r in ref.execute(f"PRAGMA table_info({t})") if r[1] not in have]
+        return out
+    finally:
+        ref.close()
+
+
 def fingerprint():
     import hashlib
     import json
@@ -710,6 +727,10 @@ def create(con):
             for table, col, decl in ADDED_COLUMNS:       # columns added after a table existed (CREATE IF NOT EXISTS skips them)
                 if col not in {r[1] for r in con.execute(f"PRAGMA table_info({table})")}:
                     con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            gap = missing_columns(con)          # never commit a half-upgraded schema: roll back, keep the old one
+            if gap:
+                raise RuntimeError(f"schema upgrade incomplete, rolled back: {', '.join(gap)} declared in TABLES but "
+                                   "missing in this database; add them to schema.ADDED_COLUMNS")
             for stmt in _statements(VIEWS):
                 con.execute(stmt)
             seed_categories(con)

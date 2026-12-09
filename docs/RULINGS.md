@@ -1,4 +1,4 @@
-# Rulings on docs/REVIEW.md (round 1)
+# Rulings on docs/history/REVIEW.md (round 1)
 
 The judge (main session) verified the evidence for C12, C21, C22 and C25 directly against the live system and DB before
 ruling. Every agent must treat these rulings as binding requirements. "Owner" is the workstream that must implement the
@@ -56,7 +56,7 @@ gmail.py, sms.py, organize.py, watch.py).
 
 ---
 
-# Round 2 rulings (on docs/REVIEW-2.md)
+# Round 2 rulings (on docs/history/REVIEW-2.md)
 
 The judge verified N10 live (attacker Host gets 400, no CORS headers) and the lock regression behind N7 before ruling.
 

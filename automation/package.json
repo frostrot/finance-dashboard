@@ -9,7 +9,7 @@
     "console-errors": "node tools/console-errors.mjs"
   },
   "dependencies": {
-    "playwright-core": "^1.47.2"
+    "playwright-core": "1.47.2"
   },
   "private": true
 }
