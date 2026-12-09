@@ -16,8 +16,8 @@ def fakes(monkeypatch):
     from finboard.api import setup
     vault = {}
     calls = {"imap": [], "launch": []}
-    monkeypatch.setattr(setup, "keychain_has", lambda svc, acct: (svc, acct) in vault)
-    monkeypatch.setattr(setup, "keychain_store", lambda svc, acct, secret: vault.__setitem__((svc, acct), secret))
+    monkeypatch.setattr(setup, "secret_has", lambda svc, acct: (svc, acct) in vault)
+    monkeypatch.setattr(setup, "secret_store", lambda svc, acct, secret: vault.__setitem__((svc, acct), secret))
 
     def imap(address, pw):
         calls["imap"].append(address)
@@ -154,23 +154,3 @@ def test_setup_writes_reject_cross_site_requests(client, fakes, path):
     for headers in ({"Origin": "http://evil.example"}, {}):
         assert client.post(path, json={"key": "cas_mf"}, headers=headers).status_code == 403
     assert not vault and not calls["imap"] and not calls["launch"]
-
-
-def test_keychain_store_keeps_the_secret_out_of_argv(monkeypatch):
-    """The real store function: the secret goes to `security -i` on stdin, never into the process arguments."""
-    from finboard.api import setup
-    seen = {}
-
-    class R:
-        returncode = 0
-
-    def fake_run(argv, **kw):
-        seen["argv"], seen["input"] = argv, kw.get("input")
-        return R()
-    monkeypatch.setattr(setup.subprocess, "run", fake_run)
-    setup.keychain_store("finboard-gmail", "jane.doe@example.com", 'pa"ss\\word')
-    assert seen["argv"] == ["/usr/bin/security", "-i"]
-    assert all('pa"ss' not in a for a in seen["argv"])
-    assert seen["input"].startswith("add-generic-password -U ") and '"pa\\"ss\\\\word"' in seen["input"]
-    with pytest.raises(setup.SetupError):
-        setup.keychain_store("finboard-gmail", "a@example.com", "line\nbreak")

@@ -1,5 +1,7 @@
 # --- personal data: never commit ---
 config.json
+.env
+.env.*
 data/
 logs/
 .private-patterns

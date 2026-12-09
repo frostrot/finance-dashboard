@@ -10,7 +10,8 @@ import re
 
 from ..core.config import ROOT
 from ..store.pipeline import get_state, set_state
-from .gmail import KEYCHAIN_SERVICE, _hdr, candidate_uids, classify_uids, mailboxes, secret
+from ..core import secrets
+from .gmail import _hdr, candidate_uids, classify_uids, mailboxes
 
 # Fast path only: mail from these is finance without reading it. Anything else is judged by content (core.mailclass),
 # so a bank or fintech that is not listed here is still caught. Per-user additions: config gmail.extra_senders.
@@ -70,7 +71,7 @@ def _q(label):
 
 def organize_box(con, box):
     user = box["user"]
-    pw = secret(KEYCHAIN_SERVICE, user)
+    pw = secrets.get(secrets.GMAIL, user)
     if not pw:
         return "no app password"
     M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=120)
@@ -176,7 +177,7 @@ def rescan(con, days):
     for box in mailboxes():
         if not box.get("organize", box.get("label") == "me"):
             continue
-        pw = secret(KEYCHAIN_SERVICE, box["user"])
+        pw = secrets.get(secrets.GMAIL, box["user"])
         if not pw:
             out[box["label"]] = "no app password"
             continue

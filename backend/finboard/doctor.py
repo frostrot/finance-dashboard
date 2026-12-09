@@ -2,8 +2,9 @@
 
     python -m finboard doctor [--json]
 
-Read-only and safe to run at any time, by a person or an LLM helping with setup. It never reads a secret: Keychain
-items are checked for presence only (no -w). Exit status 1 when any check FAILs (warnings don't fail).
+Read-only and safe to run at any time, by a person or an LLM helping with setup. It never shows a secret: Keychain
+items are checked for presence only (no -w); off macOS the .env secrets file is checked for its permissions and which
+names it holds (core/secrets). Exit status 1 when any check FAILs (warnings don't fail).
 Each check has a status (ok | warn | fail | skip), a one-line detail and, unless ok, the fix.
 """
 import json
@@ -16,9 +17,9 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from .core import config as core_config
+from .core import config as core_config, secrets
 
-GMAIL_SERVICE, IDENTITY_SERVICE = "finboard-gmail", "finboard-cas"
+GMAIL_SERVICE, IDENTITY_SERVICE = secrets.GMAIL, secrets.CAS
 SERVICES = ("com.finboard.server", "com.finboard.tick", "com.finboard.watch", "com.finboard.nightly")
 PY_DEPS = ("flask", "requests", "openpyxl", "pdfplumber", "casparser", "pydantic")
 # config keys that older versions used and that now do harm or nothing
@@ -44,8 +45,8 @@ def _run(cmd, timeout=10):
 def check_platform():
     if IS_MAC:
         return _check("platform", "ok", f"macOS {platform.mac_ver()[0]}")
-    return _check("platform", "warn", f"{platform.system()}: parsing and analytics work, but services (launchd), "
-                  "Keychain and SMS need macOS", "Run on a Mac for the full app.")
+    return _check("platform", "warn", f"{platform.system()}: parsing and analytics work, but services (launchd) "
+                  "and SMS need macOS; secrets come from environment variables or a 0600 .env (core/secrets)", "Run on a Mac for the full app.")
 
 
 def check_python(root):
@@ -132,33 +133,38 @@ def _mailboxes(root):
     return [u for u in [g.get("user")] + [a.get("user") for a in g.get("accounts") or []] if u]
 
 
-def keychain_has(service, account):
-    """Presence only (no -w): the secret is never read. Also accepts the pre-1.0 service names (finance-dashboard-*),
-    which the readers still fall back to (sources/gmail.secret)."""
-    return any(_run(["/usr/bin/security", "find-generic-password", "-s", svc, "-a", account])[0] == 0
-               for svc in (service, service.replace("finboard-", "finance-dashboard-", 1)))
+def secret_has(service, account):
+    """Presence only (core/secrets.has: no -w on the Keychain; accepts the pre-1.0 service names)."""
+    return secrets.has(service, account)
 
 
 def check_keychain(root):
-    if not IS_MAC:
-        return [_check("keychain", "skip", "macOS only")]
+    """Secrets: the Keychain on macOS, environment variables / a 0600 .env file elsewhere (core/secrets)."""
     out = []
+    where = secrets.where()
+    if secrets.backend() == "file":
+        problem = secrets.file_problem()
+        out.append(_check("secret store", "fail" if problem else "ok", problem or f"environment + {where}",
+                          f"chmod 600 {where}" if problem else ""))
+        how_mail = f"USER: python -m finboard secret set gmail <address> (writes {where}). Never paste it into chat."
+        how_id = "USER: python -m finboard secret set cas pan|name|dob, or the dashboard setup page → Identity."
+    else:
+        how_mail = "USER: scripts/add-mailbox.sh, or the dashboard setup page. Never paste it into chat."
+        how_id = "USER: dashboard setup page → Identity, or README step 3 (security add-generic-password ...)."
     boxes = _mailboxes(root)
     if not boxes:
         out.append(_check("gmail password", "warn", "no mailbox configured",
                           "Dashboard setup page → Connect Gmail, or scripts/add-mailbox.sh (USER: needs an app password)."))
     for b in boxes:
         masked = b[:2] + "…@" + b.split("@")[-1] if "@" in b else "mailbox"
-        if keychain_has(GMAIL_SERVICE, b):
+        if secret_has(GMAIL_SERVICE, b):
             out.append(_check("gmail password", "ok", f"{masked} stored"))
         else:
-            out.append(_check("gmail password", "fail", f"{masked}: no app password in Keychain",
-                              "USER: scripts/add-mailbox.sh, or the dashboard setup page. Never paste it into chat."))
-    missing = [a for a in ("pan", "name", "dob") if not keychain_has(IDENTITY_SERVICE, a)]
+            out.append(_check("gmail password", "fail", f"{masked}: no app password in {where}", how_mail))
+    missing = [a for a in ("pan", "name", "dob") if not secret_has(IDENTITY_SERVICE, a)]
     if missing:
         out.append(_check("statement identity", "warn", "not stored: " + ", ".join(missing) +
-                          " (protected statements can't be opened)",
-                          "USER: dashboard setup page → Identity, or README step 3 (security add-generic-password ...)."))
+                          " (protected statements can't be opened)", how_id))
     else:
         out.append(_check("statement identity", "ok", "PAN, name and date of birth stored"))
     return out

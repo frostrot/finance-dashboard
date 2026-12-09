@@ -10,7 +10,8 @@ Ledger:  rebuild               facts from sources (messages, documents, manual e
 Backup:  backup [--label NAME] [--to PATH] [--keep N]   consistent single-file copy into data/backups (services may run)
          upgrade-check [<db>] [--resolve]   apply this code's schema to a COPY of the database and check it
          restore <backup.db>   put a backup back (the current database is backed up first)
-Checks:  doctor [--json]       can this machine run finboard? environment, config, Keychain (presence), services
+Checks:  doctor [--json]       can this machine run finboard? environment, config, secrets (presence), services
+Secrets: secret set <gmail|cas> <account> | list | where   Keychain on macOS, else env vars / 0600 .env (core/secrets)
          verify                acceptance checks against independent truth (analytics/verify.py); exit 1 if not ready
          gate                  verify's gated checks: PASS/FAIL
          unparsed [N]          the N most common message formats no parser understood, personal details masked
@@ -31,6 +32,9 @@ def main(argv=None):
     if job in ("backup", "upgrade-check", "restore"):
         from . import backup
         raise SystemExit(backup.main(job, args))
+    if job == "secret":
+        from ..core import secrets
+        raise SystemExit(secrets.main(args))
     if job == "demo":
         from ..demo import main as demo
         return demo(args)

@@ -97,6 +97,16 @@ security add-generic-password -s finboard-cas -a pran -T /usr/bin/security -w   
 # optional, any number, any bank/broker: a customer ID / CIF / CRN a statement password needs
 security add-generic-password -s finboard-cas -a id:hdfc_customer -T /usr/bin/security -w
 ```
+**Not on a Mac, or developing without the Keychain?** Secrets then come from environment variables or a git-ignored
+`.env` in the repo (it must be `chmod 600`, or it is ignored). `FINBOARD_SECRETS=keychain|file` picks the backend
+(default: Keychain on macOS, file elsewhere). Store values without echoing them:
+```sh
+.venv/bin/python -m finboard secret set gmail jane.doe@example.com    # app password, input hidden
+.venv/bin/python -m finboard secret set cas pan                       # also name, dob, pran, id:<anything>
+.venv/bin/python -m finboard secret list                              # names only, never values
+```
+Each becomes a line like `FINBOARD_CAS__PAN=...` (`FINBOARD_<service>__<account>`, upper case, other characters
+`_`); an environment variable of the same name wins. Details: `backend/finboard/core/secrets.py`.
 **How statement passwords work (any bank):** the emails that carry protected PDFs state their rule, such as "first
 4 letters of your name in capitals + date of birth (DDMM)" or "your customer ID". finboard builds candidates from
 built-in templates covering the common Indian rules (`{PAN}`, `{N4}{DDMM}`, `{n4}{DDMM}`, `{DDMMYYYY}`,

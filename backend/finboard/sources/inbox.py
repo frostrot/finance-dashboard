@@ -1,5 +1,5 @@
 """Document inbox: where statement PDFs land (saved from Gmail, or copied from watch folders by intake.py), and how they
-are opened (passwords from Keychain). Recognising and storing them is finboard/store/inbox.py.
+are opened (passwords built from the identifiers in core/secrets). Recognising and storing them is finboard/store/inbox.py.
 """
 import datetime as dt
 import hashlib
@@ -7,7 +7,7 @@ import json
 import re
 
 from ..core.config import ROOT
-from .gmail import secret
+from ..core import secrets
 
 INBOX = ROOT / "data" / "inbox"
 DONE = ROOT / "data" / "processed"
@@ -44,35 +44,23 @@ DEFAULT_TEMPLATES = [
 CORE_FIELDS = {"pan", "name", "dob", "pran", "cas"}
 
 
-def keychain_accounts():
+def stored_accounts():
     """Account names stored under the finboard-cas service (names only; secrets are never read here)."""
-    import subprocess
-    try:
-        out = subprocess.run(["/usr/bin/security", "dump-keychain"], capture_output=True, text=True).stdout
-    except FileNotFoundError:                                     # no Keychain (not macOS)
-        return set()
-    names, cur = set(), {}
-    for line in out.splitlines():
-        m = re.search(r'"(svce|acct)"<blob>="([^"]*)"', line)
-        if m:
-            cur[m.group(1)] = m.group(2)
-            if "svce" in cur and "acct" in cur:
-                if cur["svce"] in ("finboard-cas", "finance-dashboard-cas"):
-                    names.add(cur["acct"])
-                cur = {}
-        elif line.startswith("keychain:") or line.startswith("class:"):
-            cur = {}
-    return names
+    return secrets.accounts(secrets.CAS)
+
+
+def secret(service, account):
+    return secrets.get(service, account)
 
 
 def _passwords():
-    """Candidate passwords for statement PDFs: built-in templates + config templates, filled from Keychain values.
+    """Candidate passwords for statement PDFs: built-in templates + config templates, filled from stored identifiers.
     Works for any bank: store an identifier under any name (e.g. `id:hdfc_customer`) and it is tried automatically."""
     from ..core.config import load_config
-    get = lambda a: secret("finboard-cas", a)
+    get = lambda a: secret(secrets.CAS, a)
     pan, name, dob, pran, cas = (get(k) for k in ("pan", "name", "dob", "pran", "cas"))
     ids = {}
-    for acct in keychain_accounts() - CORE_FIELDS:
+    for acct in stored_accounts() - CORE_FIELDS:
         v = get(acct)
         if v:
             ids[acct.removeprefix("id:")] = v

@@ -385,7 +385,7 @@ def test_password_template_uses_part_of_an_identifier(monkeypatch, tmp_path):
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps({"document_password_templates": ["JANE{id:jane_cust|first4}", "{id:jane_cust|last2}"]}))
     monkeypatch.setattr(config, "CONFIG", cfg)
-    monkeypatch.setattr(inbox, "keychain_accounts", lambda: {"id:jane_cust"})
+    monkeypatch.setattr(inbox, "stored_accounts", lambda: {"id:jane_cust"})
     monkeypatch.setattr(inbox, "secret", lambda svc, a: "87654321" if a == "id:jane_cust" else None)
     pws = inbox._passwords()
     assert "JANE8765" in pws and "21" in pws

@@ -1,7 +1,9 @@
 """finboard doctor: each check reports ok/warn/fail with a fix, and never reads a secret."""
 import json
+from types import SimpleNamespace
 
 from finboard import doctor
+from finboard.core import secrets
 
 
 def test_config_missing_and_invalid(tmp_path):
@@ -58,14 +60,14 @@ def test_keychain_checks_presence_only_and_legacy_names(monkeypatch, tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"gmail": {"user": "jane.doe@example.com"}}))
     calls = []
 
-    def fake_run(cmd, timeout=10):
+    def fake_security(cmd, **kw):
         calls.append(cmd)
         svc, acct = cmd[cmd.index("-s") + 1], cmd[cmd.index("-a") + 1]
         present = {("finance-dashboard-gmail", "jane.doe@example.com"), ("finboard-cas", "pan")}
-        return (0 if (svc, acct) in present else 44), ""
+        return SimpleNamespace(returncode=0 if (svc, acct) in present else 44, stdout="")
 
-    monkeypatch.setattr(doctor, "IS_MAC", True)
-    monkeypatch.setattr(doctor, "_run", fake_run)
+    monkeypatch.setenv("FINBOARD_SECRETS", "keychain")
+    monkeypatch.setattr(secrets, "_security", fake_security)
     out = {c["name"]: c for c in doctor.check_keychain(tmp_path)}
     assert out["gmail password"]["status"] == "ok"            # found under the pre-1.0 service name
     assert out["statement identity"]["status"] == "warn" and "name" in out["statement identity"]["detail"]
@@ -86,3 +88,19 @@ def test_run_shape_and_render(monkeypatch, tmp_path):
     assert {c["status"] for c in r["checks"]} <= {"ok", "warn", "fail", "skip"}
     text = doctor.render(r)
     assert "FAIL" in text and "fix:" in text and "failing" in text
+
+
+def test_secrets_off_macos_come_from_a_private_env_file(monkeypatch, tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"gmail": {"user": "jane.doe@example.com"}}))
+    env = tmp_path / ".env"
+    env.write_text("FINBOARD_GMAIL__JANE_DOE_EXAMPLE_COM=abcdabcdabcdabcd\n")
+    env.chmod(0o644)
+    monkeypatch.setenv("FINBOARD_SECRETS", "file")
+    monkeypatch.setenv("FINBOARD_SECRETS_FILE", str(env))
+    out = {c["name"]: c for c in doctor.check_keychain(tmp_path)}
+    assert out["secret store"]["status"] == "fail" and "chmod 600" in out["secret store"]["fix"]
+    assert out["gmail password"]["status"] == "fail"                 # an open file is ignored, not trusted
+    env.chmod(0o600)
+    out = {c["name"]: c for c in doctor.check_keychain(tmp_path)}
+    assert out["secret store"]["status"] == "ok" and out["gmail password"]["status"] == "ok"
+    assert "abcd" not in json.dumps(out)                              # never shows the secret

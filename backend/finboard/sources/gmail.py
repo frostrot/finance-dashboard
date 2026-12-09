@@ -1,4 +1,4 @@
-"""Gmail over IMAP (app password in macOS Keychain). Incremental by UID; every message processed exactly once."""
+"""Gmail over IMAP (app password from core/secrets: macOS Keychain, or env/.env elsewhere). Incremental by UID; every message processed exactly once."""
 from ..core.config import load_config
 import datetime as dt
 import email
@@ -6,14 +6,12 @@ import email.utils
 import imaplib
 import json
 import re
-import subprocess
 from email.header import decode_header, make_header
 
-from ..core import parsers
+from ..core import parsers, secrets
 from ..core.config import ROOT
 from ..store.pipeline import get_state, set_state
 
-KEYCHAIN_SERVICE = "finboard-gmail"
 DOMAINS = ["bank.in", "axisbankmail", "nse.co.in", "bseindia.in", "bseindia.com", "cdslstatement.com", "sbmbank.co.in",
            "quant.in", "motilaloswal.com", "icicipruamc.com", "axismf.com", "linkintime.co.in", "etradefinancial.com",
            "paytmbank.com", "utimf.com", "mfcentral.com",
@@ -27,20 +25,6 @@ PDF_SUBJECT = re.compile(r"statement|\bCAS\b|trades executed|contract note|trade
 
 def cfg():
     return load_config()
-
-
-def secret(service, account):
-    """Read a secret from macOS Keychain. Falls back to the pre-1.0 service names (finance-dashboard-*).
-    None when it is not stored, or on a system without a Keychain (Linux: parsing and analytics still work)."""
-    for svc in (service, service.replace("finboard-", "finance-dashboard-", 1)):
-        try:
-            r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", svc, "-a", account, "-w"],
-                               capture_output=True, text=True)
-        except FileNotFoundError:
-            return None
-        if r.returncode == 0:
-            return r.stdout.strip()
-    return None
 
 
 def _hdr(v):
@@ -220,9 +204,9 @@ def _fields(msg, user, uid):
 
 def sync_mailbox(con, box):
     user, label = box["user"], box["label"]
-    pw = secret(KEYCHAIN_SERVICE, user)
+    pw = secrets.get(secrets.GMAIL, user)
     if not pw:
-        return "no app password in Keychain"
+        return f"no app password in {secrets.where()}"
     M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=120)
     M.login(user, pw)
     M.select('"[Gmail]/All Mail"', readonly=True)       # readonly: never marks mail as read
@@ -296,9 +280,9 @@ def rescan(con, days):
     since = dt.date.today() - dt.timedelta(days=int(days))
     out = {}
     for box in mailboxes():
-        pw = secret(KEYCHAIN_SERVICE, box["user"])
+        pw = secrets.get(secrets.GMAIL, box["user"])
         if not pw:
-            out[box["label"]] = "no app password in Keychain"
+            out[box["label"]] = f"no app password in {secrets.where()}"
             continue
         M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=120)
         M.login(box["user"], pw)

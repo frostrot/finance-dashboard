@@ -30,5 +30,5 @@ json.dump(c, open("config.json", "w"), indent=2)
 print(f"added '{label}'. Full history is imported on the next 5-minute run.")
 PY
 .venv/bin/python -c "
-import imaplib,sys; from finboard.sources.gmail import secret, KEYCHAIN_SERVICE
-M=imaplib.IMAP4_SSL('imap.gmail.com',993,timeout=60); M.login(sys.argv[1], secret(KEYCHAIN_SERVICE, sys.argv[1])); print('login OK'); M.logout()" "$addr"
+import imaplib,sys; from finboard.core import secrets
+M=imaplib.IMAP4_SSL('imap.gmail.com',993,timeout=60); M.login(sys.argv[1], secrets.get(secrets.GMAIL, sys.argv[1])); print('login OK'); M.logout()" "$addr"

@@ -51,10 +51,10 @@ class MailWatch:
         self.conns = {}
 
     def _conn(self, box):
-        from .sources.gmail import KEYCHAIN_SERVICE, secret
+        from .core import secrets
         M = self.conns.get(box["user"])
         if M is None:
-            pw = secret(KEYCHAIN_SERVICE, box["user"])
+            pw = secrets.get(secrets.GMAIL, box["user"])
             if not pw:
                 return None
             M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=60)

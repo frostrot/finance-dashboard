@@ -57,6 +57,6 @@ def test_demo_never_replaces_a_real_database(tmp_path):
 def test_setup_state_reports_demo(built, monkeypatch):
     from finboard.api import setup
     _, s = built
-    monkeypatch.setattr(setup, "keychain_has", lambda *a: False)
+    monkeypatch.setattr(setup, "secret_has", lambda *a: False)
     st = setup.setup_state(pipeline.connect(s["database"]))
     assert st["demo"] is True and st["first_run"] is False

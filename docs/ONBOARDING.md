@@ -6,7 +6,7 @@ house: nothing here assumes a particular institution.
 
 **Two rules hold throughout.**
 
-- **Secrets never go through chat.** Passwords, PAN, date of birth and customer IDs go into macOS Keychain with the
+- **Secrets never go through chat.** Passwords, PAN, date of birth and customer IDs go into macOS Keychain (off macOS: a 0600 `.env`, `python -m finboard secret set`) with the
   `security` commands below, typed by you in your own terminal (in Claude Code, prefix the command with `!`). An
   assistant must never ask you to paste one, and you should never paste one into a chat, an issue or a commit.
 - **Steps marked USER need you.** Logins, 2FA, macOS permission dialogs and requests on an institution's website are
