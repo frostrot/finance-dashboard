@@ -46,10 +46,13 @@ for p in /api/overview /api/networth /api/cashflow /api/investments /api/spendin
 get / | grep -qi '<!doctype html' || fail "dashboard page"
 get / | grep -q 'UI not built' && fail "dashboard says UI not built"
 
-echo "4/5 pipeline on the empty database"
+echo "4/5 pipeline, backup and upgrade-check on the empty database"
 "$PY" -m finboard resolve >/dev/null || fail "resolve"
 "$PY" -m finboard snapshot >/dev/null || fail "snapshot"
 "$PY" -m finboard verify >/dev/null || fail "verify"
+"$PY" -m finboard backup >/dev/null || fail "backup"
+ls "$HOME_DIR/data/backups/"finboard-*.db >/dev/null 2>&1 || fail "backup wrote no file"
+"$PY" -m finboard upgrade-check --resolve >/dev/null || fail "upgrade-check"
 
 echo "5/5 doctor"
 "$PY" -m finboard doctor || fail "doctor reports a FAIL"

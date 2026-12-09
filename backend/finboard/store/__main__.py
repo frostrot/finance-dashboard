@@ -7,6 +7,9 @@ Ledger:  rebuild               facts from sources (messages, documents, manual e
          reparse "from:x subject:y"   the same for matching captured mail
          fingerprint           ledger content hash (idempotency checks)
          balance <amount> [account]   a balance you saw in your banking app (manual entry)
+Backup:  backup [--label NAME] [--to PATH] [--keep N]   consistent single-file copy into data/backups (services may run)
+         upgrade-check [<db>] [--resolve]   apply this code's schema to a COPY of the database and check it
+         restore <backup.db>   put a backup back (the current database is backed up first)
 Checks:  doctor [--json]       can this machine run finboard? environment, config, Keychain (presence), services
          verify                acceptance checks against independent truth (analytics/verify.py); exit 1 if not ready
          gate [<old.db>]       verify's gated checks (+ old-vs-new compare when an older database is given): PASS/FAIL
@@ -25,6 +28,9 @@ def main(argv=None):
     if job == "doctor":
         from .. import doctor
         raise SystemExit(doctor.main(args))
+    if job in ("backup", "upgrade-check", "restore"):
+        from . import backup
+        raise SystemExit(backup.main(job, args))
     from ..core.lock import pipeline_lock
     from . import pipeline
     if job == "migrate":

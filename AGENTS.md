@@ -17,7 +17,8 @@ fresh clone. It is the install runbook. For changing the code, read [CLAUDE.md](
 - Run `.venv/bin/python -m finboard doctor` whenever you're unsure what state the install is in. It is read-only,
   never reads a secret, and prints the fix for every problem. Exit status 1 means at least one FAIL.
 - Before anything that rewrites the ledger on an existing install (`python -m finboard rebuild`, an upgrade), back up
-  the database: `sqlite3 data/finboard.db ".backup data/backups/finboard-$(date +%Y%m%d-%H%M%S).db"`.
+  the database: `.venv/bin/python -m finboard backup --label pre-rebuild`. Never `cp` a live database: it is in WAL
+  mode, and a copied file without its `-wal` misses recent writes (and copying one back over it corrupts it).
 
 ## 0. Prerequisites (macOS 13+)
 ```sh
@@ -79,14 +80,44 @@ doesn't is a gap in the data (a missing statement or an unrecognised message), n
 The Health page lists unrecognised messages and missing documents.
 
 ## Upgrading an existing install
+Stop the services first: they run the checkout's code directly (an editable install), so after `git pull` the next
+5-minute tick would already run new code against the database.
 ```sh
-sqlite3 data/finboard.db ".backup data/backups/finboard-pre-upgrade-$(date +%Y%m%d).db"
-git pull
-scripts/setup.sh
-scripts/install-services.sh
+scripts/uninstall-services.sh                              # stops all four services; data/ and config.json are untouched
+.venv/bin/python -m finboard backup --label pre-upgrade    # prints the backup's path: keep it for a rollback
+PREV=$(git rev-parse HEAD)                                 # the commit to go back to
+git pull --ff-only
+scripts/setup.sh                                           # new dependencies, rebuilt UI, doctor
+.venv/bin/python -m finboard upgrade-check --resolve       # the new code on a COPY of the database: must print UPGRADE OK
+scripts/install-services.sh                                # starts the services; they upgrade the real database
 .venv/bin/python -m finboard doctor
 ```
-The schema is upgraded on the next connect.
+An install older than the `backup` command backs up with
+`sqlite3 data/finboard.db ".backup data/backups/finboard-pre-upgrade-$(date +%Y%m%d).db"` instead.
+
+**What upgrade-check does.** It copies the database (SQLite's backup API, so the copy is consistent), opens the copy with
+the new code, which applies the schema change exactly as the services will, and checks: the upgrade committed, every
+column the schema declares exists, `integrity_check` and `foreign_key_check` pass, and no source, account, instrument,
+category or price row was lost. `--resolve` also rebuilds the ledger on the copy with the new code and prints the ledger
+row counts before and after and the `verify` checks. The verify lines are information: `networth_jumps`,
+`cas_pre_correction` and `card_cycle_identity` often fail on real data (see `gate`). Only the `problem` lines and
+`UPGRADE FAILED` block an upgrade. The real database is only read. Exit status 1 on failure.
+
+A schema upgrade itself is one transaction: if it fails (for example a column the code needs can't be added), it rolls
+back and the database keeps its old schema, and every job refuses to start until the code is fixed.
+
+**If upgrade-check fails**, go back to the previous code and restart the services on it; report the `problem` lines:
+```sh
+git reset --keep "$PREV" && scripts/setup.sh && scripts/install-services.sh
+```
+**If the numbers look wrong after an upgrade**, put the backup back (the current database is backed up first, as
+`...-pre-restore.db`), then go back to the previous code as above:
+```sh
+scripts/uninstall-services.sh
+.venv/bin/python -m finboard restore data/backups/<the pre-upgrade file>.db
+```
+`backup --keep N` deletes all but the newest N backups that the command made (named `finboard-YYYYmmdd-HHMMSS*.db`);
+backups named any other way are never touched.
 
 ## Troubleshooting
 | Symptom | Fix |

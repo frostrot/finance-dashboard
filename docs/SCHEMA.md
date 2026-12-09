@@ -253,7 +253,17 @@ end of a burst, and serves `state.resolve_requested` (set by `POST /api/rules/ca
 - **Services:** `scripts/install-services.sh [--db PATH]` renders the four launchd plists (server, watch, tick, nightly)
   from `deploy/launchd/*.template` with `FINBOARD_DB`. It renders all of them first, then reloads each, and reports
   any that failed to load. `--out DIR` renders without loading (a dry run).
-- **Scratch work:** `sqlite3 data/finboard.db ".backup /tmp/x.db"`, then `FINBOARD_DB=/tmp/x.db python -m finboard ...`.
+- **Backups:** `python -m finboard backup [--label NAME] [--keep N]` (store/backup.py): SQLite's online backup API into
+  `data/backups/<db>-YYYYmmdd-HHMMSS[-label].db`, one file in rollback-journal mode, `quick_check`ed before it is
+  renamed into place. It never opens the source through `pipeline.connect`, so it never upgrades it. `restore <file>`
+  writes a backup back through the same API under the pipeline lock (after backing up the current file).
+- **Schema upgrades:** `schema.create()` runs only when the stored fingerprint differs, in one `BEGIN IMMEDIATE`
+  transaction: new tables (`CREATE TABLE IF NOT EXISTS`), `ADDED_COLUMNS` for columns added to an existing table, then
+  views. It ends by comparing every table with the declared DDL (`schema.missing_columns`) and rolls back if a column is
+  missing. **A new column on an existing table needs an `ADDED_COLUMNS` entry** (nullable or with a constant default:
+  SQLite's `ADD COLUMN` rules). A change that `ADD COLUMN` can't express (a new constraint, a type change) needs a table
+  rebuild written for it. Check any schema change with `python -m finboard upgrade-check <older.db> --resolve`.
+- **Scratch work:** `python -m finboard backup --to /tmp/x.db`, then `FINBOARD_DB=/tmp/x.db python -m finboard ...`.
   The lock file follows the database, so a scratch run never blocks the live pipeline.
 - **Gate before a release:** `python -m finboard gate` prints PASS or FAIL with reasons and exits 0 or 1. It passes when
   every `consistency` check passes, plus `alert_rollforward` (≥ 80% of alert-balance pairs within ₹1) and

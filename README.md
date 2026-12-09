@@ -36,7 +36,7 @@ the same thing done by hand.
 | [uv](https://docs.astral.sh/uv/) (`brew install uv`) | creates the venv and fetches Python | recommended |
 | Node 20.19+ (22 recommended) | builds the dashboard UI (`frontend/`, React + Vite 7) | yes |
 | A Chromium browser (Brave/Chrome) | optional browser automation and UI screenshots | optional |
-| `sqlite3` CLI (preinstalled on macOS) | backups and scratch copies (`.backup`) | yes |
+| `sqlite3` CLI (preinstalled on macOS) | inspecting the database by hand | yes |
 
 ## Access you will grant
 
@@ -204,6 +204,11 @@ count as saved, not spent), and known balances (`confirmed_balances`).
 - Email trails can be incomplete (deleted mails, withdrawals with no email). State known facts in `config.json`
   `confirmed_balances` (e.g. "this old exchange account is empty") and the ledger is reconciled to them.
 - Logs: `logs/*.log`
+- Backup: `.venv/bin/python -m finboard backup` writes one self-contained copy to `data/backups/` (safe while the
+  services run). `restore <file>` puts one back.
+- Upgrade: follow [AGENTS.md, Upgrading](AGENTS.md#upgrading-an-existing-install): stop the services, back up, `git pull`,
+  `scripts/setup.sh`, `python -m finboard upgrade-check --resolve` (the new code on a copy of your database), then
+  `scripts/install-services.sh`.
 
 ## Troubleshooting
 | Symptom | Fix |
