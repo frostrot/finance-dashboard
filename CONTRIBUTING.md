@@ -47,6 +47,7 @@ co-author trailers into the squash commit).
 
 ## Tools
 
-- `scripts/setup.sh` sets `.gitmessage` as the commit template and installs a `commit-msg` hook that checks the subject.
+- `scripts/setup.sh` sets `.gitmessage` as the commit template and installs a `commit-msg` hook that checks the subject
+  and strips any `Co-authored-by` line. `.claude/settings.json` turns off Claude Code's own commit and PR attribution.
 - `scripts/check-commit-msg.sh FILE` checks a commit message; `--pr` applies the stricter PR description rules. CI runs
   it on every pull request's title and description.

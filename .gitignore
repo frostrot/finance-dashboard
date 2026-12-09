@@ -21,3 +21,7 @@ automation/node_modules/
 # --- frontend build ---
 frontend/node_modules/
 frontend/dist/
+
+# --- local agent state (the shared .claude/settings.json is tracked) ---
+.claude/*
+!.claude/settings.json
