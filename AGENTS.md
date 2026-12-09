@@ -14,7 +14,8 @@ fresh clone. It is the install runbook. For changing the code, read [CLAUDE.md](
 - Don't commit or share anything from `config.json`, `data/`, `logs/` or the Keychain. Don't bypass the pre-commit
   privacy hook (`--no-verify`, `core.hooksPath`).
 - Gmail access is read and label only: never delete or send mail.
-- Never push to or merge into `main`: push a branch and open a pull request. Don't bypass the pre-push guard.
+- Never push to or merge into `main` unless the repo owner explicitly asks in the conversation: push a branch and open a
+  pull request. Don't bypass the pre-push guard otherwise.
 - Run `.venv/bin/python -m finboard doctor` whenever you're unsure what state the install is in. It is read-only,
   never reads a secret, and prints the fix for every problem. Exit status 1 means at least one FAIL.
 - Before anything that rewrites the ledger on an existing install (`python -m finboard rebuild`, an upgrade), back up
