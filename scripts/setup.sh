@@ -5,15 +5,20 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 [[ "$(uname)" == "Darwin" ]] || echo "warning: built for macOS (launchd, Keychain, Messages). Core parsing/analytics work elsewhere."
 
-# Python 3.11+ (uv preferred: it fetches a suitable Python automatically)
+# Python: the version in .python-version (uv fetches it automatically). Packages come from backend/requirements.lock
+# (exact versions + hashes, regenerate with scripts/lock-deps.sh); the finboard package itself goes in editable, without
+# resolving dependencies again, so every install gets the same, tested set.
+PYV="$(cat .python-version)"
 if command -v uv >/dev/null; then
-  [ -d .venv ] || uv venv --python 3.12 .venv
-  uv pip install --python .venv/bin/python -e "backend[dev]"
+  [ -d .venv ] || uv venv --python "$PYV" .venv
+  uv pip install --python .venv/bin/python --require-hashes -r backend/requirements.lock
+  uv pip install --python .venv/bin/python --no-deps -e backend
 else
-  PYBIN=$(command -v python3.12 || command -v python3.11 || true)
-  [ -n "$PYBIN" ] || { echo "Need Python 3.11+. Install uv (brew install uv) or python@3.12, then re-run."; exit 1; }
+  PYBIN=$(command -v "python$PYV" || command -v python3.13 || command -v python3.12 || command -v python3.11 || true)
+  [ -n "$PYBIN" ] || { echo "Need Python 3.11+ ($PYV preferred). Install uv (brew install uv) or python@$PYV, then re-run."; exit 1; }
   [ -d .venv ] || "$PYBIN" -m venv .venv
-  .venv/bin/pip install -q -e "backend[dev]"
+  .venv/bin/pip install -q --require-hashes -r backend/requirements.lock
+  .venv/bin/pip install -q --no-deps -e backend
 fi
 
 # Dashboard UI: React + Vite (frontend/), built into frontend/dist, which the server serves.

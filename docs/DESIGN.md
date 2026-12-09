@@ -163,16 +163,13 @@ Shortcuts: `1`-`5` switch destination, `6` data health, `/` search activity, `t`
 
 ```
 frontend/
-  app.html                 app shell (theme applied before first paint); built to dist/index.html.
-                           (index.html and src/app.js, styles.css, config.js are the previous UI, which the running server
-                           still serves until cut-over; delete them, and frontend/legacy/, at cut-over)
+  index.html               app shell (theme applied before first paint); built to dist/index.html
   scripts/check-dist.mjs   build guard: production bundle defaults to the backend data source (C1)
   scripts/validate-mock.mjs  every mock response validated against the backend's pydantic models (shape, C23) and
                            compared with the real analytics on the synthetic DB (metric ids/labels, FIRE assumptions, no
-                           null labels: meaning, REVIEW-2 N11)
-  scripts/cutover.sh       the UI part of the cut-over runbook (check, verify a scratch build, then remove the old UI)
-  vite.config.ts           dev/preview proxy: fixes Host, and rewrites Origin only for requests from the dev page itself
-  vite.config.ts           dev server :5173 proxies /api -> :8765; code-split vendor chunks
+                           null labels: meaning, docs/history/REVIEW-2.md N11)
+  vite.config.ts           dev server :5173 proxies /api -> :8765 (fixes Host, rewrites Origin only for requests from the
+                           dev page itself); code-split vendor chunks
   src/
     main.tsx, AppShell.tsx shell: top nav / bottom nav, health pill, theme, shortcuts, lazy routes (wouter)
     api/                   the ONLY data door (contract: docs/API.md)

@@ -34,7 +34,8 @@ If `node --version` prints a `dyld: Library not loaded` error, Homebrew's Node i
 git clone <repo-url> finboard && cd finboard
 scripts/setup.sh
 ```
-Creates `.venv` (Python 3.12 via uv), installs the backend, builds the dashboard UI into `frontend/dist`, creates
+Creates `.venv` (Python 3.12 via uv, from `.python-version`), installs the backend's pinned packages
+(`backend/requirements.lock`), builds the dashboard UI into `frontend/dist`, creates
 `data/` and `logs/`, copies `config.example.json` to `config.json`, installs the privacy pre-commit hook, and ends with
 `finboard doctor`. It exits non-zero if the UI couldn't be built.
 
