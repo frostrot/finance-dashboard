@@ -379,7 +379,7 @@ def claim_by_statement(con):
         if not free:
             continue
         last = free[-1]["date"]
-        snap = con.execute(f"""SELECT as_of, SUM(units), MAX(account_id) FROM holding_snapshot WHERE instrument_id=? AND {SNAP_INV} = ?
+        snap = con.execute("""SELECT as_of, SUM(units), MAX(account_id) FROM v_holding_statement WHERE instrument_id=? AND investor = ?
                                AND as_of >= ? GROUP BY as_of ORDER BY as_of LIMIT 1""", (iid, inv, last)).fetchone()
         if not snap:
             continue
@@ -402,8 +402,8 @@ def _depository_for(con, inv):
         return 0
     snap = {}
     brokers = {}
-    for r in con.execute(f"""SELECT instrument_id, account_id, units FROM holding_snapshot WHERE scope='depository' AND as_of=?
-                             AND instrument_id IS NOT NULL AND {SNAP_INV} = ?""", (latest, inv)):
+    for r in con.execute("""SELECT instrument_id, account_id, units FROM v_holding_statement WHERE scope='depository' AND as_of=?
+                             AND investor = ?""", (latest, inv)):
         snap[r[0]] = snap.get(r[0], 0) + r[2]
         if r[1]:
             brokers[r[0]] = r[1]
@@ -835,8 +835,8 @@ def platform_evidence(con):
              "depository": 0, "depository_split": 0, "unknown": 0}
     con.execute("DELETE FROM platform_allocation")
     brokers = {}
-    for r in con.execute("""SELECT instrument_id, account_id, as_of, SUM(units) units FROM holding_snapshot
-                            WHERE scope='depository' AND instrument_id IS NOT NULL AND account_id IS NOT NULL
+    for r in con.execute("""SELECT instrument_id, account_id, as_of, SUM(units) units FROM v_holding_statement
+                            WHERE scope='depository' AND account_id IS NOT NULL
                             GROUP BY instrument_id, account_id, as_of ORDER BY as_of"""):
         brokers.setdefault(r["instrument_id"], {}).setdefault(r["account_id"], []).append((r["as_of"], r["units"]))
     owner_of = {r[0]: r[1] or "" for r in con.execute("SELECT id, investor FROM account")}      # account -> investor ('' = user)

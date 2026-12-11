@@ -574,16 +574,31 @@ SELECT 'trade', t.id, t.uid, s.role, so.kind, so.key, COALESCE(r.channel, d.kind
 FROM trade_source s JOIN trade t ON t.id = s.trade_id JOIN source so ON so.id = s.source_id
 LEFT JOIN raw_message r ON r.id = so.raw_message_id LEFT JOIN document d ON d.id = so.document_id;
 
+DROP VIEW IF EXISTS v_holding_statement;
+CREATE VIEW v_holding_statement AS
+-- what the statements say each person held on a date, one figure per (broker, instrument): two statements of the same
+-- demat on the same date (a broker's DP holding statement and the depository's CAS) state one holding, not two;
+-- the latest stored statement wins. Rows within one statement still add up (several demats in one CAS).
+WITH per_doc AS (
+    SELECT h.document_id, COALESCE(json_extract(d.payload, '$.investor'), '') inv, h.scope, h.as_of, h.account_id,
+           h.instrument_id, SUM(h.units) units
+    FROM holding_snapshot h LEFT JOIN document d ON d.id = h.document_id
+    WHERE h.instrument_id IS NOT NULL GROUP BY h.document_id, h.scope, h.as_of, h.account_id, h.instrument_id
+), ranked AS (
+    SELECT p.*, ROW_NUMBER() OVER (PARTITION BY inv, scope, as_of, COALESCE(account_id, 0), instrument_id
+                                   ORDER BY document_id DESC) rn FROM per_doc p
+)
+SELECT document_id, inv investor, scope, as_of, account_id, instrument_id, units FROM ranked WHERE rn = 1;
+
 DROP VIEW IF EXISTS v_reconciliation;
 CREATE VIEW v_reconciliation AS
 -- each person's latest statement against that person's ledger only (investor '' = the user; core/investors.py)
-WITH docinv AS (SELECT id, COALESCE(json_extract(payload, '$.investor'), '') inv FROM document WHERE kind = 'cas_demat'),
-hs AS (SELECT h.*, COALESCE(d.inv, '') inv FROM holding_snapshot h LEFT JOIN docinv d ON d.id = h.document_id),
+WITH hs AS (SELECT h.*, h.investor inv FROM v_holding_statement h),
 latest AS (SELECT scope, inv, MAX(as_of) as_of FROM hs GROUP BY scope, inv),
 snap AS (
     SELECT h.instrument_id, MIN(h.account_id) account_id, h.scope, h.inv, h.as_of, SUM(h.units) source_units
     FROM hs h JOIN latest l ON l.scope = h.scope AND l.inv = h.inv AND l.as_of = h.as_of
-    WHERE h.instrument_id IS NOT NULL GROUP BY h.instrument_id, h.scope, h.inv, h.as_of
+    GROUP BY h.instrument_id, h.scope, h.inv, h.as_of
 ), led AS (
     SELECT s.instrument_id, s.scope, s.inv,
            ROUND(COALESCE((SELECT SUM(signed_units) FROM v_trades t WHERE t.instrument_id = s.instrument_id AND t.date <= s.as_of

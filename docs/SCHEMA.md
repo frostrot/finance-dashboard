@@ -196,6 +196,7 @@ separate choice: whether the holdings count in the user's totals.
 | `v_link_coverage` | link kind | `kind, eligible, linked` (Health page) |
 | `v_kind_violations` | txn breaking the kind matrix | `id, uid, date, account, account_type, direction, kind, amount_p, merchant_raw` |
 | `v_provenance` | (ledger row, source) | `entity (txn/trade), entity_id, entity_uid, role, source_kind, source_key, channel, raw_message_id, document_id, line, ref, received, sender, subject, file_name, rule` |
+| `v_holding_statement` | (person, scope, date, broker, instrument) stated by a statement | `document_id, investor ('' = the user), scope, as_of, account_id, instrument_id, units`. Two statements of the same demat on the same date (a broker's DP holding statement and the depository CAS) count once; the latest stored one wins. Rows within one statement add up. Depository completion, platform allocation and `v_reconciliation` read this, never `holding_snapshot` sums |
 | `v_reconciliation` | instrument in the latest depository/registrar statement | `instrument_id, instrument_key, instrument, account_id, platform, scope, as_of, source_units, ledger_units, ok, note` (ok also when units match once purchases from the last 3 days settle) |
 | `v_accounts` | account | `account_id, account_key, account, type, institution, last4, owner, status, included, closed, rows, alert_messages, first_date, last_date` (Health: unconfirmed accounts and their row counts) |
 | `v_jobs`, `v_unparsed`, `v_sender_coverage`, `v_documents` | data health | as named in `schema.py` |
