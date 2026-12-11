@@ -342,7 +342,17 @@ def _window_pass(con):
 
 # ---------------------------------------------------------------- 4. depository holdings
 def snapshot_instruments(con):
-    """Statement holdings whose instrument was first seen after the statement was stored get their id now."""
+    """Statement holdings whose instrument was first seen after the statement was stored get their id now. An ISIN a
+    statement prints beside a holding it names identifies that instrument for every other statement too (one security,
+    one ISIN), however differently another statement words its name."""
+    seen = {}
+    for isin, iid in con.execute("""SELECT DISTINCT isin, instrument_id FROM holding_snapshot
+                                    WHERE isin IS NOT NULL AND isin <> '' AND instrument_id IS NOT NULL"""):
+        seen.setdefault(isin, set()).add(iid)
+    for isin, iids in seen.items():
+        if len(iids) == 1 and E.find_instrument(con, None, isin) is None:
+            con.execute("INSERT OR IGNORE INTO instrument_alias(alias, instrument_id, kind) VALUES (?, ?, 'isin')",
+                        (isin, next(iter(iids))))
     for h in con.execute("SELECT id, instrument_hint, isin FROM holding_snapshot WHERE instrument_id IS NULL").fetchall():
         iid = E.find_instrument(con, h["instrument_hint"], h["isin"])
         if iid:
@@ -411,6 +421,9 @@ def _depository_for(con, inv):
             brokers[r[0]] = r[1]
     ever_broker = {r[0] for r in con.execute(f"""SELECT DISTINCT instrument_id FROM holding_snapshot WHERE account_id IS NOT NULL
                                                  AND instrument_id IS NOT NULL AND {SNAP_INV} = ?""", (inv,))}
+    # statement rows we could not match to an instrument: a holding missing from `snap` may be one of them
+    unresolved = {r[0] or "" for r in con.execute(f"""SELECT isin FROM holding_snapshot WHERE scope='depository' AND as_of=?
+                                                      AND instrument_id IS NULL AND {SNAP_INV} = ?""", (latest, inv))}
     n = 0
     # every security the depository holds is complete in its statement: listed shares, and whatever else this person's
     # statements have ever listed (bonds such as SGBs, unlisted shares, ETFs); funds follow the rule below
@@ -435,6 +448,8 @@ def _depository_for(con, inv):
             target = snap[iid]
         elif units > 1e-6 and (iid in ever_broker or not con.execute(f"SELECT 1 FROM trade WHERE instrument_id=? AND date>? AND {INV}",
                                                                       (iid, latest, inv)).fetchone()):
+            if unresolved and _maybe_listed(con, iid, unresolved):
+                continue                       # the statement may list it under a name we could not match: unknown
             target = 0.0
         else:
             continue
@@ -453,6 +468,15 @@ def _depository_for(con, inv):
             con.execute("UPDATE trade SET account_id=? WHERE id=?", (broker if isinstance(broker, int) else broker[0], tid))
         n += 1
     return n
+
+
+def _maybe_listed(con, iid, unresolved):
+    """Could an unmatched statement row (by ISIN; '' = a row with none) be this instrument?"""
+    isins = {r[0] for r in con.execute("""SELECT isin FROM instrument WHERE id=? AND isin IS NOT NULL
+                                          UNION SELECT alias FROM instrument_alias WHERE instrument_id=? AND kind='isin'
+                                          UNION SELECT isin FROM holding_snapshot WHERE instrument_id=? AND isin IS NOT NULL""",
+                                       (iid, iid, iid)) if r[0]}
+    return "" in unresolved or not isins or bool(isins & unresolved)
 
 
 def _nice_ratio(r):

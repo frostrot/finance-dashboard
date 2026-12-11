@@ -196,3 +196,33 @@ def test_her_demat_fund_sold_and_completed_without_a_registrar_statement(con):
     _her_dp(con, "2026-11-30", [("ALPHA", "INE000A01011", 30)], "dp-nov")          # fund sold since
     pipeline.resolve(con)
     assert holdings(con, "DELTA FUND") == {}
+
+
+def test_a_statement_naming_a_holding_differently_is_matched_by_isin(con):
+    """One statement calls a bond by its short name, the next by the issuer's long form: same ISIN, same holding."""
+    seed(con, [("2025-03-10", "EXAMPLE GOLD BOND 2025", "Buy", 10, 5000, "Gold")])
+    row = lambda name: [{"asset": name, "isin": "IN0020990001", "units": 10, "source": "CDSL", "broker": "Zerodha"}]
+    documents.save(con, "cas_demat", "dep-1", {"scope": "depository", "as_of": "2026-01-31",
+                                               "rows": row("EXAMPLE GOLD BOND 2025")}, "2026-01-31", "2026-01-31")
+    pipeline.resolve(con)
+    documents.save(con, "cas_demat", "dep-2", {"scope": "depository", "as_of": "2026-02-28",
+                                               "rows": row("GOVT OF INDIA#2.5% EXAMPLE GOLD BOND 2025-LOAN CODE 99999")}, "2026-02-28", "2026-02-28")
+    for _ in range(2):
+        pipeline.resolve(con)
+    assert holdings(con, "EXAMPLE GOLD BOND 2025") == {"Zerodha": 10.0}
+    assert con.execute("SELECT COUNT(*) FROM trade WHERE origin='cas_adjust'").fetchone()[0] == 0
+
+
+def test_an_unmatched_statement_row_never_zeroes_a_holding_it_may_be(con):
+    """A holding the ledger knows only by name is not sold off when the statement has a row nobody could match."""
+    seed(con, [("2025-03-10", "EXAMPLE BOND", "Buy", 10, 5000, "Gold"), ("2025-03-10", "ALPHA", "Buy", 5, 100, "Stocks")])
+    documents.save(con, "cas_demat", "dep-0", {"scope": "depository", "as_of": "2026-01-31", "rows": [
+        {"asset": "ALPHA", "isin": "INE000A01011", "units": 5, "source": "CDSL", "broker": "Zerodha"},
+        {"asset": "EXAMPLE BOND", "isin": None, "units": 10, "source": "CDSL", "broker": "Zerodha"}]}, "2026-01-31", "2026-01-31")
+    pipeline.resolve(con)
+    documents.save(con, "cas_demat", "dep-1", {"scope": "depository", "as_of": "2026-02-28", "rows": [
+        {"asset": "ALPHA", "isin": "INE000A01011", "units": 5, "source": "CDSL", "broker": "Zerodha"},
+        {"asset": "SOME LONG ISSUER NAME FOR A BOND", "isin": "IN0020990002", "units": 10, "source": "CDSL", "broker": "Zerodha"}]},
+                   "2026-02-28", "2026-02-28")
+    pipeline.resolve(con)
+    assert sum(holdings(con, "EXAMPLE BOND").values()) == 10.0                 # kept (its platform stays unknown)
