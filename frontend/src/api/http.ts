@@ -41,6 +41,7 @@ export const httpSource: DataSource = {
   overview: (period, s) => get("overview", { period }, s),
   networth: (s, closed) => get("networth", { include_closed: closed ? 1 : undefined }, s),
   history: (step, from, s) => get("networth/history", { step, from }, s),
+  moves: s => get("networth/moves", {}, s),
   cashflow: (o, s) => get("cashflow", { period: o.period, compare: o.compare, split: o.split, top: o.top, ...f(o.filters) }, s),
   tree: (kind, o, s) => get(kind, { period: o.period, compare: o.compare, levels: o.levels, top: o.top, ...f(o.filters) }, s),
   txns: (filters, o = {}, s) => get("txns", { ...f(filters), limit: o.limit, offset: o.offset, sort: o.sort, dir: o.dir, facets: o.facets === false ? "0" : "1" }, s),

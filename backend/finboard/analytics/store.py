@@ -159,6 +159,15 @@ def trades(con, instrument=None, asset_class=None, platform=None, limit=None, as
     return out
 
 
+
+def trade_arrivals(con, include_family=False):
+    """Every trade's signed units with `stored`: when the earliest message or document behind it reached finboard
+    (v_provenance.stored; None for a trade with no stored source). Same household filter as `trades`."""
+    w = "" if include_family else " WHERE (t.included IS NULL OR t.included = 1 OR t.owner = 'self')"
+    return _rows(con, f"""SELECT t.id, t.instrument_key, t.instrument, t.asset_class, t.date, t.signed_units,
+                                 (SELECT MIN(p.stored) FROM v_provenance p WHERE p.entity = 'trade' AND p.entity_id = t.id) stored
+                          FROM v_trades t{w} ORDER BY t.date, t.id""")
+
 def price_rows(con):
     """All prices keyed by instrument_key, ordered (the valuation engine's price book)."""
     return _rows(con, "SELECT instrument_key AS asset, date, price FROM v_prices ORDER BY instrument_key, date")

@@ -630,3 +630,49 @@ def test_nil_cost_monthly_credits_are_not_a_sip(monkeypatch):
                    "platform": "Example Exchange", "platform_key": "platform:example exchange"}
     monkeypatch.setattr(portfolio, "load_trades", lambda con: [t(months_ago(i, 28).isoformat()) for i in range(15, 0, -1)])
     assert investments.sips(None, today=TODAY)["rows"] == []
+
+
+def test_moves_split_market_new_trades_and_back_dated_imports(con):
+    """Since yesterday's snapshot: a price move, a trade dated today, and a statement imported today that adds an old
+    purchase (the kind of import that once doubled a holding) land in separate buckets that add up to the change."""
+    from finboard.analytics import moves, portfolio, store
+    assert moves.compute(con, portfolio.compute(con, today=TODAY), TODAY)["available"] is False
+    yday = (TODAY - dt.timedelta(days=1)).isoformat()
+    p0 = portfolio.compute(con, today=TODAY - dt.timedelta(days=1))
+    slim = {k: p0[k] for k in ("net_worth", "investments", "invested", "cash", "card_due", "xirr")}
+    slim["classes"] = {x["class"]: x["value"] for x in p0["classes"]}
+    slim["holdings"] = {h["key"]: [h["units"], h["price"]] for h in p0["holdings"] if h["price"] is not None and h["class"] != "EPF"}
+    store.write_snapshot(con, yday, slim)
+
+    con.executemany("INSERT OR REPLACE INTO price(instrument_id, date, price) VALUES (?,?,?)",
+                    [(1, TODAY.isoformat(), 121), (2, TODAY.isoformat(), 820)])
+    con.execute("INSERT INTO trade(uid, account_id, instrument_id, date, type, units, price, amount_p, origin) "
+                "VALUES ('today-sip', 3, 1, ?, 'SIP', ?, 121, 1000000, 'alert')", (TODAY.isoformat(), 10000 / 121))
+    old = (TODAY - dt.timedelta(days=200)).isoformat()
+    doc = con.execute("INSERT INTO document(doc_key, kind, file_name, added, payload) VALUES ('stmt-x', 'tradebook', 'x.pdf', ?, '{}')",
+                      (TODAY.isoformat() + "T10:00:00",)).lastrowid
+    src = con.execute("INSERT INTO source(key, kind, document_id) VALUES ('doc:stmt-x#1', 'document', ?)", (doc,)).lastrowid
+    tid = con.execute("INSERT INTO trade(uid, account_id, instrument_id, date, type, units, price, amount_p, origin) "
+                      "VALUES ('old-buy', 4, 2, ?, 'Buy', 5, 600, 300000, 'document')", (old,)).lastrowid
+    con.execute("INSERT INTO trade_source(trade_id, source_id, role) VALUES (?, ?, 'created')", (tid, src))
+
+    p = portfolio.compute(con, today=TODAY)
+    m = moves.compute(con, p, TODAY)
+    assert m["available"] and m["base_date"] == yday
+    assert m["change"] == pytest.approx(p["net_worth"] - p0["net_worth"])
+    assert sum(m["buckets"].values()) == pytest.approx(m["change"])
+    row = {r["instrument"]["label"]: r for r in m["rows"]}
+    stock, fund = row["EXAMPLE"], row["Example Index Fund"]
+    assert stock["market"] == pytest.approx(5 * 20) and stock["back_dated"] == pytest.approx(5 * 820)
+    assert stock["new_trades"] == 0 and stock["units_then"] == pytest.approx(5)
+    assert fund["new_trades"] == pytest.approx(10000) and fund["back_dated"] == 0
+    assert fund["market"] == pytest.approx(fund["units_then"] * 1)
+    assert m["buckets"]["back_dated"] == pytest.approx(4100) and m["buckets"]["new_trades"] == pytest.approx(10000)
+    assert [g["instrument"]["label"] for g in m["gainers"]][:1] == ["Example Index Fund"]
+    assert m["note"] is None and all(r["other"] == 0 for r in m["rows"])
+
+    con.execute("DELETE FROM trade WHERE uid = 't1'")          # a trade that was in the baseline is removed
+    m = moves.compute(con, portfolio.compute(con, today=TODAY), TODAY)
+    fund = {r["instrument"]["label"]: r for r in m["rows"]}["Example Index Fund"]
+    assert fund["other"] < 0 and fund["market"] == pytest.approx(fund["units_then"] * 1)
+    assert sum(m["buckets"].values()) == pytest.approx(m["change"])

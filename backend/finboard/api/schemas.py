@@ -409,6 +409,57 @@ class NetworthHistory(M):
     classes: List[str]
 
 
+
+# ---------------------------------------------------------------- /api/networth/moves
+class MoveBuckets(M):                              # parts of the change since the baseline; they add up to it
+    market: Num                                    # held units x price change
+    new_trades: Num                                # trades dated after the baseline day, at today's price
+    back_dated: Num                                # older-dated trades whose evidence arrived after the baseline
+    cash: Num                                      # bank balances up, card dues down
+    other: Num                                     # not attributable from the ledger (valuations, corrections, removals)
+
+
+class MoveClass(M):
+    class_: str
+    value_then: Num
+    value_now: Num
+    change: Num
+    market: Num
+    new_trades: Num
+    back_dated: Num
+    other: Num
+
+
+class MoveRow(M):
+    instrument: Ref
+    class_: Optional[str]
+    platform: Optional[str]
+    units_then: Num
+    units_now: Num
+    price_then: OptNum
+    price_now: OptNum
+    value_then: OptNum
+    value_now: Num
+    market: Num
+    new_trades: Num
+    back_dated: Num
+    other: Num                                     # units changed with no trade behind it, at today's price
+    change: Num
+
+
+class Moves(M):
+    available: bool                                # false before the first earlier daily snapshot exists
+    base_date: Optional[str]                       # the day whose as-seen valuation is the baseline
+    base_net_worth: OptNum
+    net_worth: Num
+    change: OptNum
+    buckets: Optional[MoveBuckets]
+    classes: List[MoveClass]
+    rows: List[MoveRow]                            # priced holdings that moved, largest change first
+    gainers: List[MoveRow]                         # by market move
+    losers: List[MoveRow]
+    note: Optional[str]
+
 class ReturnRow(Perf):
     key: str
     label: str
@@ -876,7 +927,7 @@ class Error(M):
     hint: Optional[str] = None
 
 
-MODELS = {m.__name__: m for m in (Version, Meta, Overview, NetworthTree, NetworthHistory, Cashflow, Tree, TxnList,
+MODELS = {m.__name__: m for m in (Version, Meta, Overview, NetworthTree, NetworthHistory, Moves, Cashflow, Tree, TxnList,
                                   TxnDetail, Returns, Holding, Contributions, Sips, Allocation, Tax, Recurring,
                                   Accounts, Liabilities, Review, System, FireGoal, FireGoalSetup, RuleResult, SetupState,
                                   SmsState, SetupGmailResult, SetupIdentityResult, SetupOk, Error)}

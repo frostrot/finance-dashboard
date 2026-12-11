@@ -3,7 +3,7 @@
 // validated against the backend's pydantic models by scripts/validate-mock.mjs. All names and amounts are invented.
 import type {
   Account, Accounts, Allocation, Attention, Card, Cashflow, Facet, Holding, HistoryPoint, Liabilities, Lot, Meta, Metric, MonthRow,
-  MonthStatus, NetworthHistory, NetworthNode, NetworthTree, Overview, Period, Recurring, Ref, ReturnRow, Returns, Stream, System, Tax,
+  Moves, MonthStatus, MoveRow, NetworthHistory, NetworthNode, NetworthTree, Overview, Period, Recurring, Ref, ReturnRow, Returns, Stream, System, Tax,
   TradeRow, Tree, TreeNode, Txn, TxnDetail, TxnList, Upcoming, Version,
 } from "./types.gen";
 import type { CashflowOpts, DataSource, Filters, TreeOpts, TxnOpts } from "./source";
@@ -591,6 +591,34 @@ function liabilities(): Liabilities {
     loans: [{ key: "debit:m900:bank:example:1234:monthly", name: "Car loan EMI (Example Bank)", emi: 18450, period: "monthly", next: localIso(addDays(TODAY, 9)), status: "active", since: localIso(addDays(TODAY, -400)), payments: 13, account: acctRef(BANK) }] };
 }
 
+// ------------------------------------------------------------------ net worth moves since yesterday
+function moves(): Moves {
+  const d = db();
+  const priced = d.hold.filter(h => !h.p.ins.unitless && h.px != null).slice(0, 8);
+  const rows: MoveRow[] = priced.map((h, i) => {
+    const r = ((i * 37) % 7 - 3) / 100;                        // a deterministic -3%..+3% day
+    const pNow = h.px!, pThen = pNow / (1 + r);
+    const back = i === 2 ? Math.round(h.units / 4) : 0;        // one statement import that adds an old purchase
+    const uThen = h.units - back;
+    const row = { instrument: { key: h.p.ins.key, label: h.p.ins.label }, class: h.p.ins.cls, platform: h.p.ins.platform.label,
+      units_then: uThen, units_now: h.units, price_then: pThen, price_now: pNow, value_then: uThen * pThen, value_now: h.units * pNow,
+      market: uThen * (pNow - pThen), new_trades: 0, back_dated: back * pNow, other: 0, change: 0 };
+    return { ...row, change: row.market + row.back_dated };
+  }).sort((a, b) => Math.abs(b.change) - Math.abs(a.change));
+  const classes = [...new Set(rows.map(r => r.class!))].map(c => {
+    const rs = rows.filter(r => r.class === c);
+    const s = (f: "market" | "new_trades" | "back_dated" | "change") => rs.reduce((a, r) => a + r[f], 0);
+    const now = d.hold.filter(h => h.p.ins.cls === c).reduce((a, h) => a + h.value, 0);
+    return { class: c, value_then: now - s("change"), value_now: now, change: s("change"), market: s("market"), new_trades: s("new_trades"), back_dated: s("back_dated"), other: 0 };
+  });
+  const sum = (f: "market" | "back_dated") => rows.reduce((a, r) => a + r[f], 0);
+  const buckets = { market: sum("market"), new_trades: 0, back_dated: sum("back_dated"), cash: -1840, other: 312 };
+  const change = Object.values(buckets).reduce((a, b) => a + b, 0);
+  const byMarket = [...rows].sort((a, b) => b.market - a.market);
+  return { available: true, base_date: localIso(addDays(TODAY, -1)), base_net_worth: d.investments + d.cash - d.cardOut - change, net_worth: d.investments + d.cash - d.cardOut,
+    change, buckets, classes, rows, gainers: byMarket.filter(r => r.market > 0).slice(0, 5), losers: byMarket.filter(r => r.market < 0).reverse().slice(0, 5), note: null };
+}
+
 // ------------------------------------------------------------------ overview, meta, system
 function overview(period = "12m"): Overview {
   const d = db();
@@ -898,6 +926,7 @@ export const mockSource: DataSource = {
   overview: period => wait(overview(period)),
   networth: (_s, closed) => wait(networth(closed)),
   history: () => wait(history()),
+  moves: () => wait(moves()),
   cashflow: o => wait(cashflow(o)),
   tree: (kind, o) => wait(tree(kind, o)),
   txns(filters: Filters, opts: TxnOpts = {}): Promise<TxnList> {
@@ -945,7 +974,7 @@ export async function fixtures(): Promise<[string, unknown][]> {
   const inst = (await s.investments("instrument")).rows[0].key;
   return [
     ["Version", await s.version()], ["Meta", await s.meta()], ["System", await s.system()], ["Overview", await s.overview()],
-    ["NetworthTree", await s.networth()], ["NetworthHistory", await s.history()],
+    ["NetworthTree", await s.networth()], ["NetworthHistory", await s.history()], ["Moves", await s.moves()],
     ["Cashflow", await s.cashflow({ period: "24m" })], ["Cashflow", await s.cashflow({ period: "12m", compare: "prev", filters: { category: catRef("Groceries").key! } })],
     ["Tree", await s.tree("spending", { period: "this_month" })], ["Tree", await s.tree("spending", { period: "12m", levels: "rail,merchant" })], ["Tree", await s.tree("income", { period: "3m" })],
     ["TxnList", await s.txns({ kind: "spend" }, { limit: 20 })], ["TxnDetail", await s.txn(first.id)],

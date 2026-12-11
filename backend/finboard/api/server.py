@@ -9,7 +9,7 @@ import time
 
 from flask import Flask, jsonify, request, send_from_directory
 
-from ..analytics import cashflow, frame, goals, hierarchy, investments, portfolio, recurring, store, summary
+from ..analytics import cashflow, frame, goals, hierarchy, investments, moves, portfolio, recurring, store, summary
 from ..analytics.accounts import accounts, liabilities
 from ..analytics.periods import add_months, month_keys, resolve as resolve_period
 from ..analytics.taxonomy import RAIL_LABELS, Taxonomy, settings as load_settings
@@ -308,6 +308,13 @@ def api_networth_history():
     return respond("NetworthHistory", {"points": pts, "step": step, "materialized": bool(pts),
                                        "classes": sorted({k for h in pts for k in h["classes"]})})
 
+
+
+@app.get("/api/networth/moves")
+def api_networth_moves():
+    """What moved net worth since the last daily snapshot: market, new trades, back-dated imports, cash, other."""
+    c = Ctx()
+    return respond("Moves", moves.compute(c.con, get_portfolio(c.con), c.t))
 
 # ---------------------------------------------------------------- cash flow
 @app.get("/api/cashflow")

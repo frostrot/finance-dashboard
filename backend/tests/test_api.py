@@ -42,7 +42,7 @@ def client(db, monkeypatch):
 
 
 ENDPOINTS = ["/api/health", "/api/version", "/api/meta", "/api/overview", "/api/networth",
-             "/api/networth/history", "/api/networth/history?step=month", "/api/cashflow",
+             "/api/networth/history", "/api/networth/history?step=month", "/api/networth/moves", "/api/cashflow",
              "/api/cashflow?period=6m&compare=prev&split=category", "/api/spending", "/api/spending?compare=prev,yoy,avg",
              "/api/income", "/api/txns", "/api/txns?facets=0", "/api/txns/1", "/api/investments",
              "/api/investments?group_by=platform", "/api/investments?group_by=instrument",
@@ -245,6 +245,24 @@ def test_unmaterialised_db_still_answers(client, db):
     assert r["materialized"] is False and r["streams"]
     assert client.get("/api/networth/history").json["materialized"] is False
 
+
+
+def test_moves_against_yesterdays_snapshot(client, db):
+    import datetime as dt
+    from finboard.analytics import store
+    assert client.get("/api/networth/moves").json["available"] is False
+    yday = (TODAY - dt.timedelta(days=1)).isoformat()
+    store.write_snapshot(db, yday, {"net_worth": 1000.0, "investments": 900.0, "invested": 800.0, "cash": 300.0,
+                                    "card_due": 200.0, "xirr": None, "classes": {"Mutual Funds": 600.0, "Stocks": 300.0}})
+    db.execute("INSERT OR REPLACE INTO price(instrument_id, date, price) VALUES (2, ?, 810)", (TODAY.isoformat(),))
+    db.commit()
+    from finboard.api import server
+    server._cache.clear()
+    m = client.get("/api/networth/moves").json
+    assert m["available"] and m["base_date"] == yday
+    assert abs(sum(m["buckets"].values()) - m["change"]) < 1e-6
+    assert [r["instrument"]["label"] for r in m["rows"]] == ["EXAMPLE"] and m["rows"][0]["market"] == 5 * 10
+    assert m["note"]                                       # an old-format baseline says its prices are reconstructed
 
 # ---------------------------------------------------------------- goals and the rule write (round 2)
 def test_fire_endpoint(client, db):

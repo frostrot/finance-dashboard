@@ -576,5 +576,7 @@ def snapshot(con=None):
     s = compute(con)
     slim = {k: s[k] for k in ("net_worth", "investments", "invested", "cash", "card_due", "xirr")}
     slim["classes"] = {x["class"]: x["value"] for x in s["classes"]}
+    # each priced holding as seen now: tomorrow's "since yesterday" compares against exactly this (analytics/moves.py)
+    slim["holdings"] = {h["key"]: [h["units"], h["price"]] for h in s["holdings"] if h["price"] is not None and h["class"] not in VALUED}
     store.write_snapshot(con, dt.date.today().isoformat(), slim)
     return s

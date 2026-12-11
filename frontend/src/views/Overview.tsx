@@ -4,6 +4,7 @@ import { useAccountsWithClosed, useFire, useHistory } from "../api/client";
 import { ClosedToggle } from "../components/Closed";
 import { FiProgress } from "../components/FiProgress";
 import { GettingStarted } from "../components/GettingStarted";
+import { SinceYesterday } from "../components/SinceYesterday";
 import { hasData, isSetupKind, setupSteps } from "../lib/setup";
 import { useData, type Snapshot } from "../api/DataContext";
 import type { Metric } from "../api/types";
@@ -52,6 +53,7 @@ export default function Overview() {
     <Page>
       <GettingStarted steps={steps} />
       <Hero d={d} />
+      {ready && <SinceYesterday />}
       {ready && <Trend />}
       {ready && <Section title="Where it sits, and this month" note="Allocation against your targets, and how this month’s cash flow is pacing.">
         <div className="grid g-2"><Allocation d={d} /><ThisMonth d={d} /></div>
