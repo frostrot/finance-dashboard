@@ -99,6 +99,21 @@ def test_depository_statements_complete_each_person_separately(con):
     assert ok == {(None, 1), ("Jane", 1)}
 
 
+
+def test_two_statements_of_one_demat_on_one_date_count_once(con):
+    """A broker's DP holding statement and the depository's CAS for the same month state the same holding."""
+    seed(con, [("2026-01-05", "ALPHA", "Buy", 10, 100, "Stocks")])
+    rows = lambda src: [{"asset": "ALPHA", "isin": "INE000A01011", "units": 10, "source": src, "broker": "Upstox"}]
+    documents.save(con, "cas_demat", "dp-jane", {"scope": "depository", "as_of": "2026-02-28", "investor": "Jane",
+                                                 "rows": rows("DP holding statement")}, "2026-02-28", "2026-02-28")
+    documents.save(con, "cas_demat", "cdsl-jane", {"scope": "depository", "as_of": "2026-02-28", "investor": "Jane",
+                                                   "rows": rows("CDSL UPSTOX")}, "2026-02-28", "2026-02-28")
+    for _ in range(2):
+        pipeline.resolve(con)
+    assert holdings(con, "ALPHA") == {"Upstox (Jane)": 10.0}
+    assert con.execute("SELECT COUNT(*) FROM trade WHERE origin='cas_adjust'").fetchone()[0] == 0
+    assert [tuple(r) for r in con.execute("SELECT source_units, ok FROM v_reconciliation")] == [(10.0, 1)]
+
 def test_document_owner(con, monkeypatch):
     from finboard.store.inbox import doc_investor
     assert doc_investor({"mailbox": "family"}) == "Jane"
