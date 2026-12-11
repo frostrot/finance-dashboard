@@ -402,9 +402,11 @@ def _depository_for(con, inv):
         return 0
     snap = {}
     brokers = {}
-    for r in con.execute("""SELECT instrument_id, account_id, units FROM v_holding_statement WHERE scope='depository' AND as_of=?
-                             AND investor = ?""", (latest, inv)):
+    stated_by = {}                     # the statement whose figure an adjustment applies (its source)
+    for r in con.execute("""SELECT instrument_id, account_id, units, document_id FROM v_holding_statement WHERE scope='depository'
+                             AND as_of=? AND investor = ? ORDER BY document_id""", (latest, inv)):
         snap[r[0]] = snap.get(r[0], 0) + r[2]
+        stated_by[r[0]] = r[3]
         if r[1]:
             brokers[r[0]] = r[1]
     ever_broker = {r[0] for r in con.execute(f"""SELECT DISTINCT instrument_id FROM holding_snapshot WHERE account_id IS NOT NULL
@@ -442,7 +444,8 @@ def _depository_for(con, inv):
         px = price_on(con, iid, latest) or 0
         tid = add(con, iid, latest, "Sell" if diff > 0 else "Buy", abs(diff), px, P(abs(diff) * px), "cas_adjust",
                   investors.tag(None, inv) if inv else None,
-                  note=f"depository {target:g} vs ledger {units:g} on {latest}; exit/entry date unknown", document_id=doc)
+                  note=f"depository {target:g} vs ledger {units:g} on {latest}; exit/entry date unknown",
+                  document_id=stated_by.get(iid, doc))
         broker = brokers.get(iid) or con.execute(       # gone since: the broker that last held it
             f"""SELECT account_id FROM holding_snapshot WHERE scope='depository' AND instrument_id=? AND account_id IS NOT NULL
                 AND {SNAP_INV} = ? ORDER BY as_of DESC LIMIT 1""", (iid, inv)).fetchone()

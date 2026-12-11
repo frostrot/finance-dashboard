@@ -132,7 +132,16 @@ Each metric carries its `formula` and `inputs`, so the UI can explain any number
 |---|---|---|
 | `/api/networth` | | `NetworthTree` |
 | `/api/networth/history` | `step=day\|week\|month` (default week), `from=YYYY-MM-DD` | `NetworthHistory` |
+| `/api/networth/moves` | | `Moves` |
 
+
+`Moves` compares today's valuation with the latest earlier daily snapshot (the valuation as seen that day) and splits the
+change into `buckets` that add up to it: `market` (units already held × price change), `new_trades` (trades dated after
+the baseline day), `back_dated` (older-dated trades whose message or document reached finboard after it: an import or
+correction), `cash` (bank balances less card dues) and `other` (what the ledger cannot attribute: dated EPF/NPS/PPF
+valuations, unpriced holdings, trades changed or removed). `classes` gives the same split per asset class, `rows` per
+priced holding, `gainers` and `losers` the top five by market move. Before a first earlier snapshot exists,
+`available` is false and `note` says why.
 The tree runs Net worth → asset class (incl. `Cash`) → platform → instrument, plus a negative `Credit cards` node
 (`liability: true`) → card. Each investment node has `value, invested, gain, gain_pct, xirr, xirr_basis,
 annualised, xirr_reliable, day_change, st_gain, lt_gain, count, first_flow, share_total`. Class nodes add

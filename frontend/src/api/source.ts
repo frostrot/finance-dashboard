@@ -2,7 +2,7 @@
 // (types.gen.ts). Two implementations: http.ts (the backend) and mock.ts (a synthetic investor that produces the
 // same types, checked at compile time and validated against the backend schemas by scripts/validate-mock.mjs).
 import type {
-  Accounts, Allocation, Cashflow, Holding, Liabilities, Meta, NetworthHistory, NetworthTree, Overview, Recurring,
+  Accounts, Allocation, Cashflow, Holding, Liabilities, Meta, Moves, NetworthHistory, NetworthTree, Overview, Recurring,
   Returns, Review, System, Tax, Tree, TxnDetail, TxnList, Version,
 } from "./types.gen";
 import type { FireGoal, FireGoalSetup, RuleResult } from "./types.gen";
@@ -29,6 +29,8 @@ export interface DataSource {
   /** lists hide closed rows (₹0, nothing held) and report `hidden_closed`; includeClosed brings them back */
   networth(signal?: AbortSignal, includeClosed?: boolean): Promise<NetworthTree>;
   history(step?: "day" | "week" | "month", from?: string, signal?: AbortSignal): Promise<NetworthHistory>;
+  /** What moved net worth since the last daily snapshot: market, new trades, back-dated imports, cash, other. */
+  moves(signal?: AbortSignal): Promise<Moves>;
   cashflow(o: CashflowOpts, signal?: AbortSignal): Promise<Cashflow>;
   tree(kind: "spending" | "income", o: TreeOpts, signal?: AbortSignal): Promise<Tree>;
   txns(filters: Filters, opts?: TxnOpts, signal?: AbortSignal): Promise<TxnList>;

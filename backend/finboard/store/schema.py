@@ -565,12 +565,13 @@ CREATE VIEW v_provenance AS
 SELECT 'txn' entity, t.id entity_id, t.uid entity_uid, s.role, so.kind source_kind, so.key source_key,
        COALESCE(r.channel, d.kind) channel, so.raw_message_id, so.document_id, so.line, r.ref,
        COALESCE(r.received, d.received) received, COALESCE(r.sender, d.sender) sender, COALESCE(r.subject, d.subject) subject,
-       d.file_name, so.rule
+       d.file_name, so.rule, COALESCE(r.captured, d.added) stored
 FROM txn_source s JOIN txn t ON t.id = s.txn_id JOIN source so ON so.id = s.source_id
 LEFT JOIN raw_message r ON r.id = so.raw_message_id LEFT JOIN document d ON d.id = so.document_id
 UNION ALL
 SELECT 'trade', t.id, t.uid, s.role, so.kind, so.key, COALESCE(r.channel, d.kind), so.raw_message_id, so.document_id, so.line, r.ref,
-       COALESCE(r.received, d.received), COALESCE(r.sender, d.sender), COALESCE(r.subject, d.subject), d.file_name, so.rule
+       COALESCE(r.received, d.received), COALESCE(r.sender, d.sender), COALESCE(r.subject, d.subject), d.file_name, so.rule,
+       COALESCE(r.captured, d.added)
 FROM trade_source s JOIN trade t ON t.id = s.trade_id JOIN source so ON so.id = s.source_id
 LEFT JOIN raw_message r ON r.id = so.raw_message_id LEFT JOIN document d ON d.id = so.document_id;
 

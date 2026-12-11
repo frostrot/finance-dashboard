@@ -346,12 +346,62 @@ export interface MonthStatus {
   gaps: Ref[];
 }
 
+export interface MoveBuckets {
+  market: number;
+  new_trades: number;
+  back_dated: number;
+  cash: number;
+  other: number;
+}
+
+export interface MoveClass {
+  class: string;
+  value_then: number;
+  value_now: number;
+  change: number;
+  market: number;
+  new_trades: number;
+  back_dated: number;
+  other: number;
+}
+
+export interface MoveRow {
+  instrument: Ref;
+  class: string | null;
+  platform: string | null;
+  units_then: number;
+  units_now: number;
+  price_then: number | null;
+  price_now: number | null;
+  value_then: number | null;
+  value_now: number;
+  market: number;
+  new_trades: number;
+  back_dated: number;
+  other: number;
+  change: number;
+}
+
 export interface Mover {
   category: Ref;
   this_month: number;
   avg_to_date: number;
   delta: number;
   filters: Record<string, string | number>;
+}
+
+export interface Moves {
+  available: boolean;
+  base_date: string | null;
+  base_net_worth: number | null;
+  net_worth: number;
+  change: number | null;
+  buckets: MoveBuckets | null;
+  classes: MoveClass[];
+  rows: MoveRow[];
+  gainers: MoveRow[];
+  losers: MoveRow[];
+  note: string | null;
 }
 
 export interface NetWorthSummary {
