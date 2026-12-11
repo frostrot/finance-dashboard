@@ -100,6 +100,7 @@ def alerts(con):
             twin = by_ref.get((f["account_id"], f["ref"], f["direction"]))              # key 1: network reference
         if not twin:
             bal = f["balance_after_p"]
+            fits = []
             for r in same:                         # key 2: no reference on a side
                 if (r["ref"] and f["ref"]) or (r["merchant_raw"] or "").startswith("Card payment via "):
                     continue
@@ -117,14 +118,17 @@ def alerts(con):
                     close = r["ts"] == f["ts"] and ((r["bal"] is None) != (bal is None) or (bal is not None and r["bal"] == bal))
                     sameday = False
                 if close or sameday:
-                    twin = r
-                    break
+                    fits.append((f["source"] in r["chans"], gap, len(fits), r))
+            # one-to-one: the closest row this channel has not reported yet. Three debits of one amount seconds apart
+            # each have their own SMS; the first that fits is only the right one when it is also the closest.
+            twin = min(fits, key=lambda x: x[:3])[3] if fits else None
         if not twin:
             same_day = [r for r in same if _day(r["ts"]) == _day(f["ts"])]
             if same_day and (f["confirmation"] or any("credited to beneficiary" in (r["description"] or "") for r in same_day)):
                 twin = same_day[0]
         if twin:
             src(con, twin["id"], f, "duplicate")
+            twin["chans"].add(f["source"])
             if f["balance_after_p"] is not None and twin["bal"] is None:     # the balance text completes the payee text
                 twin["bal"] = f["balance_after_p"]
                 con.execute("UPDATE txn SET balance_after_p=? WHERE id=?", (f["balance_after_p"], twin["id"]))
@@ -137,7 +141,7 @@ def alerts(con):
         tid = _add_txn(con, f, "alert")
         row = {"id": tid, "direction": f["direction"], "amount_p": f["amount_p"], "ref": f["ref"], "source": f["source"],
                "ts": f["ts"], "merchant_raw": f["merchant_raw"], "description": f["description"], "raw": f["raw_message_id"],
-               "bal": f["balance_after_p"]}
+               "bal": f["balance_after_p"], "chans": {f["source"]}}
         by_amt.setdefault((f["account_id"], f["direction"], f["amount_p"]), []).append(row)
         if f["ref"]:
             by_ref.setdefault((f["account_id"], f["ref"], f["direction"]), row)

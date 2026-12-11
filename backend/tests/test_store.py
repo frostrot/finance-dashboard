@@ -25,10 +25,10 @@ def con(tmp_path, monkeypatch):
 N = [0]
 
 
-def alert(con, account, direction, amount, merchant, ts, ref=None, core="", channel="sms", account_type=None):
+def alert(con, account, direction, amount, merchant, ts, ref=None, core="", channel="sms", account_type=None, received=None):
     N[0] += 1
     rid = f"sms:test-{N[0]}" if channel == "sms" else f"<m{N[0]}@example.com>"
-    store.capture(con, rid, channel, dt.datetime.fromisoformat(ts), "alerts@example.com", "" if channel == "sms" else "Alert", "synthetic")
+    store.capture(con, rid, channel, dt.datetime.fromisoformat(received or ts), "alerts@example.com", "" if channel == "sms" else "Alert", "synthetic")
     raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (rid,)).fetchone()[0]
     store.store(con, {"kind": "txn", "ts": ts, "account": account, "account_type": account_type or ("card" if " CC " in account else "bank"),
                       "direction": direction, "amount": amount, "merchant": merchant, "core": core or merchant, "ref": ref},
@@ -48,6 +48,19 @@ def test_sms_and_email_of_one_payment_are_one_row_with_two_sources(con):
     assert len(rows) == 1 and rows[0]["amount_p"] == 50000 and rows[0]["sources"] == 2
     roles = sorted(r["role"] for r in con.execute("SELECT role FROM v_provenance WHERE entity='txn'"))
     assert roles == ["duplicate", "primary"]
+
+
+def test_each_sms_joins_its_own_email_when_one_amount_is_debited_seconds_apart(con):
+    # three auto-debits of one amount within a minute; the e-mails arrive first, the texts half an hour later
+    times = ("2026-01-05T07:28:57", "2026-01-05T07:29:03", "2026-01-05T07:29:23")
+    for t in times:
+        alert(con, "Acme Bank xx1234", "debit", 40000, "BROKER LTD", t, channel="email")
+    for t in times:
+        alert(con, "Acme Bank xx1234", "debit", 40000, "BROKER LTD", t, channel="sms", received="2026-01-05T08:06:40")
+    pipeline.resolve(con)
+    rows = sorted(ledger(con).values(), key=lambda r: r["ts"])
+    assert [r["ts"] for r in rows] == list(times)
+    assert [r["sources"] for r in rows] == [2, 2, 2]
 
 
 def test_card_payment_settlement_links_bank_debit_to_card_credit(con):

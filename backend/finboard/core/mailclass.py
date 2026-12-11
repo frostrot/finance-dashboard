@@ -127,15 +127,24 @@ def sms_header(handle):
     return m.group(1).upper() if m else None
 
 
+def sms_skip_reason(handle, body):
+    """Why an SMS is not finance (None when it is): 'person', 'no text', 'otp', 'offer' or 'no finance wording'."""
+    if not sms_header(handle):
+        return "person"
+    if not body:
+        return "no text"
+    if _SMS_OTP.search(body):
+        return "otp"
+    ident, amt, terms = bool(MASKED.search(body)), bool(AMOUNT.search(body)), bool(TERMS.search(body))
+    if PROMO.search(body) and not ident:
+        return "offer"
+    return None if (terms and (ident or amt)) or (ident and amt) else "no finance wording"
+
+
 def is_finance_sms(handle, body):
     """Business SMS about money, judged by content: an amount or masked account/card number plus finance wording,
     or both an amount and a masked number. OTPs and offers without an account reference are not."""
-    if not sms_header(handle) or not body or _SMS_OTP.search(body):
-        return False
-    ident, amt, terms = bool(MASKED.search(body)), bool(AMOUNT.search(body)), bool(TERMS.search(body))
-    if PROMO.search(body) and not ident:
-        return False
-    return (terms and (ident or amt)) or (ident and amt)
+    return sms_skip_reason(handle, body) is None
 
 
 def sender_header_words(header):

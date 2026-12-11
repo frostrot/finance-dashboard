@@ -101,6 +101,12 @@ _CARD_SPEND += [
     # (12-hour clock: the time is left to the mail's receive time rather than misread as 24-hour)
     r"(?P<cur>Rs\.?|INR) ?(?P<amt>[\d,]+(?:\.\d+)?) was spent on your [\w ]*?Card [xX]{2}(?P<l4>\d{4}) on (?P<d>\d\d-[A-Za-z]{3}-\d\d) [\d:]{8} ?(?:AM|PM)? at (?P<m>.+?)\. Your",
 ]
+_CARD_SPEND += [
+    # "Spent INR 1,234.00 on your Acme Credit Card 1234. SHOP NAME CITY IN at 15-03-2026 22:01:01 Avl. Limit INR ...":
+    # the card number printed bare, merchant before the date
+    r"Spent (?P<cur>Rs\.?|INR|₹|[A-Z]{3}) ?(?P<amt>[\d,]+(?:\.\d+)?) on your [\w ]{0,40}?Card (?:no\.? |ending (?:with |in )?)?"
+    r"(?:XX|x+|\*+)?(?P<l4>\d{4})\.? (?P<m>.+?) at (?P<d>\d\d-\d\d-\d{4}) (?P<t>\d\d:\d\d:\d\d)",
+]
 _CARD_PAY = [
     r"(?:Rs|INR)\.? ?(?P<amt>[\d,.]+) (?:has been )?credited to .*?Credit Card (?:no\.? )?XX(?P<l4>\d{4})(?: on (?P<d>[\w-]+))?",
     r"payment of INR (?P<amt>[\d,.]+) towards your .*?Card XX(?P<l4>\d{4})(?: on (?P<d>\d{1,2} \w{3},? \d{4}))?",
@@ -111,6 +117,9 @@ _CARD_PAY = [
 # not a bill payment, although it is "credited to" the card
 _CARD_REFUND_CREDITED = (r"(?:(?P<m>[A-Za-z][\w &.*'-]{1,40}?) )?refund of (?:INR|Rs\.?|₹) ?(?P<amt>[\d,]+(?:\.\d+)?) (?:has been |is )?"
                          r"credited to .*?Card (?:no\.? |ending (?:with )?)?(?:XX|x+|\*+)(?P<l4>\d{4})")
+# "Txn reversal of INR 240.51 at SHOP NAME was successful. Card no. XX1234": the merchant gave the money back
+_CARD_REVERSAL = (r"(?:Txn |Transaction )?reversal of (?:INR|Rs\.?|₹) ?(?P<amt>[\d,]+(?:\.\d+)?) at (?P<m>.+?) (?:was|is|has been) "
+                  r"successful\.?\s*Card (?:no\.? |ending (?:with )?)?(?:XX|x+|\*+)(?P<l4>\d{4})")
 _CARD_REFUND = r"(?:refund|reversal|credit|transaction) of ?(?:INR|Rs\.?) ?(?P<amt>[\d,.]+) (?:on your |.*?)Card (?:ending (?:with )?|no\.? )XX(?P<l4>\d{4})(?=.*(?:reversed|refund|credited))"
 
 
@@ -126,7 +135,7 @@ def card_alert(bank, subject, text, received):
             return [{"kind": "txn", "ts": dt.datetime.combine(when, t).isoformat(), "account": f"{bank} CC xx{g['l4']}",
                      "account_type": "card", "direction": "debit", "amount": money(g["amt"]), "currency": cur_code(g["cur"]),
                      "merchant": g["m"].strip()[:60], "core": m.group(0), "raw": text[:700]}]
-    m = re.search(_CARD_REFUND_CREDITED, text, re.I)
+    m = re.search(_CARD_REFUND_CREDITED, text, re.I) or re.search(_CARD_REVERSAL, text, re.I)
     if m:
         return [{"kind": "txn", "ts": received.isoformat(), "account": f"{bank} CC xx{m.group('l4')}", "account_type": "card",
                  "direction": "credit", "amount": money(m.group("amt")), "currency": "INR",
