@@ -99,14 +99,17 @@ def txn_span(con):
 
 def account_flow(con, account_id, after_ts):
     """Rows and sums (integer paise) on one account strictly after a timestamp (balance roll-forward, card cycles).
-    `payments_p` are card-side credits of kind card_payment: the card's own record of being paid (RULINGS C15)."""
+    `payments_p` are card-side credits of kind card_payment: the card's own record of being paid (RULINGS C15).
+    A card row a statement bills counts in that statement's cycle (after the timestamp's day when billed later), whatever
+    its own date: a cashback alerted the day after the statement date, a purchase on the statement date billed next."""
     r = con.execute("""SELECT COUNT(*) n,
                               COALESCE(SUM(CASE WHEN direction='credit' THEN amount_p ELSE -amount_p END),0) net_p,
                               COALESCE(SUM(CASE WHEN direction='debit' THEN amount_p ELSE 0 END),0) debit_p,
                               COALESCE(SUM(CASE WHEN direction='credit' THEN amount_p ELSE 0 END),0) credit_p,
                               COALESCE(SUM(CASE WHEN direction='credit' AND kind='card_payment' THEN amount_p ELSE 0 END),0) payments_p,
                               MAX(ts) last
-                       FROM v_ledger WHERE account_id=? AND ts>?""", (account_id, after_ts)).fetchone()
+                       FROM v_ledger WHERE account_id=? AND CASE WHEN billed_on IS NULL THEN ts > ? ELSE billed_on > substr(?, 1, 10) END""",
+                    (account_id, after_ts, after_ts)).fetchone()
     return dict(r)
 
 

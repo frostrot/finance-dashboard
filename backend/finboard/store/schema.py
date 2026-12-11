@@ -406,7 +406,10 @@ SELECT t.id, t.uid, t.ts, t.date, substr(t.ts, 1, 7) month,
        t.rail, t.ref, t.counterparty, t.balance_after_p, t.description, t.origin,
        lk1.kind link_kind, lk1.oid linked_txn_id, lk1.trade_id linked_trade_id, COALESCE(rf.refunded_p, 0) refunded_p,
        CASE WHEN t.kind IN ('card_payment','transfer') OR lk1.kind IN ('card_settlement','own_transfer') THEN 1 ELSE 0 END internal,
-       (SELECT COUNT(*) FROM txn_source s WHERE s.txn_id = t.id) sources
+       (SELECT COUNT(*) FROM txn_source s WHERE s.txn_id = t.id) sources,
+       -- the statement date of the card statement that bills this row: its cycle, whatever its own date says
+       (SELECT MIN(d.date_to) FROM txn_source x JOIN source s ON s.id = x.source_id JOIN document d ON d.id = s.document_id
+        WHERE x.txn_id = t.id AND d.kind = 'card_statement' AND json_extract(d.payload, '$.total_due') IS NOT NULL) billed_on
 FROM txn t JOIN account a ON a.id = t.account_id LEFT JOIN institution ins ON ins.id = a.institution_id
 LEFT JOIN category c ON c.id = t.category_id LEFT JOIN category g ON g.id = c.parent_id
 LEFT JOIN merchant m ON m.id = t.merchant_id LEFT JOIN lk1 ON lk1.tid = t.id LEFT JOIN rf ON rf.tid = t.id;
