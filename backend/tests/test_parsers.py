@@ -489,3 +489,27 @@ def test_card_spend_with_bare_card_number_and_merchant_before_date(sender, text,
 def test_card_txn_reversal_is_a_credit_from_the_merchant(sender, text, amount, card, merchant):
     r = one(sender, text)
     assert (r["account_type"], r["direction"], r["amount"], r["account"][-4:], r["merchant"]) == ("card", "credit", amount, card, merchant)
+
+
+SUMMARY_WITH_LINES = (
+    "Account Relationship Summary\nAccount Number : 00000000005678 Branch\nStatement From : 01/11/2026 To 30/11/2026 City\n"
+    "Savings Account Details\nOpening Balance : 1,000.00 Limit : 0.00\nTxn Date Narration Withdrawals Deposits Closing Balance\n"
+    "03/11/2026 ACH D- Example Clearing 2,000.00 0.00 -1,000.00\nCorp-ABC123 Value Dt 03/11/2026\nRef 000111\n"
+    "03/11/2026 ACH D- Example Clearing 0.00 2,000.00 1,000.00\nCorp-ABC123 Value Dt 03/11/2026\n"
+    "15/11/2026 IMPS-000222-JANE DOE-EXMP- 0.00 1,00,000.00 1,01,000.00\nxxxx1234-family Value Dt\n15/11/2026 Ref 000222\n"
+    "Page 2 of 2\n"
+    "01/12/2026 Interest paid till 30-NOV-2026 Value Dt 0.00 50.50 1,01,050.50\n30/11/2026\n"
+    "SUMMARY\nOpening Balance Debit Amount Credit Amount Closing Balance\n1,000.00 2,000.00 1,02,050.50 1,01,050.50\n")
+
+
+def test_summary_statement_lines_add_up_to_their_summary():
+    from finboard.sources.statements import summary_balances, summary_statements
+    assert summary_balances("Kotak", SUMMARY_WITH_LINES)[0]["balance"] == 101050.5
+    [st] = summary_statements("Kotak", SUMMARY_WITH_LINES)
+    assert (st["account"], st["date_from"], st["date_to"]) == ("Kotak Bank xx5678", "2026-11-01", "2026-11-30")
+    assert [(r["date"], r["direction"], r["amount"], r["balance"]) for r in st["rows"]] == [
+        ("2026-11-03", "debit", 2000.0, -1000.0), ("2026-11-03", "credit", 2000.0, 1000.0),
+        ("2026-11-15", "credit", 100000.0, 101000.0), ("2026-12-01", "credit", 50.5, 101050.5)]
+    assert st["rows"][0]["desc"] == "ACH D- Example Clearing Corp-ABC123 Ref 000111"
+    # a line that does not add up to the summary keeps the section a balance only
+    assert summary_statements("Kotak", SUMMARY_WITH_LINES.replace("0.00 1,00,000.00 1,01,000.00", "0.00 1,00,000.00 1,01,100.00")) == []

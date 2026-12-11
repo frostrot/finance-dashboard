@@ -589,3 +589,22 @@ def test_config_platforms_never_override_a_document(con):
     trades = portfolio.load_trades(con)
     plat = portfolio.platforms_for(con, trades, portfolio.cfg())
     assert plat[next(t["asset"] for t in trades if t["name"] == "ZETA")][0] == "Example Broker"
+
+
+def test_a_card_row_counts_in_the_cycle_whose_statement_bills_it(con):
+    """The statement of 10 May bills a cashback credited that day, but the card alerted it on 11 May; a purchase on
+    10 May itself is billed on the June statement. Each counts in the cycle of the statement that lists it."""
+    from finboard.analytics import store as astore, verify
+    alert(con, "Axis CC xx2222", "debit", 1000, "GROCER", "2026-05-02T10:00:00")
+    alert(con, "Axis CC xx2222", "credit", 50, "CASHBACK", "2026-05-11T09:00:00")
+    alert(con, "Axis CC xx2222", "debit", 300, "LATE SHOP", "2026-05-10T21:00:00")
+    for key, sdate, rows, due in (("may", "2026-05-10", [("2026-05-02", "GROCER", 1000, False), ("2026-05-10", "CASHBACK", 50, True)], 950),
+                                  ("jun", "2026-06-10", [("2026-05-10", "LATE SHOP", 300, False)], 1250)):
+        documents.save(con, "card_statement", key, {"account": "Axis CC xx2222", "total_due": due, "terms": {"statement_date": sdate},
+                       "rows": [{"date": d, "desc": m, "amount": a, "credit": c, "merchant": m} for d, m, a, c in rows]},
+                       rows[0][0], sdate, account="Axis CC xx2222")
+    pipeline.resolve(con)
+    aid = con.execute("SELECT id FROM account WHERE name LIKE '%2222%'").fetchone()[0]
+    f = astore.account_flow(con, aid, "2026-05-10T23:59:59")
+    assert (f["debit_p"], f["credit_p"]) == (30000, 0)          # the late purchase, not the cashback
+    assert [r["ok"] for r in verify.card_cycles(con) if r["account"].endswith("2222")] == [True]

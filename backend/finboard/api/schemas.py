@@ -414,9 +414,9 @@ class NetworthHistory(M):
 class MoveBuckets(M):                              # parts of the change since the baseline; they add up to it
     market: Num                                    # held units x price change
     new_trades: Num                                # trades dated after the baseline day, at today's price
-    back_dated: Num                                # older-dated trades whose evidence arrived after the baseline
+    back_dated: Num                                # data changes: older trades imported, corrected or removed since
     cash: Num                                      # bank balances up, card dues down
-    other: Num                                     # not attributable from the ledger (valuations, corrections, removals)
+    other: Num                                     # not attributable (dated valuations, unpriced holdings)
 
 
 class MoveClass(M):
@@ -442,8 +442,7 @@ class MoveRow(M):
     value_now: Num
     market: Num
     new_trades: Num
-    back_dated: Num
-    other: Num                                     # units changed with no trade behind it, at today's price
+    back_dated: Num                                # units changed with no in-window trade behind them, at today's price
     change: Num
 
 

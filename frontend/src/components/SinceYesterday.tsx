@@ -10,9 +10,9 @@ import { Card, Section, Stat } from "./ui";
 const BUCKETS: { key: keyof NonNullable<Moves["buckets"]>; label: string; note: string }[] = [
   { key: "market", label: "Market moves", note: "held units × price change" },
   { key: "new_trades", label: "New trades", note: "dated after the baseline day" },
-  { key: "back_dated", label: "Back-dated data", note: "older trades that arrived since: imports, corrections" },
+  { key: "back_dated", label: "Data changes", note: "older trades imported, corrected or removed since" },
   { key: "cash", label: "Cash and cards", note: "bank balances less card dues" },
-  { key: "other", label: "Not attributed", note: "EPF/NPS/PPF valuations, unpriced holdings, removed or changed trades" },
+  { key: "other", label: "Not attributed", note: "EPF/NPS/PPF valuations, unpriced holdings" },
 ];
 
 /** What moved net worth since the last daily snapshot, split so a price move never hides a data change. */
@@ -24,7 +24,7 @@ export function SinceYesterday() {
     return <Section title="Since yesterday"><Card><div className="empty">{d.note || "Unknown: there is no earlier daily snapshot to compare with."}</div></Card></Section>;
   const b = d.buckets;
   const big = Math.max(1000, Math.abs(d.change) * 0.25);
-  const dataRows = d.rows.filter(r => Math.abs(r.back_dated) >= 1 || Math.abs(r.other) >= 1);
+  const dataRows = d.rows.filter(r => Math.abs(r.back_dated) >= 1);
   return (
     <Section title="Since yesterday"
       note={<>Net worth <b className={d.change >= 0 ? "up" : "down"}>{signed(d.change)}</b> against the valuation as seen on {when(d.base_date!)} ({inr(d.base_net_worth)}). The parts below add up to it.{d.note ? <> {d.note}</> : null}</>}>
@@ -32,17 +32,17 @@ export function SinceYesterday() {
         {BUCKETS.map(x => (
           <span key={x.key} title={x.note} style={{ display: "contents" }}>
             <Stat label={x.label} value={signed(b[x.key])} toneOf={b[x.key]}
-              note={x.key === "back_dated" && Math.abs(b.back_dated) >= big ? <span className="status warn" style={{ fontSize: 12 }}>large: check it is real</span> : x.note} />
+              note={x.key === "back_dated" && Math.abs(b.back_dated) >= big ? <span className="status warn" style={{ fontSize: 12 }}>large: check it is real</span>
+                : x.key === "other" && d.note ? "includes what this baseline could not split (see above)" : x.note} />
           </span>
         ))}
       </div>
       {dataRows.length > 0 && (
-        <Card title="Changed by data, not prices" note="Old-dated trades from statements or messages stored after the baseline, and units that changed with no trade behind them. A sudden jump here is worth checking against the statement." style={{ marginTop: 16 }}>
+        <Card title="Changed by data, not prices" note="Units that changed with no new trade behind them: a statement adding, correcting or removing an older trade. A sudden jump here is worth checking against the statement." style={{ marginTop: 16 }}>
           <Table rows={dataRows} label="Back-dated changes" rowKey={r => r.instrument.key || r.instrument.label || ""}
             cols={[{ key: "instrument", label: "Holding", render: r => <HoldingLink r={r} /> },
               { key: "units", label: "Units", num: true, render: r => `${fmtUnits(r.units_then)} → ${fmtUnits(r.units_now)}` },
-              { key: "back_dated", label: "Back-dated trades", num: true, render: r => signed(r.back_dated) },
-              { key: "other", label: "No trade behind it", num: true, render: r => signed(r.other) }]} />
+              { key: "back_dated", label: "Value", num: true, render: r => signed(r.back_dated) }]} />
         </Card>
       )}
       <div className="grid g-2" style={{ marginTop: 16 }}>
@@ -56,7 +56,7 @@ export function SinceYesterday() {
             { key: "change", label: "Change", num: true, render: c => <b className={tone(c.change)}>{signed(c.change)}</b> },
             { key: "market", label: "Market", num: true, render: c => signed(c.market) },
             { key: "new_trades", label: "New trades", num: true, render: c => signed(c.new_trades) },
-            { key: "back_dated", label: "Back-dated", num: true, render: c => signed(c.back_dated) },
+            { key: "back_dated", label: "Data changes", num: true, render: c => signed(c.back_dated) },
             { key: "other", label: "Not attributed", num: true, render: c => signed(c.other) }]} />
       </Card>
     </Section>

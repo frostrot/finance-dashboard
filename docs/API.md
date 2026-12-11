@@ -136,12 +136,13 @@ Each metric carries its `formula` and `inputs`, so the UI can explain any number
 
 
 `Moves` compares today's valuation with the latest earlier daily snapshot (the valuation as seen that day) and splits the
-change into `buckets` that add up to it: `market` (units already held × price change), `new_trades` (trades dated after
-the baseline day), `back_dated` (older-dated trades whose message or document reached finboard after it: an import or
-correction), `cash` (bank balances less card dues) and `other` (what the ledger cannot attribute: dated EPF/NPS/PPF
-valuations, unpriced holdings, trades changed or removed). `classes` gives the same split per asset class, `rows` per
-priced holding, `gainers` and `losers` the top five by market move. Before a first earlier snapshot exists,
-`available` is false and `note` says why.
+change into `buckets` that add up to it: `market` (units held at the baseline × price change), `new_trades` (trades
+dated after the baseline day), `back_dated` (data changes: units that changed with no such trade behind them, as when a
+statement adds, corrects or removes an older trade), `cash` (bank balances less card dues) and `other` (what cannot be
+attributed: dated EPF/NPS/PPF valuations, unpriced holdings). The snapshot stores each holding's units and price, so
+the baseline is exact; against an older snapshot without them, data changes land in `other` and `note` says so.
+`classes` gives the same split per asset class, `rows` per priced holding, `gainers` and `losers` the top five by
+market move. Before a first earlier snapshot exists, `available` is false and `note` says why.
 The tree runs Net worth → asset class (incl. `Cash`) → platform → instrument, plus a negative `Credit cards` node
 (`liability: true`) → card. Each investment node has `value, invested, gain, gain_pct, xirr, xirr_basis,
 annualised, xirr_reliable, day_change, st_gain, lt_gain, count, first_flow, share_total`. Class nodes add

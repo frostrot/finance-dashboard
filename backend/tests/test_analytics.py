@@ -398,6 +398,22 @@ def test_verify_checks(con):
     assert {x["name"]: x for x in verify.run(con, save=False)["checks"]}["bank_statement_rollforward"]["failed"] == 1
 
 
+def test_statement_rollforward_skips_a_gap_between_statements(con):
+    """Balance-only statements for October and December with no November statement: the ledger between them rests on
+    alerts alone, so the pair is not checkable (skipped with a reason), not a failure."""
+    from finboard.analytics import verify
+    from finboard.store import documents
+    for key, ts, bal in (("oct", "2026-10-31T23:59:59", 100.0), ("dec", "2026-12-31T23:59:59", 999.0)):
+        documents.save(con, "bank_balance", key, {"account": "Example Bank xx9999", "ts": ts, "balance": bal}, ts[:10], ts[:10],
+                       account="Example Bank xx9999")
+    rows = [r for r in verify.statement_rollforward(con) if r["account"].endswith("9999")]
+    assert [(r["ok"], r["reason"]) for r in rows] == [(None, "no statement for 2026-11-01 to 2026-11-30")]
+    documents.save(con, "bank_balance", "nov", {"account": "Example Bank xx9999", "ts": "2026-11-30T23:59:59", "balance": 100.0},
+                   "2026-11-30", "2026-11-30", account="Example Bank xx9999")
+    rows = [r for r in verify.statement_rollforward(con) if r["account"].endswith("9999")]
+    assert [r["ok"] for r in rows] == [True, False]          # consecutive months are checked again
+
+
 def test_completeness_flags_tail_silence_and_ignores_sporadic_accounts(con):
     """C7: a regular source that stops reporting is flagged up to the current month; a rarely used account never is."""
     from finboard.analytics import cashflow
@@ -634,7 +650,8 @@ def test_nil_cost_monthly_credits_are_not_a_sip(monkeypatch):
 
 def test_moves_split_market_new_trades_and_back_dated_imports(con):
     """Since yesterday's snapshot: a price move, a trade dated today, and a statement imported today that adds an old
-    purchase (the kind of import that once doubled a holding) land in separate buckets that add up to the change."""
+    purchase (the kind of import that once doubled a holding) land in separate buckets that add up to the change. An
+    old correction that is only re-keyed (its holding already counted) is no data change."""
     from finboard.analytics import moves, portfolio, store
     assert moves.compute(con, portfolio.compute(con, today=TODAY), TODAY)["available"] is False
     yday = (TODAY - dt.timedelta(days=1)).isoformat()
@@ -655,6 +672,8 @@ def test_moves_split_market_new_trades_and_back_dated_imports(con):
     tid = con.execute("INSERT INTO trade(uid, account_id, instrument_id, date, type, units, price, amount_p, origin) "
                       "VALUES ('old-buy', 4, 2, ?, 'Buy', 5, 600, 300000, 'document')", (old,)).lastrowid
     con.execute("INSERT INTO trade_source(trade_id, source_id, role) VALUES (?, ?, 'created')", (tid, src))
+    con.execute("UPDATE trade SET uid = 'rekeyed' WHERE uid = 't0'")       # same trade, new identity and source today
+    con.execute("INSERT INTO trade_source(trade_id, source_id, role) SELECT id, ?, 'created' FROM trade WHERE uid='rekeyed'", (src,))
 
     p = portfolio.compute(con, today=TODAY)
     m = moves.compute(con, p, TODAY)
@@ -669,10 +688,25 @@ def test_moves_split_market_new_trades_and_back_dated_imports(con):
     assert fund["market"] == pytest.approx(fund["units_then"] * 1)
     assert m["buckets"]["back_dated"] == pytest.approx(4100) and m["buckets"]["new_trades"] == pytest.approx(10000)
     assert [g["instrument"]["label"] for g in m["gainers"]][:1] == ["Example Index Fund"]
-    assert m["note"] is None and all(r["other"] == 0 for r in m["rows"])
+    assert m["note"] is None
 
     con.execute("DELETE FROM trade WHERE uid = 't1'")          # a trade that was in the baseline is removed
     m = moves.compute(con, portfolio.compute(con, today=TODAY), TODAY)
     fund = {r["instrument"]["label"]: r for r in m["rows"]}["Example Index Fund"]
-    assert fund["other"] < 0 and fund["market"] == pytest.approx(fund["units_then"] * 1)
+    assert fund["back_dated"] < 0 and fund["market"] == pytest.approx(fund["units_then"] * 1)
     assert sum(m["buckets"].values()) == pytest.approx(m["change"])
+
+
+def test_a_buy_filled_above_the_close_on_a_small_portfolio_is_a_price_move(monkeypatch):
+    """Rs 3,000 of shares; Rs 10,000 more bought at the day's high, worth Rs 9,200 at the close: the portfolio's move
+    net of new money is -27 % of the day before, but the class moved -6 % against what it held plus what was bought."""
+    from finboard.analytics import verify
+    rows = [{"date": "2020-08-28", "invested_value_p": 300000, "contributions_p": 300000, "by_class": {"Stocks": 300000}},
+            {"date": "2020-08-31", "invested_value_p": 1220000, "contributions_p": 1300000, "by_class": {"Stocks": 1220000}}]
+    monkeypatch.setattr(verify.store, "networth_daily", lambda con, *a: rows)
+    monkeypatch.setattr(verify.store, "valuations", lambda con: [])
+    monkeypatch.setattr(verify.store, "trades", lambda con, **k: [
+        {"asset_class": "Stocks", "date": "2020-08-31", "type": "Buy", "amount": 10000.0}])
+    assert [x["ok"] for x in verify.networth_jumps(None)] == [True]
+    rows[1]["by_class"]["Stocks"] = rows[1]["invested_value_p"] = 700000          # a real glitch still fails
+    assert [x["ok"] for x in verify.networth_jumps(None)][0] is False
