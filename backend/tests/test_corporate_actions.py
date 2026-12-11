@@ -143,3 +143,27 @@ def test_ipo_allotment_survives_an_exact_tradebook(con):
     pipeline.resolve(con)
     rows = [(r["date"], r["units"], r["price"]) for r in con.execute("SELECT date, units, price FROM v_trades WHERE instrument='EXCO' ORDER BY date")]
     assert rows == [("2026-01-10", 50.0, 120.0), ("2026-02-01", 5.0, 130.0)]
+
+
+def test_a_demat_debit_the_day_after_a_tradebook_sale_is_not_a_second_sale(con):
+    """The tradebook states a buy and a sale split into two fills; the depository debits the shares the next day, a day
+    after the tradebook's last date. The debit confirms the sale; it is not another sale (the holding must not go negative)."""
+    from finboard.store import authority
+    authority.save(con, "tb-eq", "tradebook", [
+        {"asset": "EXCO", "cls": "Stocks", "date": "2026-01-05", "side": "buy", "units": 10, "price": 100, "trade_id": "1",
+         "isin": "INE000X01022", "platform": "Example Broker"},
+        {"asset": "EXCO", "cls": "Stocks", "date": "2026-03-02", "side": "sell", "units": 4, "price": 120, "trade_id": "2",
+         "isin": "INE000X01022", "platform": "Example Broker"},
+        {"asset": "EXCO", "cls": "Stocks", "date": "2026-03-02", "side": "sell", "units": 6, "price": 120, "trade_id": "3",
+         "isin": "INE000X01022", "platform": "Example Broker"}], "2026-01-05", "2026-03-02", assets=["EXCO"])
+    store.capture(con, "<cdsl@example.com>", "email", T, "depository@example.com", "Transactions In Your Demat Account", "<cdsl@example.com>")
+    pipeline.resolve(con)
+    _prices(con, "EXCO", [("2026-01-05", 100), ("2026-01-06", 101), ("2026-03-02", 120), ("2026-03-03", 121)])
+    for d, direction in (("2026-01-06", "credit"), ("2026-03-03", "debit")):
+        con.execute("INSERT INTO evidence(kind, date, asset_class, instrument_hint, isin, demat, direction, units, raw_message_id) "
+                    "SELECT 'demat', ?, 'Stocks', 'EXAMPLE COMMODITIES LTD', 'INE000X01022', '1234', ?, 10, id FROM raw_message LIMIT 1",
+                    (d, direction))
+    for _ in range(2):
+        pipeline.resolve(con)
+    rows = [(r["date"], r["type"], r["units"]) for r in con.execute("SELECT date, type, units FROM v_trades WHERE instrument='EXCO' ORDER BY date, units")]
+    assert rows == [("2026-01-05", "Buy", 10.0), ("2026-03-02", "Sell", 4.0), ("2026-03-02", "Sell", 6.0)]

@@ -189,6 +189,7 @@ def evidence(con):
         stats["added"] = stats.get("added", 0) + 1
 
     demat = [e for e in pending if e["kind"] == "demat"]
+    used_rows = set()                                          # trade-document rows already matched to a demat move
     smap = SymbolMap(con) if demat else None
     for ev in demat:
         name = smap.resolve(ev["isin"], ev["instrument_hint"])
@@ -263,6 +264,23 @@ def evidence(con):
                     mark(ev, "adjusted", [t["id"]], f"units {t['units']:g} -> {ev['units']:g} (depository)", iid, role="corrected")
                 else:
                     mark(ev, "review", note=f"ledger {got:g} vs demat {ev['units']:g} across {len(same)} trades", iid=iid)
+                continue
+            # a broker tradebook or exchange alert may state the trade although resolve applies it after this step (and
+            # a settlement debit can fall the day after the document's last date): match against its rows, never add twice
+            rows = [r for r in _doc_rows(con, iid, w0, w1) if _row_key(r) not in used_rows
+                    and (r.get("side") == "sell") == (typ == "Sell")]
+            if rows:
+                got, keys = 0.0, []
+                for r in sorted(rows, key=lambda r: r.get("date") or "", reverse=True):
+                    got += r.get("units") or 0
+                    keys.append(_row_key(r))
+                    if got >= ev["units"] - 1e-6:
+                        break
+                if abs(got - ev["units"]) < 1e-6:
+                    used_rows.update(keys)
+                    mark(ev, "matched", note=f"stated by a trade document ({len(keys)} row(s))", iid=iid)
+                else:
+                    mark(ev, "review", note=f"trade documents {got:g} vs demat {ev['units']:g}", iid=iid)
                 continue
             px = price_on(con, iid, date)
             if px is None:
@@ -593,6 +611,10 @@ def _doc_rows(con, iid, lo, hi):
         for r in json.loads(payload).get("rows", []):
             if lo <= (r.get("date") or "") <= hi and r.get("asset") in names:
                 yield r
+
+
+def _row_key(r):
+    return (r.get("date"), r.get("side"), r.get("units"), r.get("price"), r.get("trade_id"), r.get("asset"))
 
 
 def _doc_trades_between(con, iid, lo, hi):
