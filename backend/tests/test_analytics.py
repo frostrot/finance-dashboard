@@ -676,3 +676,18 @@ def test_moves_split_market_new_trades_and_back_dated_imports(con):
     fund = {r["instrument"]["label"]: r for r in m["rows"]}["Example Index Fund"]
     assert fund["other"] < 0 and fund["market"] == pytest.approx(fund["units_then"] * 1)
     assert sum(m["buckets"].values()) == pytest.approx(m["change"])
+
+
+def test_a_buy_filled_above_the_close_on_a_small_portfolio_is_a_price_move(monkeypatch):
+    """Rs 3,000 of shares; Rs 10,000 more bought at the day's high, worth Rs 9,200 at the close: the portfolio's move
+    net of new money is -27 % of the day before, but the class moved -6 % against what it held plus what was bought."""
+    from finboard.analytics import verify
+    rows = [{"date": "2020-08-28", "invested_value_p": 300000, "contributions_p": 300000, "by_class": {"Stocks": 300000}},
+            {"date": "2020-08-31", "invested_value_p": 1220000, "contributions_p": 1300000, "by_class": {"Stocks": 1220000}}]
+    monkeypatch.setattr(verify.store, "networth_daily", lambda con, *a: rows)
+    monkeypatch.setattr(verify.store, "valuations", lambda con: [])
+    monkeypatch.setattr(verify.store, "trades", lambda con, **k: [
+        {"asset_class": "Stocks", "date": "2020-08-31", "type": "Buy", "amount": 10000.0}])
+    assert [x["ok"] for x in verify.networth_jumps(None)] == [True]
+    rows[1]["by_class"]["Stocks"] = rows[1]["invested_value_p"] = 700000          # a real glitch still fails
+    assert [x["ok"] for x in verify.networth_jumps(None)][0] is False

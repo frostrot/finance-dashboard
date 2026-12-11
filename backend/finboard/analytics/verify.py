@@ -15,7 +15,8 @@ Independent checks (disagreement measured BEFORE any authority correction; these
                          THRESHOLDS["cas_adjust_value_share"] of investments)
   networth_jumps         no day in networth_daily where |change in investment value - net contributions that day| >
                          THRESHOLDS["networth_jump"] x the previous day's value (N2). A market-priced class moving by
-                         at most THRESHOLDS["price_move_class"] of itself is a price move (explained); a larger one-day
+                         at most THRESHOLDS["price_move_class"] of itself (net of the money put into it that day, against
+                         what it held plus what was bought) is a price move (explained); a larger one-day
                          move of a priced class is a price-feed glitch (failure). A jump on the date a valued class
                          (EPF/NPS/PPF) received a new valuation is listed as a revaluation for review, not a failure
   card_cycle_identity    next statement due = due - card payments + spend - other credits within the cycle (+-Rs 1);
@@ -130,7 +131,14 @@ def networth_jumps(con):
     has a new valuation is a revaluation: listed for review (ok None), not a failure."""
     rows = store.networth_daily(con)
     val_dates = {(v["asset_class"], v["as_of"][:10]) for v in store.valuations(con)}
-    trade_days = {(t["asset_class"], t["date"]) for t in store.trades(con, include_family=True)}
+    trades = store.trades(con, include_family=True)
+    trade_days = {(t["asset_class"], t["date"]) for t in trades}
+    # new money into each class that day (buys minus sells, paise): a class's move net of it is its price move
+    put_in = {}
+    for t in trades:
+        if t["type"] in ("Buy", "SIP", "Sell") and t["amount"] is not None:
+            k = (t["asset_class"], t["date"])
+            put_in[k] = put_in.get(k, 0) + (-1 if t["type"] == "Sell" else 1) * round(t["amount"] * 100)
     out = []
     for a, b in zip(rows, rows[1:]):
         if not a["invested_value_p"]:
@@ -139,9 +147,10 @@ def networth_jumps(con):
         dc = (b["contributions_p"] or 0) - (a["contributions_p"] or 0)
         rel = (dv - dc) / a["invested_value_p"]
         if abs(rel) > THRESHOLDS["networth_jump"]:
-            moves = {k: b["by_class"].get(k, 0) - a["by_class"].get(k, 0) for k in set(a["by_class"]) | set(b["by_class"])}
+            moves = {k: b["by_class"].get(k, 0) - a["by_class"].get(k, 0) - put_in.get((k, b["date"]), 0)
+                     for k in set(a["by_class"]) | set(b["by_class"])}
             top = max(moves, key=lambda k: abs(moves[k])) if moves else None
-            prev_cls = a["by_class"].get(top) or 0
+            prev_cls = (a["by_class"].get(top) or 0) + max(0, put_in.get((top, b["date"]), 0))   # held + bought that day
             cls_rel = moves[top] / prev_cls if prev_cls else None
             carries = top is not None and abs(moves[top]) >= 0.5 * abs(dv - dc)
             if carries and top not in portfolio.VALUED and cls_rel is not None and abs(cls_rel) <= THRESHOLDS["price_move_class"]:
