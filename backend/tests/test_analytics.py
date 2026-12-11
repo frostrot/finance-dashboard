@@ -398,6 +398,22 @@ def test_verify_checks(con):
     assert {x["name"]: x for x in verify.run(con, save=False)["checks"]}["bank_statement_rollforward"]["failed"] == 1
 
 
+def test_statement_rollforward_skips_a_gap_between_statements(con):
+    """Balance-only statements for October and December with no November statement: the ledger between them rests on
+    alerts alone, so the pair is not checkable (skipped with a reason), not a failure."""
+    from finboard.analytics import verify
+    from finboard.store import documents
+    for key, ts, bal in (("oct", "2026-10-31T23:59:59", 100.0), ("dec", "2026-12-31T23:59:59", 999.0)):
+        documents.save(con, "bank_balance", key, {"account": "Example Bank xx9999", "ts": ts, "balance": bal}, ts[:10], ts[:10],
+                       account="Example Bank xx9999")
+    rows = [r for r in verify.statement_rollforward(con) if r["account"].endswith("9999")]
+    assert [(r["ok"], r["reason"]) for r in rows] == [(None, "no statement for 2026-11-01 to 2026-11-30")]
+    documents.save(con, "bank_balance", "nov", {"account": "Example Bank xx9999", "ts": "2026-11-30T23:59:59", "balance": 100.0},
+                   "2026-11-30", "2026-11-30", account="Example Bank xx9999")
+    rows = [r for r in verify.statement_rollforward(con) if r["account"].endswith("9999")]
+    assert [r["ok"] for r in rows] == [True, False]          # consecutive months are checked again
+
+
 def test_completeness_flags_tail_silence_and_ignores_sporadic_accounts(con):
     """C7: a regular source that stops reporting is flagged up to the current month; a rarely used account never is."""
     from finboard.analytics import cashflow

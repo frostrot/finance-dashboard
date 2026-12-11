@@ -185,13 +185,31 @@ def reconciliation(con, scope):
             for r in store.reconciliation(con) if r["scope"] == scope]
 
 
+def _window(a):
+    """The days a statement anchor's document covers; a balance-only statement states its month's closing balance."""
+    if not a.get("document_to"):
+        return None, None
+    lo = a["document_to"][:8] + "01" if a.get("document_kind") == "bank_balance" else a["document_from"] or a["document_to"]
+    return lo, a["document_to"]
+
+
 def statement_rollforward(con):
+    """Consecutive statement balances roll forward with the ledger rows between them, within one statement and across
+    statements that follow on from each other. Two statements with a gap between them (a month with no statement) are
+    not checkable: the ledger there rests on alerts alone, which alert_rollforward measures."""
     out = []
     for b in store.balances_latest(con):
         if b["type"] not in ("bank", "wallet"):
             continue
-        anchors = [a for a in store.balance_history(con, b["account_id"]) if a["kind"] == "statement"]
+        anchors = store.statement_anchors(con, b["account_id"])
         for a, c in zip(anchors, anchors[1:]):
+            (_, a_to), (c_from, _) = _window(a), _window(c)
+            if a.get("document_id") != c.get("document_id") and a_to and c_from and \
+                    dt.date.fromisoformat(c_from) > dt.date.fromisoformat(a_to) + dt.timedelta(days=1):
+                out.append({"ok": None, "account": b["account_key"], "from": a["ts"], "to": c["ts"],
+                            "reason": f"no statement for {(dt.date.fromisoformat(a_to) + dt.timedelta(days=1)).isoformat()} to "
+                                      f"{(dt.date.fromisoformat(c_from) - dt.timedelta(days=1)).isoformat()}"})
+                continue
             between = store.account_flow(con, b["account_id"], a["ts"])["net_p"] - store.account_flow(con, b["account_id"], c["ts"])["net_p"]
             diff = a["balance_p"] + between - c["balance_p"]
             out.append({"ok": abs(diff) <= TOL_P, "account": b["account_key"], "from": a["ts"], "to": c["ts"],

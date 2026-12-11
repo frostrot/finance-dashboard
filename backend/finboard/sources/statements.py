@@ -224,10 +224,10 @@ _ACCT_NO = re.compile(r"Account (?:Number|No\.?)\s*:?\s*[X*\d]*?(\d{4})\b", re.I
 _FROM_TO = re.compile(r"Statement\s+From\s*:?\s*(\d\d[-/]\d\d[-/]\d{4})\s*To\s*:?\s*(\d\d[-/]\d\d[-/]\d{4})", re.I)
 
 
-def summary_balances(bank, text):
-    """Closing balance of each account whose section ends in an opening/debit/credit/closing summary: [{account, ts,
-    balance}]. The four amounts must agree (opening - debits + credits = closing), so a mis-read never becomes a balance."""
-    out, start = [], 0
+def _summary_sections(bank, text):
+    """(account, period start, period end, opening, debits, credits, closing, section text) of every account section that
+    ends in an opening/debit/credit/closing summary whose four amounts agree (opening - debits + credits = closing)."""
+    start = 0
     for m in _SUMMARY_BLOCK.finditer(text):
         sect = text[start:m.start()]
         start = m.end()
@@ -235,8 +235,57 @@ def summary_balances(bank, text):
         o, d, c, cl = (money(x) for x in m.groups())
         if not (acct and per) or abs(o - d + c - cl) > 0.01:
             continue
-        end = dt.datetime.strptime(per[-1].group(2).replace("/", "-"), "%d-%m-%Y").replace(hour=23, minute=59, second=59)
-        out.append({"account": f"{bank} Bank xx{acct[-1].group(1)}", "ts": end.isoformat(), "balance": cl})
+        day = lambda s: dt.datetime.strptime(s.replace("/", "-"), "%d-%m-%Y").date()
+        yield (f"{bank} Bank xx{acct[-1].group(1)}", day(per[-1].group(1)), day(per[-1].group(2)), o, d, c, cl, sect)
+
+
+def summary_balances(bank, text):
+    """Closing balance of each account whose section ends in an opening/debit/credit/closing summary: [{account, ts,
+    balance}]. The four amounts must agree (opening - debits + credits = closing), so a mis-read never becomes a balance."""
+    return [{"account": acct, "ts": dt.datetime.combine(end, dt.time(23, 59, 59)).isoformat(), "balance": cl}
+            for acct, _, end, _, _, _, cl, _ in _summary_sections(bank, text)]
+
+
+# "13/12/2025 ACH D- Example Clearing 50,000.00 0.00 -19,698.00" (withdrawal, deposit, closing balance); the narration
+# continues on the lines below the row
+_SUMMARY_ROW = re.compile(r"^(\d{2}/\d{2}/\d{4})\s+(.*?)\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})$")
+_ROWS_HEADER = re.compile(r"(?i)^Txn Date\s+Narration\b.*Closing Balance$")
+
+
+def summary_statements(bank, text):
+    """The transaction lines of each summary-block account section: [{account, rows: [{date, desc, amount, direction,
+    balance}], date_from, date_to}]. Each row's amount and direction come from the change in the running balance, and
+    the section is kept only when the rows add up to its summary (debits, credits and the closing balance), so a mis-read
+    line never becomes a transaction."""
+    out = []
+    for acct, lo, hi, o, d, c, cl, sect in _summary_sections(bank, text):
+        rows, prev, started = [], o, False
+        for ln in sect.splitlines():
+            ln = ln.strip()
+            if _ROWS_HEADER.match(ln):
+                started = True
+                continue
+            if not started or not ln:
+                continue
+            m = _SUMMARY_ROW.match(ln)
+            if m:
+                bal = money(m.group(5))
+                delta = round(bal - prev, 2)
+                prev = bal
+                if abs(delta) > 0.001:
+                    rows.append({"date": dt.datetime.strptime(m.group(1), "%d/%m/%Y").date().isoformat(), "desc": m.group(2).strip(),
+                                 "amount": abs(delta), "direction": "credit" if delta > 0 else "debit", "balance": bal, "_more": 0})
+            elif rows and rows[-1]["_more"] < 2 and not re.match(r"(?i)(page \d|opening balance|txn date)", ln):
+                rows[-1]["desc"] += " " + ln                   # the narration's continuation lines
+                rows[-1]["_more"] += 1
+        debits = sum(r["amount"] for r in rows if r["direction"] == "debit")
+        credits = sum(r["amount"] for r in rows if r["direction"] == "credit")
+        if not rows or abs(prev - cl) > 0.01 or abs(debits - d) > 0.01 or abs(credits - c) > 0.01:
+            continue
+        for r in rows:
+            del r["_more"]
+            r["desc"] = re.sub(r"\s+", " ", re.sub(r"Value Dt(?:\s+\d{2}/\d{2}/\d{4})?", " ", r["desc"])).strip()
+        out.append({"account": acct, "rows": rows, "date_from": lo.isoformat(), "date_to": hi.isoformat()})
     return out
 
 

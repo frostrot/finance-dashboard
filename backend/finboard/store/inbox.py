@@ -33,11 +33,18 @@ def statement(con, text, meta, fname):
     if led is not None:
         return us_ledger(con, led)
     sb = statements.summary_balances(parsers.detect_bank(snd, sub, text[:1500]) or "Bank", text)
+    # an account section whose transaction lines add up to its summary is a full statement; otherwise its closing balance
+    lines = {s["account"]: s for s in statements.summary_statements(parsers.detect_bank(snd, sub, text[:1500]) or "Bank", text)} if sb else {}
     for b in sb:                     # a statement (or relationship summary) that states each account's closing balance
-        documents.save(con, "bank_balance", f"{fname}:{b['account']}", b, b["ts"][:10], b["ts"][:10], account=b["account"], meta=m,
-                       file_name=fname)
+        st = lines.get(b["account"])
+        if st:
+            documents.save(con, "bank_statement", f"{fname}:{b['account']}", {"account": st["account"], "rows": st["rows"]},
+                           st["date_from"], st["date_to"], account=st["account"], meta=m, file_name=fname)
+        else:
+            documents.save(con, "bank_balance", f"{fname}:{b['account']}", b, b["ts"][:10], b["ts"][:10], account=b["account"],
+                           meta=m, file_name=fname)
     if sb:
-        return {"balances": {b["account"]: b["balance"] for b in sb}}
+        return {"balances": {b["account"]: b["balance"] for b in sb}, "bank_rows": sum(len(s["rows"]) for s in lines.values())}
     if statements.SUMMARY.search(sub) or statements.SUMMARY.search(text[:3000]):
         return {"skipped": "relationship summary"}
     if statements.NOT_NEEDED.search(sub) or statements.NOT_NEEDED.search(text[:3000]):

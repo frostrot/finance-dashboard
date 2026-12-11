@@ -202,6 +202,12 @@ def balances_latest(con):
     return out
 
 
+def statement_anchors(con, account_id):
+    """An account's statement balances with the statement each came from (verify's roll-forward)."""
+    return _rows(con, """SELECT ts, balance_p, document_id, document_kind, document_from, document_to FROM v_balance_history
+                         WHERE account_id=? AND kind='statement' ORDER BY ts""", (account_id,))
+
+
 def balance_history(con, account_id):
     out = _rows(con, "SELECT ts, balance_p, kind FROM v_balance_history WHERE account_id=? ORDER BY ts", (account_id,))
     for b in out:

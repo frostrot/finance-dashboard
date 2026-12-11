@@ -528,8 +528,9 @@ WHERE a.type IN ('bank','card','wallet') AND NOT EXISTS (SELECT 1 FROM m WHERE m
 
 DROP VIEW IF EXISTS v_balance_history;
 CREATE VIEW v_balance_history AS
-SELECT b.account_id, a.key account_key, a.name account, a.type, a.owner, a.status, a.included, a.closed, b.ts, b.balance_p, b.kind
-FROM balance b JOIN account a ON a.id = b.account_id;
+SELECT b.account_id, a.key account_key, a.name account, a.type, a.owner, a.status, a.included, a.closed, b.ts, b.balance_p, b.kind,
+       b.document_id, d.kind document_kind, d.date_from document_from, d.date_to document_to
+FROM balance b JOIN account a ON a.id = b.account_id LEFT JOIN document d ON d.id = b.document_id;
 
 DROP VIEW IF EXISTS v_balances;
 CREATE VIEW v_balances AS
