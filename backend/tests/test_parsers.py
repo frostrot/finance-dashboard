@@ -468,3 +468,24 @@ def test_payment_alert_with_the_revised_due_keeps_the_payment():
     out = parse_alert("alerts@hdfcbank.net", "", "Payment of Rs 4,000.00 has been received on your HDFC Bank Credit Card XX1234 "
                       "on 12-01-2026. Remaining amount due Rs 1,000.00", NOW)
     assert [(x["kind"], x.get("direction"), x["amount"]) for x in out] == [("txn", "credit", 4000.0), ("card_statement", None, 1000.0)]
+
+
+@pytest.mark.parametrize("sender, text, amount, card, merchant, ts", [
+    ("alerts@dcb.bank.in", "Spent INR 1234.0 on your DCB Niyo Credit Card 5678. SHOP NAME BANGALORE    IN at 15-03-2026 22:01:01 "
+     "Avl. Limit INR 99999.99. For clarification pls contact 022-12345678.", 1234.0, "5678", "SHOP NAME BANGALORE IN", "2026-03-15T22:01:01"),
+    ("alerts@kotak.com", "Spent Rs.2,500.00 on your Kotak Credit Card x9876. GROCERY MART PUNE IN at 02-01-2026 18:45:10. Avl limit Rs 50,000",
+     2500.0, "9876", "GROCERY MART PUNE IN", "2026-01-02T18:45:10"),
+])
+def test_card_spend_with_bare_card_number_and_merchant_before_date(sender, text, amount, card, merchant, ts):
+    r = one(sender, text)
+    assert (r["direction"], r["amount"], r["account"][-4:], r["merchant"], r["ts"]) == ("debit", amount, card, merchant, ts)
+
+
+@pytest.mark.parametrize("sender, text, amount, card, merchant", [
+    (AXIS, "Txn reversal of INR 240.51 at CAB CO was successful. \nCard no. XX5678\n07-12-25 20:34:31 IST\nAvl Limit: INR 99999.99\nAxis Bank",
+     240.51, "5678", "CAB CO"),
+    ("alerts@hdfcbank.net", "Transaction reversal of Rs.99.00 at FOOD APP has been successful. Card ending XX4321", 99.0, "4321", "FOOD APP"),
+])
+def test_card_txn_reversal_is_a_credit_from_the_merchant(sender, text, amount, card, merchant):
+    r = one(sender, text)
+    assert (r["account_type"], r["direction"], r["amount"], r["account"][-4:], r["merchant"]) == ("card", "credit", amount, card, merchant)

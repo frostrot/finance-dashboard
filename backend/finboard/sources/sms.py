@@ -155,3 +155,80 @@ def run(con):
     con.commit()
     sc.close()
     return stats
+
+
+def _handle_kind(handle):
+    h = (handle or "").strip()
+    if "@" in h:
+        return "<address handle>"
+    if h.startswith("+") or h.isdigit():
+        return "<phone number>"
+    return "<other handle>"
+
+
+def audit(con, days=60, sc=None, private=()):
+    """Read-only check of the reader: every message received in the last `days` days that looks like money (an amount
+    or a masked account number), and whether finboard stored it, would store it now, or why it skips it. Messages
+    from people are counted only when they carry both an amount and a masked number, and are never shown unmasked."""
+    from ..core import mailclass
+    from ..core.redact import mask, template
+    own = sc is None
+    if own:
+        if not CHAT_DB.exists():
+            raise SystemExit("no Messages database on this Mac")
+        try:
+            sc = sqlite3.connect(f"file:{CHAT_DB}?mode=ro", uri=True, timeout=10)
+            sc.execute("SELECT 1 FROM message LIMIT 1")
+        except sqlite3.Error as e:
+            raise SystemExit(f"cannot read the Messages database ({e}): run this from an app that has Full Disk Access")
+    since = (dt.datetime.now(dt.timezone.utc).timestamp() - APPLE_EPOCH - days * 86400) * 1e9
+    rows = sc.execute("""SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id, m.guid FROM message m
+                         LEFT JOIN handle h ON h.ROWID = m.handle_id
+                         WHERE m.is_from_me = 0 AND m.date >= ? ORDER BY m.ROWID""", (since,)).fetchall()
+    cursor = int(get_state(con, "sms_last_rowid", 0) or 0)
+    groups, totals = {}, {"messages": len(rows)}
+    for rowid, text, ab, date, handle, guid in rows:
+        body = text or decode_attributed(ab)
+        reason = mailclass.sms_skip_reason(handle, body)
+        if reason == "no text" and ab:
+            reason = "text not decodable"
+        money = bool(body) and (mailclass.AMOUNT.search(body) or mailclass.MASKED.search(body))
+        if reason == "person" and not (body and mailclass.AMOUNT.search(body) and mailclass.MASKED.search(body)):
+            continue
+        if reason not in ("no text", "text not decodable") and not money:
+            continue
+        received = _when(date)
+        stored = bool(con.execute("SELECT 1 FROM raw_message WHERE ref IN (?, ?)", (_ref(guid, rowid), f"sms:{rowid}")).fetchone()) \
+            or bool(body and _known(con, rowid, received, body))
+        if stored:
+            verdict = "stored"
+        elif reason is None:
+            verdict = "MISSED: finance, not stored" + (" (beyond the reader's cursor)" if rowid > cursor else "")
+        else:
+            verdict = f"skipped: {reason}"
+        totals[verdict] = totals.get(verdict, 0) + 1
+        header = mailclass.sms_header(handle) or _handle_kind(handle)
+        sample = mask(body or "", private)[:300]
+        key = (verdict, header, template(body or "", private)[:120])
+        g = groups.setdefault(key, {"verdict": verdict, "sender": header, "count": 0, "first": received, "last": received,
+                                    "sample": sample})
+        g["count"] += 1
+        g["first"], g["last"] = min(g["first"], received), max(g["last"], received)
+    if own:
+        sc.close()
+    order = lambda g: (g["verdict"] == "stored", not g["verdict"].startswith("MISSED"), -g["count"], g["sender"])
+    return {"days": days, "totals": totals, "groups": sorted(groups.values(), key=order)}
+
+
+def render_audit(res):
+    t = res["totals"]
+    out = [f"Messages received in the last {res['days']} days: {t.pop('messages')}. Money-like ones by outcome:"]
+    out += [f"  {k}: {v}" for k, v in sorted(t.items(), key=lambda kv: (kv[0] == "stored", kv[0]))] or ["  none"]
+    out += ["", "Not stored (personal details masked: digits as 9):"]
+    shown = [g for g in res["groups"] if g["verdict"] != "stored"]
+    for g in shown:
+        out.append(f"- {g['verdict']} | {g['sender']} x{g['count']} ({g['first']:%Y-%m-%d} .. {g['last']:%Y-%m-%d})")
+        out.extend("    | " + ln for ln in g["sample"].splitlines() if ln.strip())
+    if not shown:
+        out.append("  none: every money-like message was stored")
+    return "\n".join(out)

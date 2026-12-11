@@ -15,6 +15,8 @@ Secrets: secret set <gmail|cas> <account> | list | where   Keychain on macOS, el
          verify                acceptance checks against independent truth (analytics/verify.py); exit 1 if not ready
          gate                  verify's gated checks: PASS/FAIL
          unparsed [N]          the N most common message formats no parser understood, personal details masked
+         sms-audit [days]      read-only: money-like texts in Messages (default 60 days) and whether each was stored or
+                               why it was skipped, masked. Needs Full Disk Access, like the SMS reader
 Demo:    demo [dir] [--serve]  a fictional person's dashboard in dir (default data/demo), built through the pipeline
 The database is FINBOARD_DB (default data/finboard.db). Jobs that rewrite facts or the ledger hold <db>.lock."""
 import json
@@ -62,6 +64,16 @@ def main(argv=None):
         return
     if job == "unparsed":
         print(render_unparsed(pipeline.connect(), int(args[0]) if args else 20))
+        return
+    if job == "sms-audit":
+        from ..core.config import load_config
+        from ..core.redact import config_words
+        from ..sources import sms
+        try:
+            private = config_words(load_config())
+        except (SystemExit, OSError, ValueError):
+            private = set()
+        print(sms.render_audit(sms.audit(pipeline.connect(), int(args[0]) if args else 60, private=private)))
         return
     if job == "verify":
         from ..analytics import verify
