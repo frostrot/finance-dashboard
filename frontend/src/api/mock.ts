@@ -602,7 +602,7 @@ function moves(): Moves {
     const uThen = h.units - back;
     const row = { instrument: { key: h.p.ins.key, label: h.p.ins.label }, class: h.p.ins.cls, platform: h.p.ins.platform.label,
       units_then: uThen, units_now: h.units, price_then: pThen, price_now: pNow, value_then: uThen * pThen, value_now: h.units * pNow,
-      market: uThen * (pNow - pThen), new_trades: 0, back_dated: back * pNow, other: 0, change: 0 };
+      market: uThen * (pNow - pThen), new_trades: 0, back_dated: back * pNow, change: 0 };
     return { ...row, change: row.market + row.back_dated };
   }).sort((a, b) => Math.abs(b.change) - Math.abs(a.change));
   const classes = [...new Set(rows.map(r => r.class!))].map(c => {

@@ -634,7 +634,8 @@ def test_nil_cost_monthly_credits_are_not_a_sip(monkeypatch):
 
 def test_moves_split_market_new_trades_and_back_dated_imports(con):
     """Since yesterday's snapshot: a price move, a trade dated today, and a statement imported today that adds an old
-    purchase (the kind of import that once doubled a holding) land in separate buckets that add up to the change."""
+    purchase (the kind of import that once doubled a holding) land in separate buckets that add up to the change. An
+    old correction that is only re-keyed (its holding already counted) is no data change."""
     from finboard.analytics import moves, portfolio, store
     assert moves.compute(con, portfolio.compute(con, today=TODAY), TODAY)["available"] is False
     yday = (TODAY - dt.timedelta(days=1)).isoformat()
@@ -655,6 +656,8 @@ def test_moves_split_market_new_trades_and_back_dated_imports(con):
     tid = con.execute("INSERT INTO trade(uid, account_id, instrument_id, date, type, units, price, amount_p, origin) "
                       "VALUES ('old-buy', 4, 2, ?, 'Buy', 5, 600, 300000, 'document')", (old,)).lastrowid
     con.execute("INSERT INTO trade_source(trade_id, source_id, role) VALUES (?, ?, 'created')", (tid, src))
+    con.execute("UPDATE trade SET uid = 'rekeyed' WHERE uid = 't0'")       # same trade, new identity and source today
+    con.execute("INSERT INTO trade_source(trade_id, source_id, role) SELECT id, ?, 'created' FROM trade WHERE uid='rekeyed'", (src,))
 
     p = portfolio.compute(con, today=TODAY)
     m = moves.compute(con, p, TODAY)
@@ -669,10 +672,10 @@ def test_moves_split_market_new_trades_and_back_dated_imports(con):
     assert fund["market"] == pytest.approx(fund["units_then"] * 1)
     assert m["buckets"]["back_dated"] == pytest.approx(4100) and m["buckets"]["new_trades"] == pytest.approx(10000)
     assert [g["instrument"]["label"] for g in m["gainers"]][:1] == ["Example Index Fund"]
-    assert m["note"] is None and all(r["other"] == 0 for r in m["rows"])
+    assert m["note"] is None
 
     con.execute("DELETE FROM trade WHERE uid = 't1'")          # a trade that was in the baseline is removed
     m = moves.compute(con, portfolio.compute(con, today=TODAY), TODAY)
     fund = {r["instrument"]["label"]: r for r in m["rows"]}["Example Index Fund"]
-    assert fund["other"] < 0 and fund["market"] == pytest.approx(fund["units_then"] * 1)
+    assert fund["back_dated"] < 0 and fund["market"] == pytest.approx(fund["units_then"] * 1)
     assert sum(m["buckets"].values()) == pytest.approx(m["change"])

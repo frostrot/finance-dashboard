@@ -378,7 +378,6 @@ export interface MoveRow {
   market: number;
   new_trades: number;
   back_dated: number;
-  other: number;
   change: number;
 }
 
