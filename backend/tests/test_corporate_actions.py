@@ -143,3 +143,25 @@ def test_ipo_allotment_survives_an_exact_tradebook(con):
     pipeline.resolve(con)
     rows = [(r["date"], r["units"], r["price"]) for r in con.execute("SELECT date, units, price FROM v_trades WHERE instrument='EXCO' ORDER BY date")]
     assert rows == [("2026-01-10", 50.0, 120.0), ("2026-02-01", 5.0, 130.0)]
+
+
+def test_a_bonus_proven_by_an_earlier_statement_survives_a_later_one_after_a_sale(con):
+    """The March statement proves a 1:1 bonus; everything is sold in April; the June statement no longer lists the
+    share. The bonus stays, so the sale does not leave the ledger short (negative units)."""
+    _order(con, "2026-01-05", "EXCO", 10, 200, 0)
+    pipeline.resolve(con)
+    _prices(con, "EXCO", [("2026-01-05", 200), ("2026-02-01", 202), ("2026-02-02", 100.5), ("2026-03-31", 104)])
+    _statement(con, 20)
+    ref = "<sell@example.com>"
+    store.capture(con, ref, "email", dt.datetime(2026, 4, 10, 9), "orders@example.com", "Order", ref)
+    raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (ref,)).fetchone()[0]
+    store.store(con, {"kind": "trade", "date": "2026-04-10", "asset_hint": "EXCO", "asset_class": "Stocks", "type": "Sell",
+                      "units": 20, "price": 110, "amount": 2200, "platform": None}, raw, "email")
+    documents.save(con, "cas_demat", "cas-jun", {"scope": "depository", "as_of": "2026-06-30", "rows": [
+        {"asset": "OTHERCO", "isin": "INE000Z01011", "units": 1, "source": "CDSL EXAMPLE BROKING LIMITED", "broker": None}]},
+        "2026-06-30", "2026-06-30")
+    for _ in range(2):
+        pipeline.resolve(con)
+    rows = [(r["type"], r["units"]) for r in con.execute("SELECT type, units FROM v_trades WHERE instrument='EXCO' ORDER BY date")]
+    assert ("Bonus", 10.0) in rows or ("Split", 10.0) in rows        # nil-cost credit kept (type needs an ISIN to tell)
+    assert con.execute("SELECT SUM(signed_units) FROM v_trades WHERE instrument='EXCO'").fetchone()[0] == 0

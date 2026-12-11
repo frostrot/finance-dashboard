@@ -410,6 +410,16 @@ def _depository_for(con, inv):
     latest = con.execute(f"SELECT MAX(as_of) FROM holding_snapshot WHERE scope='depository' AND {SNAP_INV} = ?", (inv,)).fetchone()[0]
     if not latest:
         return 0
+    # an earlier statement still proves a bonus, split or demerger credit that the latest one no longer shows (the shares
+    # may have been sold since): explain each earlier statement's surplus with corporate actions only, never with an
+    # unexplained adjustment (those follow the latest statement alone, below)
+    n_earlier = 0
+    for d, iid, units_d, acct, doc_d in con.execute(
+            """SELECT as_of, instrument_id, SUM(units), MAX(account_id), MAX(document_id) FROM v_holding_statement
+               WHERE scope='depository' AND investor = ? AND as_of < ? GROUP BY as_of, instrument_id ORDER BY as_of""",
+            (inv, latest)).fetchall():
+        if units_d > held(con, iid, d, inv or None, scoped=True) + 1e-6:
+            n_earlier += corporate_actions(con, iid, d, units_d, inv, doc_d, acct)
     snap = {}
     brokers = {}
     stated_by = {}                     # the statement whose figure an adjustment applies (its source)
@@ -424,7 +434,7 @@ def _depository_for(con, inv):
     # statement rows we could not match to an instrument: a holding missing from `snap` may be one of them
     unresolved = {r[0] or "" for r in con.execute(f"""SELECT isin FROM holding_snapshot WHERE scope='depository' AND as_of=?
                                                       AND instrument_id IS NULL AND {SNAP_INV} = ?""", (latest, inv))}
-    n = 0
+    n = n_earlier
     # every security the depository holds is complete in its statement: listed shares, and whatever else this person's
     # statements have ever listed (bonds such as SGBs, unlisted shares, ETFs); funds follow the rule below
     stocks = [r[0] for r in con.execute(f"""SELECT id FROM instrument WHERE asset_class='Stocks' UNION
