@@ -32,7 +32,8 @@ export function SinceYesterday() {
         {BUCKETS.map(x => (
           <span key={x.key} title={x.note} style={{ display: "contents" }}>
             <Stat label={x.label} value={signed(b[x.key])} toneOf={b[x.key]}
-              note={x.key === "back_dated" && Math.abs(b.back_dated) >= big ? <span className="status warn" style={{ fontSize: 12 }}>large: check it is real</span> : x.note} />
+              note={x.key === "back_dated" && Math.abs(b.back_dated) >= big ? <span className="status warn" style={{ fontSize: 12 }}>large: check it is real</span>
+                : x.key === "other" && d.note ? "includes what this baseline could not split (see above)" : x.note} />
           </span>
         ))}
       </div>
