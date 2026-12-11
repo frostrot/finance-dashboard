@@ -239,3 +239,20 @@ def test_vested_broker_name_not_from_rsu_wording():
     assert broker_name("no-reply@alerts.vestedfinance.com") == "Vested"
     assert broker_name("Transaction VF Securities Confirmation") == "Vested"
     assert broker_name("Your restricted stock units have vested", "10 shares vested today") is None
+
+
+def test_summary_statement_with_lines_becomes_a_bank_statement(con):
+    from finboard.store import inbox
+    text = ("Account Number : 00000000005678 Branch\nStatement From : 01/11/2026 To 30/11/2026 City\n"
+            "Txn Date Narration Withdrawals Deposits Closing Balance\n"
+            "03/11/2026 ACH D- Example Clearing 2,000.00 0.00 -1,000.00\nRef 000111\n"
+            "03/11/2026 ACH D- Example Clearing 0.00 2,000.00 1,000.00\n"
+            "15/11/2026 IMPS-000222-JANE DOE 0.00 1,00,000.00 1,01,000.00\n"
+            "01/12/2026 Interest paid 0.00 50.50 1,01,050.50\n"
+            "SUMMARY\nOpening Balance Debit Amount Credit Amount Closing Balance\n1,000.00 2,000.00 1,02,050.50 1,01,050.50\n")
+    with pipeline.transaction(con):
+        res = inbox.statement(con, text, {"subject": "Combined Email Statement"}, "summary.pdf")
+    assert res["bank_rows"] == 4
+    assert [r[0] for r in con.execute("SELECT kind FROM document")] == ["bank_statement"]
+    pipeline.resolve(con)
+    assert con.execute("SELECT COUNT(*) FROM v_ledger WHERE account LIKE '%5678%'").fetchone()[0] == 4

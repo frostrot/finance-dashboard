@@ -189,6 +189,7 @@ def evidence(con):
         stats["added"] = stats.get("added", 0) + 1
 
     demat = [e for e in pending if e["kind"] == "demat"]
+    used_rows = set()                                          # trade-document rows already matched to a demat move
     smap = SymbolMap(con) if demat else None
     for ev in demat:
         name = smap.resolve(ev["isin"], ev["instrument_hint"])
@@ -263,6 +264,23 @@ def evidence(con):
                     mark(ev, "adjusted", [t["id"]], f"units {t['units']:g} -> {ev['units']:g} (depository)", iid, role="corrected")
                 else:
                     mark(ev, "review", note=f"ledger {got:g} vs demat {ev['units']:g} across {len(same)} trades", iid=iid)
+                continue
+            # a broker tradebook or exchange alert may state the trade although resolve applies it after this step (and
+            # a settlement debit can fall the day after the document's last date): match against its rows, never add twice
+            rows = [r for r in _doc_rows(con, iid, w0, w1) if _row_key(r) not in used_rows
+                    and (r.get("side") == "sell") == (typ == "Sell")]
+            if rows:
+                got, keys = 0.0, []
+                for r in sorted(rows, key=lambda r: r.get("date") or "", reverse=True):
+                    got += r.get("units") or 0
+                    keys.append(_row_key(r))
+                    if got >= ev["units"] - 1e-6:
+                        break
+                if abs(got - ev["units"]) < 1e-6:
+                    used_rows.update(keys)
+                    mark(ev, "matched", note=f"stated by a trade document ({len(keys)} row(s))", iid=iid)
+                else:
+                    mark(ev, "review", note=f"trade documents {got:g} vs demat {ev['units']:g}", iid=iid)
                 continue
             px = price_on(con, iid, date)
             if px is None:
@@ -410,6 +428,16 @@ def _depository_for(con, inv):
     latest = con.execute(f"SELECT MAX(as_of) FROM holding_snapshot WHERE scope='depository' AND {SNAP_INV} = ?", (inv,)).fetchone()[0]
     if not latest:
         return 0
+    # an earlier statement still proves a bonus, split or demerger credit that the latest one no longer shows (the shares
+    # may have been sold since): explain each earlier statement's surplus with corporate actions only, never with an
+    # unexplained adjustment (those follow the latest statement alone, below)
+    n_earlier = 0
+    for d, iid, units_d, acct, doc_d in con.execute(
+            """SELECT as_of, instrument_id, SUM(units), MAX(account_id), MAX(document_id) FROM v_holding_statement
+               WHERE scope='depository' AND investor = ? AND as_of < ? GROUP BY as_of, instrument_id ORDER BY as_of""",
+            (inv, latest)).fetchall():
+        if units_d > held(con, iid, d, inv or None, scoped=True) + 1e-6:
+            n_earlier += corporate_actions(con, iid, d, units_d, inv, doc_d, acct)
     snap = {}
     brokers = {}
     stated_by = {}                     # the statement whose figure an adjustment applies (its source)
@@ -424,7 +452,7 @@ def _depository_for(con, inv):
     # statement rows we could not match to an instrument: a holding missing from `snap` may be one of them
     unresolved = {r[0] or "" for r in con.execute(f"""SELECT isin FROM holding_snapshot WHERE scope='depository' AND as_of=?
                                                       AND instrument_id IS NULL AND {SNAP_INV} = ?""", (latest, inv))}
-    n = 0
+    n = n_earlier
     # every security the depository holds is complete in its statement: listed shares, and whatever else this person's
     # statements have ever listed (bonds such as SGBs, unlisted shares, ETFs); funds follow the rule below
     stocks = [r[0] for r in con.execute(f"""SELECT id FROM instrument WHERE asset_class='Stocks' UNION
@@ -593,6 +621,10 @@ def _doc_rows(con, iid, lo, hi):
         for r in json.loads(payload).get("rows", []):
             if lo <= (r.get("date") or "") <= hi and r.get("asset") in names:
                 yield r
+
+
+def _row_key(r):
+    return (r.get("date"), r.get("side"), r.get("units"), r.get("price"), r.get("trade_id"), r.get("asset"))
 
 
 def _doc_trades_between(con, iid, lo, hi):

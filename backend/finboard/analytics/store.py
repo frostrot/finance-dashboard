@@ -99,14 +99,17 @@ def txn_span(con):
 
 def account_flow(con, account_id, after_ts):
     """Rows and sums (integer paise) on one account strictly after a timestamp (balance roll-forward, card cycles).
-    `payments_p` are card-side credits of kind card_payment: the card's own record of being paid (RULINGS C15)."""
+    `payments_p` are card-side credits of kind card_payment: the card's own record of being paid (RULINGS C15).
+    A card row a statement bills counts in that statement's cycle (after the timestamp's day when billed later), whatever
+    its own date: a cashback alerted the day after the statement date, a purchase on the statement date billed next."""
     r = con.execute("""SELECT COUNT(*) n,
                               COALESCE(SUM(CASE WHEN direction='credit' THEN amount_p ELSE -amount_p END),0) net_p,
                               COALESCE(SUM(CASE WHEN direction='debit' THEN amount_p ELSE 0 END),0) debit_p,
                               COALESCE(SUM(CASE WHEN direction='credit' THEN amount_p ELSE 0 END),0) credit_p,
                               COALESCE(SUM(CASE WHEN direction='credit' AND kind='card_payment' THEN amount_p ELSE 0 END),0) payments_p,
                               MAX(ts) last
-                       FROM v_ledger WHERE account_id=? AND ts>?""", (account_id, after_ts)).fetchone()
+                       FROM v_ledger WHERE account_id=? AND CASE WHEN billed_on IS NULL THEN ts > ? ELSE billed_on > substr(?, 1, 10) END""",
+                    (account_id, after_ts, after_ts)).fetchone()
     return dict(r)
 
 
@@ -160,13 +163,12 @@ def trades(con, instrument=None, asset_class=None, platform=None, limit=None, as
 
 
 
-def trade_arrivals(con, include_family=False):
-    """Every trade's signed units with `stored`: when the earliest message or document behind it reached finboard
-    (v_provenance.stored; None for a trade with no stored source). Same household filter as `trades`."""
+def trade_units(con, include_family=False):
+    """Every trade's date and signed units, with its instrument. Same household filter as `trades`."""
     w = "" if include_family else " WHERE (t.included IS NULL OR t.included = 1 OR t.owner = 'self')"
-    return _rows(con, f"""SELECT t.id, t.instrument_key, t.instrument, t.asset_class, t.date, t.signed_units,
-                                 (SELECT MIN(p.stored) FROM v_provenance p WHERE p.entity = 'trade' AND p.entity_id = t.id) stored
+    return _rows(con, f"""SELECT t.id, t.instrument_key, t.instrument, t.asset_class, t.date, t.signed_units
                           FROM v_trades t{w} ORDER BY t.date, t.id""")
+
 
 def price_rows(con):
     """All prices keyed by instrument_key, ordered (the valuation engine's price book)."""
@@ -200,6 +202,12 @@ def balances_latest(con):
     for b in out:
         b["balance"] = R(b["balance_p"])
     return out
+
+
+def statement_anchors(con, account_id):
+    """An account's statement balances with the statement each came from (verify's roll-forward)."""
+    return _rows(con, """SELECT ts, balance_p, document_id, document_kind, document_from, document_to FROM v_balance_history
+                         WHERE account_id=? AND kind='statement' ORDER BY ts""", (account_id,))
 
 
 def balance_history(con, account_id):
