@@ -476,6 +476,7 @@ class Lot(M):
     date: str
     units: Num
     cost: Num
+    platform: Optional[str] = None                 # the lot's account, for an instrument held through several
     cost_per_unit: OptNum
     value: OptNum
     gain: OptNum
