@@ -26,7 +26,8 @@ SIGNATURES = [
     ("tax_return", re.compile(r"INCOME TAX RETURN|FORM\s*NO\.?\s*16\b|Form 26AS|Annual Information Statement|Taxpayer Information Summary", re.I)),
     ("epf_passbook", re.compile(r"EPF Passbook.*Financial Year", re.S)),
     ("stock_plan", re.compile(r"Stock Plan \([A-Z][A-Z0-9.]{0,9}\).*Total Account Value", re.S)),
-    ("us_trade_confirmation", re.compile(r"DriveWealth.*Confirmation|Confirmation.*DriveWealth|Alpaca.*\nSYMBOL: [A-Z]", re.S)),
+    ("us_trade_confirmation", re.compile(r"DriveWealth.*Confirmation|Confirmation.*DriveWealth|Alpaca.*\nSYMBOL: [A-Z]|"
+                                                r"executed the following transactions.*Stock Symbol\s+Order type", re.S)),
     ("us_broker_ledger", re.compile(r"Date Time \(in UTC\)\s+Type\s+Amount\s+Currency\s+Account Balance", re.I)),
     ("cas", re.compile(r"Consolidated Account Statement|CAS\b.*Depository|NSDL e-?CAS|CAMS.*KFin", re.S | re.I)),
     ("nse_trades", re.compile(r"Trade No\s+Trade Time\s+Quantity|Trades executed", re.I)),
