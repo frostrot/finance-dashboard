@@ -256,3 +256,89 @@ def test_summary_statement_with_lines_becomes_a_bank_statement(con):
     assert [r[0] for r in con.execute("SELECT kind FROM document")] == ["bank_statement"]
     pipeline.resolve(con)
     assert con.execute("SELECT COUNT(*) FROM v_ledger WHERE account LIKE '%5678%'").fetchone()[0] == 4
+
+
+# an app's own US-stocks contract note / brokerage invoice (synthetic): one row per order, charges for all rows below
+US_NOTE = """Broker Account Number 0000-0000 Name Jane Doe Invoice Number INV0001
+Client GSTIN NA Trade Date 04-03-2026
+Dear Jane Doe,
+On this day, we have executed the following transactions on your account as per your instructions:
+US STOCKS
+Stock Symbol Order type Quantity Order price per unit ($) Brokerage per unit ($)
+(Buy/Sell)
+ABCD Buy 4.5 $100.00 $0.1000
+WXYZ Sell 2 $50.00 $0.2000
+Description Net Total ($)
+Total taxable value of supply (Brokerage) $0.85
+Net amount payable by client $1.00
+"""
+
+
+def test_us_contract_note_rows():
+    fills = statements.us_trade_confirmation(US_NOTE)
+    assert [(f["symbol"], f["side"], f["units"], f["price"], f["date"]) for f in fills] == [
+        ("ABCD", "buy", 4.5, 100.0, "2026-03-04"), ("WXYZ", "sell", 2.0, 50.0, "2026-03-04")]
+    # charges split by gross value (450 : 100): a buy costs more, a sell yields less
+    assert fills[0]["amount"] == round(450 + 450 / 550, 2) and fills[1]["amount"] == round(100 - 100 / 550, 2)
+    assert statements.us_trade_confirmation(US_NOTE.replace("Trade Date 04-03-2026", "")) is None
+
+
+def test_us_contract_note_is_classified(tmp_path, monkeypatch):
+    import pdfplumber
+    from finboard.sources import intake
+
+    class FakePdf:
+        pages = [type("P", (), {"extract_text": lambda s: US_NOTE})()]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(pdfplumber, "open", lambda *a, **k: FakePdf())
+    assert intake.classify(tmp_path / "x.pdf", []) == "us_trade_confirmation"
+
+
+NPS_SCHEME_WISE = """NPS TRANSACTION STATEMENT
+Jan 01, 2026 To Jan 31, 2026
+PRAN 110000000000 Registration Date 01-Jan-20
+Subscriber Name JANE DOE Tier I Status ACTIVE
+Scheme 1 NPS TRUST- A/C EXAMPLE PENSION FUND SCHEME E - TIER I 75.00%
+Investment Summary
+(A) (B) (C) D=(A-B)+C
+1,20,000.50 12 1,00,000.00 0.00 20,000.50
+Investment Details - Scheme Wise Summary
+Particulars Scheme wise Value of your Total Units ( U ) NAV ( N )
+NPS TRUST- A/C EXAMPLE PENSION FUND SCHEME 90,000.00 2,000.0000 45.0000
+E - TIER I POP
+NPS TRUST- A/C EXAMPLE PENSION FUND SCHEME 30,000.50 1,000.0100 30.0000
+G - TIER I POP
+"""
+
+
+def test_nps_scheme_wise_statement():
+    v = statements.nps(NPS_SCHEME_WISE)
+    assert v == {"date": "2026-01-31", "units": {"E": 2000.0, "G": 1000.01}, "nav": {"E": 45.0, "G": 30.0},
+                 "value": 120000.5, "contributed": 100000.0}
+
+
+def test_exchange_balance_report_is_not_needed():
+    assert statements.NOT_NEEDED.search("details pertaining to your fund and securities balance as on 05-12-2026 provided by")
+
+
+@pytest.mark.parametrize("names", [("a.pdf", "z.pdf"), ("z.pdf", "a.pdf")])
+def test_rounded_contract_note_confirms_the_exact_confirmation(con, names):
+    """The same fill in an exact confirmation and in a contract note printing rounded units: one trade, at the exact
+    quantity and amount, whichever document sorts first; the note alone still adds the trade."""
+    from finboard.store import authority
+    exact = {"asset": "ABCD", "cls": "US Stocks", "date": "2026-03-04", "side": "buy", "units": 12.801654, "price": 8000.0,
+             "amount": 102413.23}
+    rounded = {**exact, "units": 12.80165, "amount": 102400.0, "units_tol": 5e-06}
+    with pipeline.transaction(con):
+        authority.save(con, names[0], "exchange", [exact], platform="ExampleApp")
+        authority.save(con, names[1], "exchange", [rounded], platform="ExampleApp")
+        authority.save(con, "note-only.pdf", "exchange", [{**rounded, "asset": "EFGH"}], platform="ExampleApp")
+    pipeline.resolve(con)
+    rows = con.execute("SELECT instrument, units, amount_p FROM v_trades ORDER BY instrument").fetchall()
+    assert [tuple(r) for r in rows] == [("ABCD", 12.801654, 10241323), ("EFGH", 12.80165, 10241320)]

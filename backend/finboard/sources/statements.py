@@ -85,8 +85,32 @@ def ppf(text):
 NPS_CODES = {"E": "SM008001", "C": "SM008002", "G": "SM008003", "A": "SM008008"}
 
 
+# Protean's layout since 2026: "Investment Details - Scheme Wise Summary" with one row per scheme,
+# "<scheme name> SCHEME <value> <units> <NAV>" and the scheme letter on the next line ("E - TIER I POP"); the period
+# "Nov 01, 2026 To Nov 30, 2026"; the investment summary row "<value> <no. of contributions> <contributed> <withdrawn> <gain>"
+_NPS_SCHEME_ROW = re.compile(r"SCHEME ([\d,]+\.\d+) ([\d,]+\.\d+) ([\d.]+)\s*\n\s*([ECGA]) - TIER I\b")
+_NPS_PERIOD = re.compile(r"\b[A-Z][a-z]{2} \d{1,2}, \d{4} To ([A-Z][a-z]{2} \d{1,2}, \d{4})")
+_NPS_SUMMARY = re.compile(r"D=\(A-B\)\+C\s*\n\s*([\d,]+\.\d+) (\d+) ([\d,]+\.\d+) ([\d,]+\.\d+)")
+
+
+def _nps_scheme_summary(text):
+    rows = _NPS_SCHEME_ROW.findall(text)
+    p = _NPS_PERIOD.search(text)
+    if not (rows and p):
+        return None
+    s = _NPS_SUMMARY.search(text)
+    return {"date": dt.datetime.strptime(p.group(1), "%b %d, %Y").date().isoformat(),
+            "units": {sch: money(u) for _v, u, _n, sch in rows},
+            "nav": {sch: float(n) for _v, _u, n, sch in rows},
+            "value": money(s.group(1)) if s else round(sum(money(v) for v, *_ in rows), 2),
+            "contributed": money(s.group(3)) if s else None}
+
+
 def nps(text):
     """NPS transaction statement -> {date, units: {scheme: units}, nav, value, contributed} or None."""
+    new = _nps_scheme_summary(text)
+    if new:
+        return new
     d = re.search(r"NAV as on (\d{1,2}-\w{3}-\d{2})", text)
     u = re.search(r"Total Units U ([\d.]+)(?: ([\d.]+))?(?: ([\d.]+))?(?: ([\d.]+))?", text)
     navs = re.search(r"NAV as on \S+ N ([\d.]+)(?: ([\d.]+))?(?: ([\d.]+))?(?: ([\d.]+))?", text)
@@ -139,11 +163,44 @@ def _drivewealth_fills(text):
     return out
 
 
+# The app's own contract note / brokerage invoice for US stocks: "we have executed the following transactions", a
+# "Trade Date DD-MM-YYYY", then one row per order "ABCD Buy 15.98392 $125.00 $0.1250" (symbol, side, quantity, average
+# fill price, brokerage per unit) and "Net amount payable by client $2.36" (brokerage plus tax on it, for all rows).
+_NOTE_HEAD = re.compile(r"executed the following transactions.*?Stock Symbol\s+Order type", re.S | re.I)
+_NOTE_DATE = re.compile(r"Trade Date[:\s]+(\d{2})[-/](\d{2})[-/](\d{4})")
+_NOTE_ROW = re.compile(r"^([A-Z][A-Z0-9.]{0,9}) (Buy|Sell) ([\d,]*\.?\d+) \$\s?([\d,]*\.?\d+) \$\s?([\d,]*\.?\d+)\s*$", re.M | re.I)
+_NOTE_PAYABLE = re.compile(r"Net amount payable by (?:the )?client\s*\$\s?([\d,]*\.?\d+)", re.I)
+
+
+def _us_contract_note(text):
+    d = _NOTE_DATE.search(text)
+    rows = _NOTE_ROW.findall(text)
+    if not (d and rows):
+        return None
+    day = dt.date(int(d.group(3)), int(d.group(2)), int(d.group(1))).isoformat()
+    gross = [money(q) * money(p) for _s, _side, q, p, _b in rows]
+    charges = _NOTE_PAYABLE.search(text)
+    charges = money(charges.group(1)) if charges else sum(money(q) * money(b) for _s, _side, q, _p, b in rows)
+    out = []
+    for (sym, side, q, p, _b), g in zip(rows, gross):
+        share = charges * g / sum(gross) if sum(gross) else 0.0
+        decimals = len(q.split(".")[1]) if "." in q else 0
+        out.append({"symbol": sym, "side": side.lower(), "units": money(q), "currency": "USD", "price": money(p),
+                    "amount": round(g + share if side.lower() == "buy" else g - share, 2), "date": day,
+                    "units_tol": 0.5 * 10 ** -decimals})     # quantities are printed rounded
+    return out
+
+
 def us_trade_confirmation(text):
     """[{symbol, side, units, price, amount (net, incl. commission), currency, date}] or None if not such a confirmation
-    (Alpaca's or DriveWealth's, the two clearing brokers behind Indian apps offering US stocks)."""
+    (Alpaca's or DriveWealth's, the two clearing brokers behind Indian apps offering US stocks, or the app's own
+    contract note)."""
     if re.search(r"DriveWealth", text) and re.search(r"Confirmation", text) and _DW_FILL.search(text):
         return _drivewealth_fills(text)
+    if _NOTE_HEAD.search(text):
+        note = _us_contract_note(text)
+        if note:
+            return note
     if not re.search(r"Alpaca", text) or not _US_SYMBOL.search(text):
         return None
     syms = list(_US_SYMBOL.finditer(text))
@@ -321,7 +378,8 @@ def portfolio_balances(bank, text):
 # Documents that are recognised but carry nothing the ledger needs (broker margin/retention/weekly account statements,
 # contribution receipts): recorded as skipped so they are not retried every run.
 NOT_NEEDED = re.compile(r"Daily (?:Equity )?Margin Statement|Retention (?:Account )?Statement|Statement of accounts? of (?:Securities|Funds)|"
-                        r"Weekly (?:Equity|Account) Statements?|NCIS ACKNOWLEDGEMENT|Contribution (?:Receipt|Acknowledg)", re.I)
+                        r"Weekly (?:Equity|Account) Statements?|NCIS ACKNOWLEDGEMENT|Contribution (?:Receipt|Acknowledg)|"
+                        r"funds? and securities balances? as on", re.I)
 
 
 # ---------------------------------------------------------------- depository participant holding statement
