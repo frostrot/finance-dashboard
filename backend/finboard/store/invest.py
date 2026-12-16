@@ -148,7 +148,7 @@ def alert_trades(con):
                 price = price_on(con, iid, ev["date"])
                 amount_p = P(price * units) if price else 0
             dup = con.execute(f"""SELECT id FROM trade WHERE instrument_id=? AND type=? AND ABS(julianday(date)-julianday(?))<=4
-                                  AND ABS(units-?) < 0.01 AND id NOT IN (SELECT ts.trade_id FROM trade_source ts JOIN source so ON so.id=ts.source_id
+                                  AND ABS(units-?) <= MAX(1e-6, 0.005 * units) AND id NOT IN (SELECT ts.trade_id FROM trade_source ts JOIN source so ON so.id=ts.source_id
                                   WHERE so.raw_message_id = ?) AND {CLAIM}""",
                               (iid, ev["direction"], ev["date"], units, ev["raw_message_id"], inv or "")).fetchone()
         else:

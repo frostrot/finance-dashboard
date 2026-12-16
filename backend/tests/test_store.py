@@ -36,6 +36,38 @@ def alert(con, account, direction, amount, merchant, ts, ref=None, core="", chan
     return rid
 
 
+def test_card_payment_notice_by_mail_and_text_minutes_apart_is_one_payment(con):
+    """A card's payment acknowledgement arrives by e-mail and by SMS minutes apart, with no balance on either: one
+    payment. Two real payments of one amount on one day have a notice of each kind each, and stay two."""
+    alert(con, "Example Bank CC xx4321", "credit", 7000, "Card payment", "2026-01-05T16:24:00", channel="email")
+    alert(con, "Example Bank CC xx4321", "credit", 7000, "Card payment", "2026-01-05T16:30:00", channel="sms")
+    alert(con, "Example Bank CC xx4321", "credit", 900, "Card payment", "2026-01-06T09:00:00", channel="email")
+    alert(con, "Example Bank CC xx4321", "credit", 900, "Card payment", "2026-01-06T09:06:00", channel="sms")
+    alert(con, "Example Bank CC xx4321", "credit", 900, "Card payment", "2026-01-06T12:00:00", channel="email")
+    alert(con, "Example Bank CC xx4321", "credit", 900, "Card payment", "2026-01-06T12:05:00", channel="sms")
+    pipeline.resolve(con)
+    amounts = sorted(r["amount_p"] for r in ledger(con).values())
+    assert amounts == [90000, 90000, 700000]
+
+
+def test_identical_text_resent_minutes_later_is_one_charge_only_when_it_quotes_a_running_figure(con):
+    """A bank re-sends a card text two minutes later, word for word, with the same available limit: one charge. Two
+    word-for-word texts that quote no running figure (a batch of equal debits) stay two."""
+    def sms(i, ts, body, amount, account):
+        store.capture(con, f"sms:resend-{i}", "sms", dt.datetime.fromisoformat(ts), "alerts@example.com", "", body)
+        raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (f"sms:resend-{i}",)).fetchone()[0]
+        store.store(con, {"kind": "txn", "ts": ts, "account": account, "account_type": "card" if " CC " in account else "bank",
+                          "direction": "debit", "amount": amount, "merchant": "SHOP", "core": "SHOP"}, raw, "sms")
+    card = "Rs 999.00 spent on Example Bank Card XX4321 on 08-Mar-26 at SHOP. Avl Lmt: Rs 2,00,000.00."
+    sms(1, "2026-03-08T18:11:17", card + " Details: example.in/ar/AbCdE", 999, "Example Bank CC xx4321")
+    sms(2, "2026-03-08T18:13:16", card + " Details: example.in/ar/FgHiJk", 999, "Example Bank CC xx4321")
+    batch = "Rs 500.00 debited from a/c XX8888 towards EXAMPLE CLEARING."
+    sms(3, "2026-03-09T10:00:00", batch, 500, "Example Bank xx8888")
+    sms(4, "2026-03-09T10:02:00", batch, 500, "Example Bank xx8888")
+    pipeline.resolve(con)
+    assert sorted(r["amount_p"] for r in ledger(con).values()) == [50000, 50000, 99900]
+
+
 def ledger(con):
     return {r["uid"]: dict(r) for r in con.execute("SELECT * FROM v_ledger")}
 
@@ -487,6 +519,18 @@ def seed(con, rows, key="prior"):
 def trades(con, name):
     return [(r["date"], r["type"], round(r["units"], 3)) for r in con.execute(
         "SELECT date, type, units FROM v_trades WHERE instrument=? ORDER BY date, units", (name,))]
+
+
+def test_two_small_crypto_buys_one_day_are_not_one(con):
+    """A coin deposit of 0.0005 and an order for 0.0068 on one day are two acquisitions: units that differ by 13x are
+    no duplicate, however small both are. Mails of one order (units within rounding) are still one trade."""
+    seed(con, [("2026-01-05", "XCOIN", "Buy", 0.00051283, 4000000, "Crypto"),
+               ("2026-01-05", "XCOIN", "Buy", 0.0068, 4000000, "Crypto")], key="a")
+    seed(con, [("2026-01-06", "YCOIN", "Buy", 12.5, 80, "Crypto")], key="b")
+    seed(con, [("2026-01-06", "YCOIN", "Buy", 12.5001, 80, "Crypto")], key="c")
+    pipeline.resolve(con)
+    assert trades(con, "XCOIN") == [("2026-01-05", "Buy", 0.001), ("2026-01-05", "Buy", 0.007)]
+    assert trades(con, "YCOIN") == [("2026-01-06", "Buy", 12.5)]
 
 
 def test_exchange_alert_adds_the_missing_quantity_and_never_removes(con):

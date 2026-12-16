@@ -70,7 +70,8 @@ def classify(path, passwords):
     for pw in [""] + passwords:
         try:
             with pdfplumber.open(str(path), password=pw) as p:
-                text = "\n".join((pg.extract_text() or "") for pg in p.pages[:3])
+                from .inbox import page_text
+                text = "\n".join(page_text(pg) for pg in p.pages[:3])
             return next((k for k, rx in SIGNATURES if rx.search(text)), None)
         except Exception:
             continue
