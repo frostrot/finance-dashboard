@@ -535,3 +535,11 @@ def test_summary_statement_lines_add_up_to_their_summary():
     assert st["rows"][0]["desc"] == "ACH D- Example Clearing Corp-ABC123 Ref 000111"
     # a line that does not add up to the summary keeps the section a balance only
     assert summary_statements("Kotak", SUMMARY_WITH_LINES.replace("0.00 1,00,000.00 1,01,000.00", "0.00 1,00,000.00 1,01,100.00")) == []
+
+
+def test_bank_named_by_the_sender_before_the_statement_text():
+    """A statement whose first page lists a transfer from another bank belongs to the bank that sent it."""
+    from finboard.core.parsers.institutions import detect_bank
+    text = "CONSOLIDATED STATEMENT OF ACCOUNT\n01-03-2026 NEFT from AXIS BANK salary 50,000.00"
+    assert detect_bank("statements@federalbank.co.in", "Your monthly statement", text) == "Federal"
+    assert detect_bank(None, "Your monthly statement", text) == "Axis"
