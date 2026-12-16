@@ -652,3 +652,10 @@ def test_a_card_row_counts_in_the_cycle_whose_statement_bills_it(con):
     f = astore.account_flow(con, aid, "2026-05-10T23:59:59")
     assert (f["debit_p"], f["credit_p"]) == (30000, 0)          # the late purchase, not the cashback
     assert [r["ok"] for r in verify.card_cycles(con) if r["account"].endswith("2222")] == [True]
+
+
+def test_units_match_only_as_the_same_figure_rounded():
+    from finboard.store.invest import same_units
+    assert same_units(26.574, 26.57) and same_units(0.0068, 0.0068)
+    assert not same_units(16.03, 15.97)            # two fills of one order
+    assert not same_units(0.0068, 0.00051283)      # a deposit next to an order
