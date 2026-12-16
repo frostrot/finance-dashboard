@@ -38,13 +38,13 @@ def card_statement(bank, text, fname):
     rows = []
     lines = text.splitlines()
     for i, ln in enumerate(lines):
-        ln = re.sub(r"^\d+% ", "", ln.strip())
+        ln = re.sub(r"^(?:[A-Za-z][A-Za-z &/]*-)?\d+% (?=\d\d/)", "", ln.strip())   # reward tag: "21% ", "Dining-21% "
         if bank == "Axis":
             m = re.match(r"(\d\d/\d\d/\d{4}) (.+?) ([\d,]+\.\d\d) (Dr|Cr)(?: [\d,.]+ (?:Dr|Cr))?$", ln)
             if m:
                 rows.append((m.group(1), m.group(2), money(m.group(3)), m.group(4) == "Cr"))
         elif bank == "ICICI":
-            m = re.match(r"(\d\d/\d\d/\d{4}) \d{6,} (.+?)(?: -?\d+)? ([\d,]+\.\d\d)( CR)?$", ln)
+            m = re.match(r"(\d\d/\d\d/\d{4}) \d{6,} (.+?)(?: -?\d+)? [`₹W]?([\d,]+\.\d\d)( CR)?$", ln)
             if m:
                 rows.append((m.group(1), m.group(2), money(m.group(3)), bool(m.group(4))))
         elif bank not in ("Axis", "ICICI", "IDFC First"):          # any other issuer: date, description, amount, Dr/Cr
@@ -56,6 +56,19 @@ def card_statement(bank, text, fname):
             if m:
                 desc = m.group(2) or (lines[i + 1].strip() if i + 1 < len(lines) else "")
                 rows.append((m.group(1), desc, money(m.group(3)), m.group(4) == "CR"))
+                continue
+            # 2025+ layout: "19 Jul 26 <details> 2,000.00 DR"; a long description wraps around the dated line (its
+            # start on the line above, its end on the line below)
+            m = re.match(r"(\d\d) ([A-Z][a-z]{2}) (\d\d) ?(.*?) ?([\d,]+\.\d\d) (DR|CR)$", ln)
+            if m:
+                d = dt.datetime.strptime(f"{m.group(1)} {m.group(2)} {m.group(3)}", "%d %b %y").strftime("%d/%m/%Y")
+                prev = lines[i - 1].strip() if i else ""
+                nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+                dated = lambda x: re.match(r"\d\d [A-Z][a-z]{2} \d\d ", x)
+                before = prev if prev and not dated(prev) and re.match(r"(UPICC|UPI|NEFT|IMPS|BillDesk|POS)\b", prev) else ""
+                after = nxt if nxt and not dated(nxt) and not re.match(r"(UPICC|Payments? &|Purchases|Credit Card Statement|Card Number)", nxt) and "/" in nxt else ""
+                desc = " ".join(x for x in (before, m.group(4), after) if x)
+                rows.append((d, desc, money(m.group(5)), m.group(6) == "CR"))
     out = []
     for d, desc, amt, credit in rows:
         if re.search(r"opening balance|closing balance|total", desc, re.I):

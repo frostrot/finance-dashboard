@@ -146,6 +146,11 @@ def wazirx(subject, text, received):
                         "type": "Sell" if side == "Buy" else "Buy", "units": value, "price": None, "amount": None,
                         "currency": "INR", "platform": "WazirX", "leg_of": base})
         return out
+    # coins moved in from another wallet or exchange: held from now on; no rupee amount, so priced at the day's close
+    m = re.search(r"A deposit of ([\d.]+) (\w+) to Your WazirX account has been completed", text, re.I)
+    if m and m.group(2).upper() != "INR":
+        return [{"kind": "trade", "date": d, "asset_class": "Crypto", "asset_hint": m.group(2).upper(), "type": "Buy",
+                 "units": money(m.group(1)), "price": None, "amount": None, "currency": "INR", "platform": "WazirX"}]
     m = re.search(r"Success! (Buy|Sell) of ([\d.]+) (\w+) complete", subject)
     if m:
         px = re.search(r"Matched Price ([\d.]+) INR", text)
