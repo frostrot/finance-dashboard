@@ -3,7 +3,7 @@
 // same types, checked at compile time and validated against the backend schemas by scripts/validate-mock.mjs).
 import type {
   Accounts, Allocation, Cashflow, Holding, Liabilities, Meta, Moves, NetworthHistory, NetworthTree, Overview, Recurring,
-  Returns, Review, System, Tax, Tree, TxnDetail, TxnList, Version,
+  Returns, Review, System, Tax, Tree, TxnDetail, TxnList, Version, Yearly,
 } from "./types.gen";
 import type { FireGoal, FireGoalSetup, RuleResult } from "./types.gen";
 import type { SetupGmailResult, SetupIdentityResult, SetupOk, SetupState, SmsState } from "./types.gen";
@@ -31,6 +31,8 @@ export interface DataSource {
   history(step?: "day" | "week" | "month", from?: string, signal?: AbortSignal): Promise<NetworthHistory>;
   /** What moved net worth since the last daily snapshot: market, new trades, back-dated imports, cash, other. */
   moves(signal?: AbortSignal): Promise<Moves>;
+  /** Investments per calendar or financial year: start, money added, growth, end. */
+  yearly(basis: "calendar" | "fy", signal?: AbortSignal): Promise<Yearly>;
   cashflow(o: CashflowOpts, signal?: AbortSignal): Promise<Cashflow>;
   tree(kind: "spending" | "income", o: TreeOpts, signal?: AbortSignal): Promise<Tree>;
   txns(filters: Filters, opts?: TxnOpts, signal?: AbortSignal): Promise<TxnList>;
