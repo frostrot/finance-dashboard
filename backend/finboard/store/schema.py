@@ -464,6 +464,15 @@ CREATE VIEW v_valuations AS
 SELECT v.instrument_id, i.key instrument_key, i.name instrument, i.asset_class, v.account_id, a.name platform, v.as_of, v.units,
        v.value_p, v.contributed_p, v.kind, v.detail
 FROM valuation v JOIN instrument i ON i.id = v.instrument_id LEFT JOIN account a ON a.id = v.account_id;
+DROP VIEW IF EXISTS v_epf_transfers;
+CREATE VIEW v_epf_transfers AS
+SELECT DISTINCT c.member, c.date, COALESCE(c.ee_p, 0) + COALESCE(c.er_p, 0) amount_p
+FROM epf_entry c
+WHERE c.kind = 'claim' AND EXISTS (SELECT 1 FROM epf_entry x WHERE x.kind = 'contribution' AND x.member <> c.member AND x.date > c.date);
+DROP VIEW IF EXISTS v_epf_contributions;
+CREATE VIEW v_epf_contributions AS
+SELECT DISTINCT member, date, due_month, COALESCE(ee_p, 0) + COALESCE(er_p, 0) amount_p
+FROM epf_entry WHERE kind = 'contribution' AND COALESCE(ee_p, 0) + COALESCE(er_p, 0) > 0;
 
 DROP VIEW IF EXISTS v_card_cycles;
 CREATE VIEW v_card_cycles AS

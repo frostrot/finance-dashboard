@@ -412,11 +412,11 @@ class NetworthHistory(M):
 
 # ---------------------------------------------------------------- /api/networth/moves
 class MoveBuckets(M):                              # parts of the change since the baseline; they add up to it
-    market: Num                                    # held units x price change
-    new_trades: Num                                # trades dated after the baseline day, at today's price
+    market: Num                                    # units held at the baseline x price change
+    interest: Num                                  # EPF/NPS/PPF: accrual or a new statement value, net of money put in
+    spending_income: Num                           # bank balances less card dues, net of money moved into investments
     back_dated: Num                                # data changes: older trades imported, corrected or removed since
-    cash: Num                                      # bank balances up, card dues down
-    other: Num                                     # not attributable (dated valuations, unpriced holdings)
+    unexplained: Num                               # what none of the above accounts for
 
 
 class MoveClass(M):
@@ -425,9 +425,10 @@ class MoveClass(M):
     value_now: Num
     change: Num
     market: Num
-    new_trades: Num
+    new_trades: Num                                # money moved in (purchases dated after the baseline)
     back_dated: Num
-    other: Num
+    interest: Num                                  # EPF/NPS/PPF classes only
+    unexplained: Num                               # other classes only
 
 
 class MoveRow(M):
@@ -437,13 +438,23 @@ class MoveRow(M):
     units_then: Num
     units_now: Num
     price_then: OptNum
-    price_now: OptNum
+    price_now: OptNum                              # null: held at cost (no price yet)
     value_then: OptNum
     value_now: Num
     market: Num
     new_trades: Num
     back_dated: Num                                # units changed with no in-window trade behind them, at today's price
     change: Num
+    at_cost: bool                                  # valued at what was paid (e.g. a fund purchase awaiting units)
+
+
+class MoveTransfer(M):                             # money moved between own accounts: not a gain or a loss
+    amount: Num                                    # into investments (negative: out of them), dated after the baseline
+    cash_change: Num                               # bank balances less card dues, as seen
+    count: int                                     # purchases/sales behind `amount`
+    at_cost: Num                                   # part of `amount` still held at cost
+    classes: List[str]
+    rows: List[MoveRow]
 
 
 class Moves(M):
@@ -453,11 +464,33 @@ class Moves(M):
     net_worth: Num
     change: OptNum
     buckets: Optional[MoveBuckets]
+    transfer: Optional[MoveTransfer]
     classes: List[MoveClass]
-    rows: List[MoveRow]                            # priced holdings that moved, largest change first
+    rows: List[MoveRow]                            # holdings that moved, largest change first
     gainers: List[MoveRow]                         # by market move
     losers: List[MoveRow]
     note: Optional[str]
+
+
+# ---------------------------------------------------------------- /api/networth/yearly
+class YearRow(M):
+    label: str                                     # "2025" (calendar) or "FY 2025-26"
+    start: str                                     # first day of the period (or of the data)
+    end: str                                       # last day of the period, or the latest day when partial
+    partial: bool                                  # the current period, so far
+    start_value: Num                               # investments the day before `start` (0 before the first trade)
+    money_added: Num                               # purchases less sales in the period
+    growth: Num                                    # end_value - start_value - money_added
+    growth_pct: OptNum                             # growth / (start_value + money_added / 2)
+    end_value: Num
+    classes: Dict[str, Num]                        # investments by asset class at `end`
+
+
+class Yearly(M):
+    basis: Literal["calendar", "fy"]
+    rows: List[YearRow]                            # oldest first
+    note: str
+
 
 class ReturnRow(Perf):
     key: str
@@ -926,7 +959,7 @@ class Error(M):
     hint: Optional[str] = None
 
 
-MODELS = {m.__name__: m for m in (Version, Meta, Overview, NetworthTree, NetworthHistory, Moves, Cashflow, Tree, TxnList,
+MODELS = {m.__name__: m for m in (Version, Meta, Overview, NetworthTree, NetworthHistory, Moves, Yearly, Cashflow, Tree, TxnList,
                                   TxnDetail, Returns, Holding, Contributions, Sips, Allocation, Tax, Recurring,
                                   Accounts, Liabilities, Review, System, FireGoal, FireGoalSetup, RuleResult, SetupState,
                                   SmsState, SetupGmailResult, SetupIdentityResult, SetupOk, Error)}

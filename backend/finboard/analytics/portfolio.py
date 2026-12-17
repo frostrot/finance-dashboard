@@ -200,37 +200,70 @@ def _member(v):
     return d.get("member") if isinstance(d, dict) else None
 
 
-def combine_valuations(vals):
+def combine_valuations(vals, transfers=(), today=None):
     """One valuation for an instrument held through several members/accounts (RULINGS N2).
 
     Valuations are grouped by (account, member ID); each group's latest row counts (a passbook 'closing' wins a tie);
     the instrument's value is the sum over groups. A transferred/closed member's zero balance therefore zeroes only that
     member, never the instrument. Aggregate rows without a member (e.g. an all-members interest notice) are ignored
     when member rows exist. `as_of` is the latest date among groups with a non-zero balance: contributions after it
-    are added at cost. -> {"value", "as_of", "contributed", "members"} or None."""
+    are added at cost.
+
+    `transfers` ([{member, date, amount}], money moved out of a member ID into a later one, dated up to `today`): from
+    its date the member's last balance no longer counts (the money left it), and the moved amount counts in transit
+    until a later member shows a balance after that date, or moves it on with its own transfer. Money changing employer
+    is thus never lost while it moves and never counted in two member IDs. -> {"value", "as_of", "contributed",
+    "members"} or None."""
     if not vals:
         return None
     rows = [v for v in vals if _member(v)] or list(vals)
     latest = {}
     rank = lambda v: (v["as_of"][:10], 1 if '"closing"' in (v.get("detail") or "") else 0)
+    out_on = {}
+    for t in transfers:
+        out_on.setdefault(t["member"], []).append(t["date"][:10])
     for v in rows:
+        if not (v.get("value") or 0) and any(d > v["as_of"][:10] for d in out_on.get(_member(v), ())):
+            continue        # a zero balance dated before the member moved its money out is mis-dated, not empty
         k = (v.get("account_id"), _member(v))
         if k not in latest or rank(v) >= rank(latest[k]):
             latest[k] = v
-    live = [v for v in latest.values() if (v.get("value") or 0) > 0] or list(latest.values())
-    contributed = [v.get("contributed") for v in latest.values()]
-    return {"value": sum(v.get("value") or 0 for v in latest.values()), "as_of": max(v["as_of"] for v in live),
+    if not latest:
+        return None
+    cut = (today.isoformat() if hasattr(today, "isoformat") else str(today)[:10]) if today else None
+    moves = [t for t in transfers if cut is None or t["date"][:10] <= cut]
+    for t in moves:
+        d = t["date"][:10]
+        for k, v in list(latest.items()):
+            if k[1] == t["member"] and v["as_of"][:10] <= d:     # the member's balance before it moved out
+                latest[k] = {**v, "value": 0.0, "contributed": None if v.get("contributed") is None else 0.0}
+    real = list(latest.values())
+    live = [v for v in real if (v.get("value") or 0) > 0] or real
+    as_of = max(v["as_of"] for v in live)
+    for t in moves:
+        d = t["date"][:10]
+        shown = any(_member(v) not in (None, t["member"]) and v["as_of"][:10] > d and (v.get("value") or 0) > 0 for v in rows)
+        moved_on = any(x["member"] != t["member"] and x["date"][:10] > d for x in moves)
+        if not shown and not moved_on:
+            # in transit: the moved amount, less the member's contributions after `as_of` (added at cost by the caller
+            # with every other contribution after it). A transit never moves `as_of`, so contributions to other member
+            # IDs around the move still count.
+            later = sum(a for dd, a in t.get("contributions", ()) if as_of[:10] < dd <= d)
+            latest[(None, t["member"], "transit")] = {"as_of": d, "value": t["amount"] - later, "contributed": None,
+                                                      "detail": json.dumps({"member": t["member"], "kind": "transit"})}
+    contributed = [v.get("contributed") for v in real]
+    return {"value": sum(v.get("value") or 0 for v in latest.values()), "as_of": as_of,
             "contributed": sum(contributed) if contributed and all(x is not None for x in contributed) else None,
-            "members": len(latest)}
+            "members": len({k[1] for k in latest})}
 
 
-def valued_holding(asset, cls, trades_a, interest, vals, today, c):
+def valued_holding(asset, cls, trades_a, interest, vals, today, c, transfers=()):
     """(value, cost, as_of) for EPF/NPS/PPF: the per-member sum of latest valuations (combine_valuations) +
     contributions since + accrual."""
     rate = {"EPF": c.get("epf_rate", 0.0825), "PPF": c.get("ppf_rate", 0.071)}.get(cls, 0.0)
     buys = [t for t in trades_a if t["type"] in ("Buy", "SIP")]
     cost = sum(t["amount"] for t in buys)
-    v = combine_valuations(vals)
+    v = combine_valuations(vals, transfers if cls == "EPF" else (), today)
     if v is None:
         if cls == "PPF":
             value, contrib = ppf_value(trades_a, interest, today, rate)
@@ -290,6 +323,7 @@ def compute(con=None, today=None):
     plat_trade = platforms_for(con, trades, c)
     names = {t["asset"]: t["name"] for t in trades}
     vals = defaultdict(list)
+    epf_moves = store.epf_transfers(con)
     for v in store.valuations(con):
         vals[v["instrument"]].append(v)
     by_asset = defaultdict(list)
@@ -305,7 +339,7 @@ def compute(con=None, today=None):
             if not by_asset[a]:
                 continue
             value, cost, pdate = valued_holding(a, cls, by_asset[a], [x for x in ppf_int] if cls == "PPF" else [],
-                                                vals.get(a, []), today, c)
+                                                vals.get(a, []), today, c, epf_moves)
             if value <= 0 and cost <= 0:
                 continue
             px, units = None, 1
@@ -495,6 +529,7 @@ def history(con=None, step_days=7, dates=None):
     for t in trades:
         by_asset[t["asset"]].append(t)
     vals = defaultdict(list)
+    epf_moves = store.epf_transfers(con)
     for v in store.valuations(con):
         vals[v["instrument"]].append(v)
     snaps = store.snapshots(con)
@@ -513,7 +548,7 @@ def history(con=None, step_days=7, dates=None):
                 continue
             if cls in VALUED:        # same rule as compute(): latest valuation known on that day + contributions + accrual
                 v, cost, _ = valued_holding(a, cls, sub, [x for x in ppf_int if x[0] <= d] if cls == "PPF" else [],
-                                            [x for x in vals.get(a, []) if x["as_of"][:10] <= ds], d, c)
+                                            [x for x in vals.get(a, []) if x["as_of"][:10] <= ds], d, c, epf_moves)
                 row["invested"] += cost
                 row["value"] += v
                 row["classes"][cls] += v

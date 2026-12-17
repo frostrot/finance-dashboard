@@ -29,6 +29,8 @@ REQUIRED = {
     "v_trades": TRADE_COLS,
     "v_prices": ("instrument_key", "instrument", "date", "price"),
     "v_valuations": ("instrument_key", "instrument", "asset_class", "as_of", "value_p", "contributed_p", "kind"),
+    "v_epf_transfers": ("member", "date", "amount_p"),
+    "v_epf_contributions": ("member", "date", "amount_p"),
     "v_reconciliation": ("instrument_key", "instrument", "platform", "scope", "as_of", "source_units", "ledger_units", "ok"),
     "v_balances": ("account_id", "account_key", "account", "type", "owner", "included", "closed", "balance_p", "as_of", "kind"),
     "v_balance_history": ("account_id", "ts", "balance_p", "kind"),
@@ -166,7 +168,7 @@ def trades(con, instrument=None, asset_class=None, platform=None, limit=None, as
 def trade_units(con, include_family=False):
     """Every trade's date and signed units, with its instrument. Same household filter as `trades`."""
     w = "" if include_family else " WHERE (t.included IS NULL OR t.included = 1 OR t.owner = 'self')"
-    return _rows(con, f"""SELECT t.id, t.instrument_key, t.instrument, t.asset_class, t.date, t.signed_units
+    return _rows(con, f"""SELECT t.id, t.instrument_key, t.instrument, t.asset_class, t.date, t.signed_units, t.amount_p
                           FROM v_trades t{w} ORDER BY t.date, t.id""")
 
 
@@ -189,6 +191,17 @@ def valuations(con):
     out = _rows(con, "SELECT * FROM v_valuations ORDER BY instrument_key, as_of")
     for v in out:
         v["instrument"], v["value"], v["contributed"] = v["instrument_key"], R(v["value_p"]), R(v["contributed_p"])
+    return out
+
+
+def epf_transfers(con):
+    """EPF money moved out of a member ID into a later one: [{member, date, amount}] (rupees)."""
+    out = _rows(con, "SELECT * FROM v_epf_transfers ORDER BY date, member")
+    paid = _rows(con, "SELECT member, date, amount_p FROM v_epf_contributions ORDER BY date")
+    for t in out:
+        t["amount"] = R(t["amount_p"])
+        # the member's own contributions up to the move (the moved amount includes them)
+        t["contributions"] = [(c["date"], R(c["amount_p"])) for c in paid if c["member"] == t["member"] and c["date"] <= t["date"]]
     return out
 
 
