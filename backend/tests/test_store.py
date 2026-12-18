@@ -608,3 +608,24 @@ def test_a_card_row_counts_in_the_cycle_whose_statement_bills_it(con):
     f = astore.account_flow(con, aid, "2026-05-10T23:59:59")
     assert (f["debit_p"], f["credit_p"]) == (30000, 0)          # the late purchase, not the cashback
     assert [r["ok"] for r in verify.card_cycles(con) if r["account"].endswith("2222")] == [True]
+
+
+def test_an_unlisted_share_that_lists_is_priced_by_the_market(con, monkeypatch):
+    """An IPO: the share's ISIN appears in the exchange's equity list, so it becomes a listed stock and its manual
+    price from config stops applying (the manual prices it had stay as its history)."""
+    from finboard.core import config
+    from finboard.store import entities as E, market, prices
+    cfg = json.loads(config.CONFIG.read_text())
+    cfg["manual_prices"] = {"ACME": 24.0}
+    config.CONFIG.write_text(json.dumps(cfg))
+    iid = E.instrument(con, "ACME", "Unlisted", isin="INE000X01019")
+    listing = []
+    monkeypatch.setattr(market, "_nse_master", lambda: listing)
+    prices.classify(con)
+    row = lambda: con.execute("SELECT asset_class, provider, symbol FROM instrument WHERE id=?", (iid,)).fetchone()
+    assert tuple(row()) == ("Unlisted", "manual", None)                 # not traded yet: the manual price applies
+    listing.append({"SYMBOL": "ACMETECH", "ISIN NUMBER": "INE000X01019"})
+    prices.classify(con)
+    assert tuple(row()) == ("Stocks", "yahoo", "ACMETECH.NS")
+    prices.classify(con)                                                  # stays listed on the next run
+    assert tuple(row()) == ("Stocks", "yahoo", "ACMETECH.NS")

@@ -10,17 +10,38 @@ def _put(con, iid, date, price):
                 (iid, date, price))
 
 
+def listed_symbols(con):
+    """{instrument id: exchange symbol} for shares (listed, or unlisted until now) whose ISIN trades on the exchange."""
+    from .market import _nse_master
+    by_isin = {r.get("ISIN NUMBER"): r.get("SYMBOL") for r in _nse_master()}
+    out = {}
+    for iid, isin in con.execute("""SELECT id, isin FROM instrument WHERE asset_class IN ('Stocks','Unlisted') AND isin IS NOT NULL
+                                    UNION SELECT a.instrument_id, a.alias FROM instrument_alias a JOIN instrument i ON i.id = a.instrument_id
+                                    WHERE i.asset_class IN ('Stocks','Unlisted') AND a.kind = 'isin'""").fetchall():
+        if by_isin.get(isin):
+            out[iid] = by_isin[isin]
+    return out
+
+
 def classify(con):
-    """Every traded instrument gets a pricing rule from config (manual prices, scheme codes, symbol overrides)."""
+    """Every traded instrument gets a pricing rule from config (manual prices, scheme codes, symbol overrides).
+
+    An unlisted share whose ISIN starts trading (an IPO) becomes a listed stock priced by the market like any other: a
+    manual price kept in config for it no longer applies. Its earlier manual prices stay as its price history."""
     c = E.cfg()
+    listed = listed_symbols(con)
     for i in con.execute("SELECT * FROM instrument").fetchall():
         name, cls = i["name"], i["asset_class"]
-        if name in c.get("manual_prices", {}):
+        if cls == "Unlisted" and i["id"] in listed:
+            con.execute("UPDATE instrument SET asset_class='Stocks', sub_class='equity' WHERE id=?", (i["id"],))
+            cls = "Stocks"
+        if name in c.get("manual_prices", {}) and not (cls == "Stocks" and i["id"] in listed):
             prov, sym = "manual", None
         elif cls == "Mutual Funds":
             prov, sym = "mfapi", i["amfi_code"] or str(c.get("mf_scheme_codes", {}).get(name, "") or i["symbol"] or "")
         elif cls == "Stocks":
-            prov, sym = "yahoo", c.get("yahoo_overrides", {}).get(name, i["symbol"] or f"{name}.NS")
+            fallback = f"{listed[i['id']]}.NS" if i["id"] in listed else f"{name}.NS"
+            prov, sym = "yahoo", c.get("yahoo_overrides", {}).get(name, i["symbol"] or fallback)
         else:
             continue
         con.execute("UPDATE instrument SET provider=?, symbol=? WHERE id=? AND (provider IS NOT ? OR symbol IS NOT ?)", (prov, sym, i["id"], prov, sym))
