@@ -32,6 +32,9 @@ def statement(con, text, meta, fname):
     led = statements.us_broker_ledger(text)
     if led is not None:
         return us_ledger(con, led)
+    ps = statements.platform_statement(text)
+    if ps is not None:
+        return platform_statement(con, ps, meta, fname, text)
     sb = statements.summary_balances(parsers.detect_bank(snd, sub, text[:1500]) or "Bank", text)
     # an account section whose transaction lines add up to its summary is a full statement; otherwise its closing balance
     lines = {s["account"]: s for s in statements.summary_statements(parsers.detect_bank(snd, sub, text[:1500]) or "Bank", text)} if sb else {}
@@ -170,6 +173,36 @@ def us_ledger(con, led):
     unconfirmed = sorted(f"{d} {side} {led['currency']} {amt:.2f}" for (d, side), amt in stated.items() if not matched(d, side, amt))
     return {"ledger_rows": len(led["rows"]), "totals": {k: round(v, 2) for k, v in sorted(totals.items())},
             "cash": led["balance"], "as_of": led["as_of"], "trades_without_confirmation": unconfirmed}
+
+
+def platform_statement(con, ps, meta, fname, text=""):
+    """A private-market platform's funds statement (sources/statements.platform_statement), one tradebook document:
+      fixed-income deals    trades at cost: one unit bought for what was paid, sold at maturity for principal + interest
+      private equity buys   `purchases` (date, company, amount): the statement never states share counts, so the
+                            depository statement supplies them (invest.depository)
+      deposits/withdrawals  `deposits`: confirm the bank debit that funded the balance (cash.deposit_notices)"""
+    from collections import defaultdict
+    platform = ps.get("platform") or "Private markets"
+    trades, purchases, deposits = [], [], []
+    proceeds = defaultdict(float)
+    for r in ps["rows"]:
+        if r["action"] in ("deposit", "withdrawal"):
+            deposits.append({"date": r["date"], "settled": r.get("settled") or r["date"], "amount": r["credit"] or r["debit"],
+                             "direction": r["action"]})
+        elif r["action"] == "buy" and r["security"] and r["segment"] == "PE":
+            purchases.append({"date": r["date"], "security": r["security"], "amount": r["debit"]})
+        elif r["action"] == "buy" and r["security"]:
+            trades.append({"asset": r["security"], "cls": "P2P Lending", "date": r["date"], "side": "buy", "units": 1.0,
+                           "price": r["debit"], "amount": r["debit"]})
+        elif r["action"] == "maturity" and r["security"]:
+            proceeds[(r["security"], r["date"])] += r["credit"]
+    for (sec, day), amt in sorted(proceeds.items()):
+        trades.append({"asset": sec, "cls": "P2P Lending", "date": day, "side": "sell", "units": 1.0, "price": amt, "amount": amt})
+    save_trades(con, fname, "tradebook", trades, ps.get("date_from"), ps.get("date_to"), platform=platform, file_name=fname,
+                investor=doc_investor(meta, text[:5000]), meta={"received": meta.get("received"), "sender": meta.get("sender"),
+                                                                "subject": meta.get("subject")},
+                extra={"purchases": purchases, "deposits": deposits})
+    return {"platform": platform, "rows": len(ps["rows"]), "deals": len(trades), "purchases": len(purchases), "deposits": len(deposits)}
 
 
 def nse_trades(con, text, meta, fname):

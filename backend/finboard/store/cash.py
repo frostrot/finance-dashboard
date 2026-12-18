@@ -10,6 +10,7 @@ Order (each step reads the result of the previous one; the whole pass is recompu
   5. one row per (account, reference, direction)
 Categories, merchants and rails are assigned later (`classify`), after the trade ledger exists."""
 import datetime as dt
+import json
 import re
 
 from . import entities as E
@@ -438,6 +439,19 @@ def _from_investing_platform(sender, subject, body):
     return bool(_INVEST_SENDER.search(hay) or _INVEST_ACCOUNT.search(f"{subject or ''} {(body or '')[:2000]}"))
 
 
+def platform_cash(con):
+    """[(amount_p, date, 'deposit' | 'withdrawal')] that investing platforms' own statements record (a deposit received
+    into the platform's balance, a withdrawal paid out of it to a bank account). A withdrawal is dated when it settled:
+    the payout reaches the bank then, which can be days after the request."""
+    out = []
+    for (payload,) in con.execute("SELECT payload FROM document WHERE kind='tradebook' AND json_extract(payload, '$.deposits') IS NOT NULL"):
+        for x in json.loads(payload).get("deposits") or []:
+            if x.get("amount"):
+                d = x.get("settled") or x["date"] if x.get("direction") == "withdrawal" else x["date"]
+                out.append((round(x["amount"] * 100), d, x.get("direction") or "deposit"))
+    return out
+
+
 def deposit_notices(con, days=3):
     """[[amount_p, first_day, last_day]] for every deposit an investing platform confirmed ('Deposit of ₹X is being
     processed', '₹X added to your <platform> account'). Repeated notices of one amount within `days` are one deposit."""
@@ -451,6 +465,7 @@ def deposit_notices(con, days=3):
         if m and _from_investing_platform(r["sender"], subj, r["body"]):
             amt = round(float(next(g for g in m.groups() if g).replace(",", "")) * 100)
             notices.append((amt, dt.date.fromisoformat(r["received"][:10])))
+    notices += [(a, dt.date.fromisoformat(d)) for a, d, direction in platform_cash(con) if direction == "deposit"]
     deposits = []
     for amt, day in sorted(notices):
         if deposits and deposits[-1][0] == amt and (day - deposits[-1][2]).days <= days:
@@ -488,4 +503,26 @@ def broker_deposits(con, tolerance=0.01, days=3):
         used_dep.add(k)
         used_txn.add(tid)
         con.execute("UPDATE txn SET kind='investment', category_id=? WHERE id=?", (cat, tid))
-    return len(used_txn)
+    return len(used_txn) + platform_withdrawals(con, tolerance, days)
+
+
+def platform_withdrawals(con, tolerance=0.01, days=3):
+    """A withdrawal a platform's statement records is the bank credit of that amount 0..`days` after it that names
+    nobody: money coming back from an investment, not income. One withdrawal -> one credit, nearest date first."""
+    outs = [(a, dt.date.fromisoformat(d)) for a, d, direction in platform_cash(con) if direction == "withdrawal"]
+    if not outs:
+        return 0
+    credits = con.execute("""SELECT t.id, t.date, t.amount_p FROM txn t JOIN account a ON a.id=t.account_id
+                             LEFT JOIN category c ON c.id=t.category_id
+                             WHERE a.type='bank' AND t.direction='credit' AND t.kind='income' AND c.name='Other income'""").fetchall()
+    pairs = sorted((( dt.date.fromisoformat(r["date"]) - day).days, k, r["id"]) for k, (amt, day) in enumerate(outs) for r in credits
+                   if 0 <= (dt.date.fromisoformat(r["date"]) - day).days <= days and abs(r["amount_p"] - amt) <= tolerance * amt)
+    used_w, used_t = set(), set()
+    cat = E.category(con, "Investment redemptions", "redemption")
+    for _, k, tid in pairs:
+        if k in used_w or tid in used_t:
+            continue
+        used_w.add(k)
+        used_t.add(tid)
+        con.execute("UPDATE txn SET kind='redemption', category_id=? WHERE id=?", (cat, tid))
+    return len(used_t)
