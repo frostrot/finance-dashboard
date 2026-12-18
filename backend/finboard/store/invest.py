@@ -119,7 +119,11 @@ def name_instrument(con, hint, cls, box):
         box.append(SymbolMap(con))
     sym = box[0].resolve(None, hint)
     if sym:
-        return E.find_instrument(con, sym) or E.instrument(con, sym, "Stocks")
+        # a share held since before it listed is already known under its ISIN (or symbol), not under the new symbol
+        isin = next((i for i, x in box[0].by_isin.items() if x == sym), None)
+        known = E.find_instrument(con, sym, isin) or (con.execute(
+            "SELECT id FROM instrument WHERE symbol IN (?, ?) ORDER BY id LIMIT 1", (sym, f"{sym}.NS")).fetchone() or [None])[0]
+        return known or E.instrument(con, sym, "Stocks")
     # not (or not yet) listed: the company name as a depository statement wrote it
     want = _norm_name(hint)
     for name, asset in con.execute("""SELECT DISTINCT json_extract(j.value, '$.name'), json_extract(j.value, '$.asset') FROM document d,
@@ -233,6 +237,10 @@ def evidence(con):
             else:
                 for e in evs:
                     mark(e, "corporate", note="ISIN change, no net units", iid=iid)
+            continue
+        if abs(net) < 1e-6 and {e["direction"] for e in evs} == {"credit", "debit"}:
+            for e in evs:                      # out and back in on one day (a re-credit, lock-in release): no holding change
+                mark(e, "transfer", note="debited and credited back the same day in one demat: no change in holding", iid=iid)
             continue
         for ev in evs:
             typ = "Buy" if ev["direction"] == "credit" else "Sell"
@@ -484,6 +492,11 @@ def _depository_for(con, inv):
         diff = units - target
         if abs(diff) < 1e-6:
             continue
+        if diff < 0:                           # shares the ledger cannot explain: bought where no trade record reached us?
+            added = platform_purchases(con, iid, latest, inv, -diff, brokers.get(iid))
+            n += added
+            if added:
+                continue
         px = price_on(con, iid, latest) or 0
         tid = add(con, iid, latest, "Sell" if diff > 0 else "Buy", abs(diff), px, P(abs(diff) * px), "cas_adjust",
                   investors.tag(None, inv) if inv else None,
@@ -496,6 +509,83 @@ def _depository_for(con, inv):
             con.execute("UPDATE trade SET account_id=? WHERE id=?", (broker if isinstance(broker, int) else broker[0], tid))
         n += 1
     return n
+
+
+def _purchases(con, inv):
+    """Purchases that a platform's statement records without share counts (private equity: the company and the amount
+    paid), for one person: [{doc, platform, date, security, amount}]."""
+    from ..core import investors
+    out = []
+    for did, plat, payload in con.execute("""SELECT id, platform, payload FROM document WHERE kind='tradebook'
+                                              AND json_extract(payload, '$.purchases') IS NOT NULL ORDER BY id"""):
+        p = json.loads(payload)
+        if (p.get("investor") or "") != (inv or ""):
+            continue
+        out += [{**x, "doc": did, "platform": plat} for x in p["purchases"] if x.get("amount")]
+    return out
+
+
+def names_instrument(con, iid, security):
+    """Does a platform's name for a company ('Example Stays (Brand Rooms)') name this instrument? Its exchange symbol
+    found by company name in the exchange's equity list, or the instrument's name as a whole word of it."""
+    from .market import SymbolMap
+    inst = con.execute("SELECT name, symbol FROM instrument WHERE id=?", (iid,)).fetchone()
+    own = {inst["name"].upper(), (inst["symbol"] or "").upper().removesuffix(".NS")} | \
+          {r[0].upper() for r in con.execute("SELECT alias FROM instrument_alias WHERE instrument_id=?", (iid,))}
+    own.discard("")
+    parts = [security] + [x.strip() for x in re.split(r"[()]", security) if x.strip()]
+    smap = SymbolMap(con)
+    if any((smap.resolve(None, x) or "").upper() in own for x in parts):
+        return True
+    return any(len(n) >= 3 and re.search(rf"(?<![A-Z0-9]){re.escape(n)}(?![A-Z0-9])", security.upper()) for n in own)
+
+
+def platform_purchases(con, iid, as_of, inv, units, account_id):
+    """The depository holds `units` of a share that no trade explains, and a platform's statement records buying that
+    company (amounts and dates, no share counts, e.g. private equity bought before an IPO): those purchases are the
+    trades, at their real dates and amounts, and the depository statement supplies the share count, split over them in
+    proportion to the amount paid. Returns the number of trades added (0: no such purchase, an adjustment follows)."""
+    from ..core import investors
+    buys = [x for x in _purchases(con, inv) if x["date"] <= as_of and names_instrument(con, iid, x["security"])]
+    total = sum(x["amount"] for x in buys)
+    if not buys or total <= 0:
+        return 0
+    n = 0
+    # a bonus allotted after the purchase (a corporate-action message and the demat credit of the new shares) is part of
+    # what the depository holds: those shares come at nil cost, the rest were bought
+    first = min(x["date"] for x in buys)
+    for a in con.execute("""SELECT * FROM evidence WHERE kind='trade' AND direction='Bonus' AND instrument_id=? AND date>? AND date<=?
+                            ORDER BY date""", (iid, first, as_of)).fetchall():
+        if (ev_investor(a) or "") != (inv or ""):
+            continue
+        lo, hi = (D(a["date"]) - dt.timedelta(days=10)).isoformat(), (D(a["date"]) + dt.timedelta(days=10)).isoformat()
+        c = next((r for r in con.execute("""SELECT * FROM evidence WHERE kind='demat' AND direction='credit' AND instrument_id=?
+                                            AND date BETWEEN ? AND ? AND units > 0 AND status NOT IN ('added','matched','corporate','transfer')
+                                            ORDER BY date""", (iid, lo, hi)) if (ev_investor(r) or "") == (inv or "")), None)
+        if not c or c["units"] >= units:
+            continue
+        tid = add(con, iid, a["date"], "Bonus", c["units"], 0, 0, "evidence", investors.tag(None, inv) if inv else None, **ev_src(a),
+                  note=f"bonus of {c['units']:g} shares at nil cost (corporate-action message and demat credit)")
+        if account_id:
+            con.execute("UPDATE trade SET account_id=? WHERE id=?", (account_id, tid))
+        for e in (a, c):
+            con.execute("UPDATE evidence SET status='corporate', note=? WHERE id=?", (f"recorded bonus of {c['units']:g}", e["id"]))
+        units -= c["units"]
+        n += 1
+    whole = abs(units - round(units)) < 1e-6
+    left = units
+    for k, x in enumerate(buys):
+        u = left if k == len(buys) - 1 else units * x["amount"] / total
+        if whole and k < len(buys) - 1:
+            u = float(round(u))
+        left -= u
+        tid = add(con, iid, x["date"], "Buy", u, x["amount"] / u, P(x["amount"]), "document",
+                  investors.tag(x["platform"], inv) if inv else x["platform"],
+                  note=f"{x['platform']} purchase of {x['security']}; shares from the depository statement of {as_of}",
+                  document_id=x["doc"])
+        if account_id:
+            con.execute("UPDATE trade SET account_id=? WHERE id=?", (account_id, tid))
+    return n + len(buys)
 
 
 def _maybe_listed(con, iid, unresolved):

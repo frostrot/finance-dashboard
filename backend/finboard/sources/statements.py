@@ -413,3 +413,83 @@ def contract_note(text):
     if not d or not rows:
         return None
     return {"date": f"{d.group(3)}-{d.group(2)}-{d.group(1)}", "rows": rows}
+
+
+# ---------------------------------------------------------------- private-market platform: funds transaction statement
+# A platform that sells private equity (unlisted shares) and short fixed-income deals from a prepaid balance (Precize's
+# layout). Header "Transaction Date Settlement Date Segment Type Narration Debit Credit Closing Balance"; a row reads
+# "17/10/2025 17/10/2025 PE Order Purchase order executed / Example Ltd (Brand) / Debited from Precize Balance 1,02,549.04 - 3,998.07"
+# and a long narration wraps onto the lines above and below its row. Segments: FT funds (deposit, withdrawal), PE private
+# equity (purchases name the company, never the share count), anything else a fixed-income deal (purchase, then maturity
+# proceeds as principal + interest).
+_PLAT_HEAD = re.compile(r"Transaction Date\s+Settlement Date\s+Segment\s+Type\s+Narration\s+Debit\s+Credit\s+Closing Balance", re.I)
+_PLAT_ROW = re.compile(r"^(\d\d/\d\d/\d{4}) (\d\d/\d\d/\d{4}) ([A-Z]{2,4}) (\w+)(?: (.*?))? (-|[\d,]+\.\d\d) (-|[\d,]+\.\d\d) (-?[\d,]+\.\d\d)\s*$")
+_PLAT_PERIOD = re.compile(r"period dated from (\d\d/\d\d/\d{4}) to (\d\d/\d\d/\d{4})", re.I)
+_PLAT_ACCT = re.compile(r"Account ID.*\n\s*(\d{6,})\b")
+
+
+def platform_statement(text):
+    """-> {account, date_from, date_to, rows: [{date, settled, segment, type, narration, debit, credit, balance, action,
+    security, part}]} oldest first, or None. action: deposit | withdrawal | buy | maturity | other; security: the
+    company or deal the row names; part: principal | interest for maturity proceeds."""
+    if not _PLAT_HEAD.search(text):
+        return None
+    d = lambda s: dt.datetime.strptime(s, "%d/%m/%Y").date().isoformat()
+    body = text[_PLAT_HEAD.search(text).end():]
+    rows, before, wrapped = [], [], None
+    for ln in body.splitlines():
+        ln = ln.strip()
+        if not ln or re.match(r"(?i)note\s*-|this is a computer generated|pages? \d", ln) or ln.startswith("- - -"):
+            continue
+        m = _PLAT_ROW.match(ln)
+        if m:
+            narr = " ".join(before + [m.group(5) or ""]).strip()
+            r = {"date": d(m.group(1)), "settled": d(m.group(2)), "segment": m.group(3), "type": m.group(4), "narration": narr,
+                 "debit": None if m.group(6) == "-" else money(m.group(6)),
+                 "credit": None if m.group(7) == "-" else money(m.group(7)), "balance": money(m.group(8))}
+            rows.append(r)
+            wrapped = r if before else None          # a narration that began above its row ends on the line below
+            before = []
+        elif wrapped is not None:
+            wrapped["narration"] = f"{wrapped['narration']} {ln}".strip()
+            wrapped = None
+        else:
+            before.append(ln)
+    for r in rows:
+        parts = [p.strip() for p in r["narration"].split("/")]
+        n = r["narration"].lower()
+        r["security"], r["part"] = None, None
+        if r["segment"] == "FT" or "bank transfer" in n or "withdrawal" in n:
+            r["action"] = "deposit" if r["credit"] else "withdrawal"
+        elif "purchase order" in n and r["debit"]:
+            r["action"], r["security"] = "buy", parts[1] if len(parts) > 1 else None
+        elif "maturity" in n and r["credit"]:
+            r["action"], r["security"] = "maturity", parts[1] if len(parts) > 1 else None
+            r["part"] = "interest" if re.search(r"\binterest\b", parts[-1], re.I) else "principal"
+        else:
+            r["action"] = "other"
+    if rows and rows[0]["date"] > rows[-1]["date"]:
+        rows.reverse()                           # printed newest first
+    rows.sort(key=lambda r: r["date"])
+    # every row's closing balance must follow from the one before it, so a mis-read row never becomes a trade or a
+    # deposit; this also orders the rows of one day, which the statement does not print in a fixed order
+    moved = lambda r: (r["credit"] or 0) - (r["debit"] or 0)
+    ordered, pending = [], list(rows)
+    while pending:
+        day = pending[0]["date"]
+        same = [r for r in pending if r["date"] == day]
+        if ordered:
+            nxt = next((r for r in same if abs(ordered[-1]["balance"] + moved(r) - r["balance"]) <= 0.01), None)
+        else:                                    # the first row: one whose opening (balance - move) no other row of the day closes on
+            closes = {round(r["balance"], 2) for r in same}
+            nxt = next((r for r in same if round(r["balance"] - moved(r), 2) not in closes), same[0])
+        if nxt is None:
+            return None
+        ordered.append(nxt)
+        pending.remove(nxt)
+    rows = ordered
+    per = _PLAT_PERIOD.search(text)
+    acct = _PLAT_ACCT.search(text)
+    plat = re.search(r"(?:to|from) ([A-Z][\w&.-]*) Balance\b", " ".join(r["narration"] for r in rows))
+    return {"account": acct.group(1) if acct else None, "platform": plat.group(1) if plat else None,
+            "date_from": d(per.group(1)) if per else None, "date_to": d(per.group(2)) if per else None, "rows": rows}

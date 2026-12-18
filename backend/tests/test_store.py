@@ -608,3 +608,30 @@ def test_a_card_row_counts_in_the_cycle_whose_statement_bills_it(con):
     f = astore.account_flow(con, aid, "2026-05-10T23:59:59")
     assert (f["debit_p"], f["credit_p"]) == (30000, 0)          # the late purchase, not the cashback
     assert [r["ok"] for r in verify.card_cycles(con) if r["account"].endswith("2222")] == [True]
+
+
+def test_platform_purchases_without_share_counts_explain_the_depository_holding(con, monkeypatch):
+    """A private-market platform's statement records buying a company (date and amount, no share count) and the
+    depository later holds its shares: those purchases are the trades, the depository supplies the share count, and its
+    deposits confirm the bank debits that funded them."""
+    from finboard.store import entities as E, inbox, market
+    monkeypatch.setattr(market.SymbolMap, "_cache", [])                 # no exchange list: match by the instrument's name
+    E.instrument(con, "ACME", "Stocks", isin="INE000Z01011")
+    ps = {"platform": "Example", "account": "123", "date_from": "2025-04-01", "date_to": "2026-03-31", "rows": [
+        {"date": "2025-06-01", "segment": "FT", "action": "deposit", "security": None, "part": None, "debit": None, "credit": 160000.0},
+        {"date": "2025-06-02", "segment": "PE", "action": "buy", "security": "Acme (Example Rockets)", "part": None, "debit": 100000.0, "credit": None},
+        {"date": "2025-06-03", "segment": "PE", "action": "buy", "security": "Acme (Example Rockets)", "part": None, "debit": 50000.0, "credit": None},
+        {"date": "2025-07-01", "segment": "PC", "action": "buy", "security": "Widgets Series I", "part": None, "debit": 10000.0, "credit": None},
+        {"date": "2025-09-01", "segment": "PC", "action": "maturity", "security": "Widgets Series I", "part": "principal", "debit": None, "credit": 10000.0},
+        {"date": "2025-09-01", "segment": "PC", "action": "maturity", "security": "Widgets Series I", "part": "interest", "debit": None, "credit": 250.0}]}
+    assert inbox.platform_statement(con, ps, {}, "stmt.pdf") == {"platform": "Example", "rows": 6, "deals": 2, "purchases": 2, "deposits": 1}
+    documents.save(con, "cas_demat", "cas-feb", {"scope": "depository", "as_of": "2026-02-28", "rows": [
+        {"asset": "ACME", "isin": "INE000Z01011", "units": 1500, "source": "CDSL EXAMPLE BROKING LIMITED", "broker": "Own Broker"}]},
+        "2026-02-28", "2026-02-28")
+    alert(con, "Axis Bank xx9999", "debit", 160000, "PAYMENT AGGREGATOR", "2025-06-01T10:00:00")
+    pipeline.resolve(con)
+    rows = con.execute("SELECT date, type, units, amount_p FROM v_trades WHERE instrument='ACME' ORDER BY date").fetchall()
+    assert [tuple(r) for r in rows] == [("2025-06-02", "Buy", 1000.0, 10000000), ("2025-06-03", "Buy", 500.0, 5000000)]
+    deal = con.execute("SELECT date, type, amount_p FROM v_trades WHERE instrument='Widgets Series I' ORDER BY date").fetchall()
+    assert [tuple(r) for r in deal] == [("2025-07-01", "Buy", 1000000), ("2025-09-01", "Sell", 1025000)]
+    assert con.execute("SELECT kind FROM txn WHERE amount_p=16000000").fetchone()[0] == "investment"

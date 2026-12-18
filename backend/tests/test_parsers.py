@@ -513,3 +513,33 @@ def test_summary_statement_lines_add_up_to_their_summary():
     assert st["rows"][0]["desc"] == "ACH D- Example Clearing Corp-ABC123 Ref 000111"
     # a line that does not add up to the summary keeps the section a balance only
     assert summary_statements("Kotak", SUMMARY_WITH_LINES.replace("0.00 1,00,000.00 1,01,000.00", "0.00 1,00,000.00 1,01,100.00")) == []
+
+
+def test_platform_funds_statement():
+    """A private-market platform's funds statement: wrapped narrations, rows of one day in no fixed order, newest first."""
+    from finboard.sources.statements import platform_statement
+    text = """Transaction Statement
+Account ID Name PAN Statement Generated Date
+1234567890 Jane Doe REDACTED 01/01/2027
+Statement of accounts for funds for the period dated from 01/04/2025 to 31/03/2026
+Transaction Date Settlement Date Segment Type Narration Debit Credit Closing Balance
+Purchase order executed / Acme Rockets (Example Brand) / Debited from
+05/09/2025 05/09/2025 PE Order 50,000.00 - 10,250.00
+Example Balance
+Maturity proceeds credited to Example Balance / Widgets Series I / Principal
+05/09/2025 05/09/2025 PC Order - 50,000.00 60,000.00
+amount
+05/09/2025 05/09/2025 PC Order Maturity proceeds credited to Example Balance / Widgets Series I / Interest amount - 250.00 60,250.00
+01/07/2025 01/07/2025 PC Order Purchase order executed / Widgets Series I / Debited from Example Balance 50,000.00 - 10,000.00
+01/07/2025 01/07/2025 FT Deposit Bank transfer received / MOBTPFTJANEDOE0001 - 60,000.00 60,000.00
+Note - The client shall bring any dispute arising from the statement to our notice preferably within 7 working days.
+This is a computer generated document Pages 1 of 1"""
+    p = platform_statement(text)
+    assert (p["platform"], p["account"], p["date_from"], p["date_to"]) == ("Example", "1234567890", "2025-04-01", "2026-03-31")
+    assert [(r["date"], r["action"], r["security"], r["part"], r["debit"] or r["credit"]) for r in p["rows"]] == [
+        ("2025-07-01", "deposit", None, None, 60000.0),
+        ("2025-07-01", "buy", "Widgets Series I", None, 50000.0),
+        ("2025-09-05", "maturity", "Widgets Series I", "principal", 50000.0),
+        ("2025-09-05", "maturity", "Widgets Series I", "interest", 250.0),
+        ("2025-09-05", "buy", "Acme Rockets (Example Brand)", None, 50000.0)]
+    assert platform_statement(text.replace("60,250.00", "60,350.00")) is None        # a mis-read balance: no facts at all
