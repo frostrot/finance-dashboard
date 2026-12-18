@@ -187,7 +187,8 @@ def platform_statement(con, ps, meta, fname, text=""):
     proceeds = defaultdict(float)
     for r in ps["rows"]:
         if r["action"] in ("deposit", "withdrawal"):
-            deposits.append({"date": r["date"], "amount": r["credit"] or r["debit"], "direction": r["action"]})
+            deposits.append({"date": r["date"], "settled": r.get("settled") or r["date"], "amount": r["credit"] or r["debit"],
+                             "direction": r["action"]})
         elif r["action"] == "buy" and r["security"] and r["segment"] == "PE":
             purchases.append({"date": r["date"], "security": r["security"], "amount": r["debit"]})
         elif r["action"] == "buy" and r["security"]:

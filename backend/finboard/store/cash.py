@@ -441,12 +441,14 @@ def _from_investing_platform(sender, subject, body):
 
 def platform_cash(con):
     """[(amount_p, date, 'deposit' | 'withdrawal')] that investing platforms' own statements record (a deposit received
-    into the platform's balance, a withdrawal paid out of it to a bank account)."""
+    into the platform's balance, a withdrawal paid out of it to a bank account). A withdrawal is dated when it settled:
+    the payout reaches the bank then, which can be days after the request."""
     out = []
     for (payload,) in con.execute("SELECT payload FROM document WHERE kind='tradebook' AND json_extract(payload, '$.deposits') IS NOT NULL"):
         for x in json.loads(payload).get("deposits") or []:
             if x.get("amount"):
-                out.append((round(x["amount"] * 100), x["date"], x.get("direction") or "deposit"))
+                d = x.get("settled") or x["date"] if x.get("direction") == "withdrawal" else x["date"]
+                out.append((round(x["amount"] * 100), d, x.get("direction") or "deposit"))
     return out
 
 
