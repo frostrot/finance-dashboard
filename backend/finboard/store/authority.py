@@ -135,15 +135,16 @@ def _apply_exchange(con, doc, payload):
             f"""SELECT * FROM trade WHERE instrument_id=? AND type IN ({','.join('?' * len(typ))})
                 AND date BETWEEN date(?, '-1 day') AND date(?, '+1 day') AND {CLAIM} ORDER BY id""", (iid, *typ, r["date"], r["date"], inv or ""))]
         oq = sum(t["units"] for t in led)
+        tol = max(1e-6, r.get("units_tol") or 0.0)         # a quantity printed rounded matches within its rounding
         plat = r.get("platform") or doc["platform"]
         # the confirmation names the broker: evidence for the platform. Another person's confirmation claims unassigned
         # trades only when they are exactly its quantity (otherwise some may be the user's)
-        if plat or (inv and abs(oq - r["units"]) < 1e-6):
+        if plat or (inv and abs(oq - r["units"]) < tol):
             aid = E.platform_account(con, _tagged(plat, inv), r.get("cls"))
             for t in led:
-                if t["account_id"] is None and (not inv or abs(oq - r["units"]) < 1e-6):
+                if t["account_id"] is None and (not inv or abs(oq - r["units"]) < tol):
                     con.execute("UPDATE trade SET account_id=? WHERE id=?", (aid, t["id"]))
-        if abs(oq - r["units"]) < 1e-6:
+        if abs(oq - r["units"]) < tol:
             if not r.get("estimated") and any(abs((t["price"] or 0) - r["price"]) > 0.005 * r["price"] for t in led):
                 for t in led:
                     con.execute("UPDATE trade SET price=?, amount_p=? WHERE id=?", (r["price"], P(r["price"] * t["units"]), t["id"]))
@@ -153,7 +154,7 @@ def _apply_exchange(con, doc, payload):
                 for t in led:
                     tsrc(con, t["id"], "confirmed", document_id=doc["id"], line=i)
                 stats["matched"] += 1
-        elif oq < r["units"]:
+        elif oq < r["units"] - tol:
             missing = round(r["units"] - oq, 6)
             # a depository movement seen before this confirmation was added at its settlement date (trade day + 1..6
             # calendar days): it is this fill, not another one. Move it to the trade day at the exchange price.
@@ -181,7 +182,11 @@ def _apply_exchange(con, doc, payload):
 def apply_all(con):
     out = {}
     docs = con.execute("SELECT * FROM document WHERE kind IN ('exchange','tradebook','cas_mf')").fetchall()
-    for doc in sorted(docs, key=lambda d: (ORDER[d["kind"]], d["date_from"] or "", d["doc_key"])):
-        p = json.loads(doc["payload"])
+    payloads = {d["id"]: json.loads(d["payload"]) for d in docs}
+    # a document that prints rounded quantities (units_tol) goes after the exact ones, so an exact confirmation of the
+    # same fill sets the trade and the rounded one only confirms it
+    approx = lambda d: any(r.get("units_tol") for r in payloads[d["id"]].get("rows", []))
+    for doc in sorted(docs, key=lambda d: (ORDER[d["kind"]], approx(d), d["date_from"] or "", d["doc_key"])):
+        p = payloads[doc["id"]]
         out[doc["doc_key"]] = _apply_exchange(con, doc, p) if doc["kind"] == "exchange" else _apply_exact(con, doc, p)
     return out
