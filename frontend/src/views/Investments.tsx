@@ -229,6 +229,16 @@ function HoldingDrawer({ instrument, row, total, onClose }: { instrument: string
             <div><span>Held for</span><b>{(() => { const dd = num(hr, "held_days"); return dd == null ? "—" : dd > 400 ? `${(dd / 365).toFixed(1)} years` : `${dd} days`; })()}</b></div>
             <div><span>Long-term after</span><b>{x?.long_term_after_days ? `${x.long_term_after_days} days` : "—"}</b></div>
           </div>
+          {Array.isArray(field(hr, "positions")) && <>
+            <div className="subhead">By account</div>
+            <div className="table-wrap"><Table rows={field(hr, "positions") as Record<string, unknown>[]} label="By account" cols={[
+              { key: "platform", label: "Account", render: r => String(r.platform ?? "Unknown") },
+              { key: "units", label: "Units", num: true, render: r => fnum(num(r, "units"), 3) },
+              { key: "invested", label: "Invested", num: true, render: r => full(num(r, "invested")) },
+              { key: "value", label: "Value", num: true, render: r => full(num(r, "value")) },
+              { key: "gain", label: "Gain", num: true, render: r => <span className={tone(num(r, "gain"))}>{signed(num(r, "gain"), full)}</span> },
+            ]} /></div>
+          </>}
           {!unitless && <>
             <div className="subhead">Price, last 3 years</div>
             {x ? <Sparkline data={x.prices} refValue={num(hr, "avg_cost")} /> : <div className="empty">Loading…</div>}
@@ -237,6 +247,7 @@ function HoldingDrawer({ instrument, row, total, onClose }: { instrument: string
             <div className="subhead">Open lots (FIFO) · {x.lots.length}</div>
             <div className="table-wrap"><Table rows={x.lots} label="Open lots" cols={[
               { key: "date", label: "Bought", render: r => dateLong(r.date) },
+              ...(x.lots.some(l => l.platform) ? [{ key: "platform", label: "Account", render: (r: typeof x.lots[number]) => r.platform ?? "—" }] : []),
               { key: "units", label: "Units", num: true, render: r => unitless ? "—" : fnum(r.units, 3) },
               { key: "cost", label: "Cost", num: true, render: r => full(r.cost) },
               { key: "value", label: "Value", num: true, render: r => full(r.value) },

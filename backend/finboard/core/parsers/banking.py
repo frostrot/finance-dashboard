@@ -123,6 +123,17 @@ _CARD_REVERSAL = (r"(?:Txn |Transaction )?reversal of (?:INR|Rs\.?|₹) ?(?P<amt
 _CARD_REFUND = r"(?:refund|reversal|credit|transaction) of ?(?:INR|Rs\.?) ?(?P<amt>[\d,.]+) (?:on your |.*?)Card (?:ending (?:with )?|no\.? )XX(?P<l4>\d{4})(?=.*(?:reversed|refund|credited))"
 
 
+def twelve_hour(stamp, received):
+    """A time printed without AM/PM may be on a 12-hour clock ('at 10:15:03' for a 22:15 charge). Alerts are sent
+    within minutes, so when the morning reading would make the alert 11+ hours late and the evening one is not in the
+    future, the evening one is meant."""
+    if stamp.hour < 12:
+        pm = stamp + dt.timedelta(hours=12)
+        if received - stamp >= dt.timedelta(hours=11) and pm <= received + dt.timedelta(minutes=15):
+            return pm
+    return stamp
+
+
 def card_alert(bank, subject, text, received):
     if re.search(r"declined|OTP|one time password|blocking|delivery|approved|application|dispatched", subject, re.I):
         return []
@@ -132,7 +143,10 @@ def card_alert(bank, subject, text, received):
             g = m.groupdict()
             when = parse_date(g["d"], received.date(), 400) or received.date()
             t = dt.time(*map(int, g["t"].split(":")[:3])) if g.get("t") and g["t"].count(":") == 2 else received.time()
-            return [{"kind": "txn", "ts": dt.datetime.combine(when, t).isoformat(), "account": f"{bank} CC xx{g['l4']}",
+            stamp = dt.datetime.combine(when, t)
+            if g.get("t") and not re.match(r"\s*[AP]\.?M", text[m.end("t"):m.end("t") + 4], re.I):
+                stamp = twelve_hour(stamp, received)
+            return [{"kind": "txn", "ts": stamp.isoformat(), "account": f"{bank} CC xx{g['l4']}",
                      "account_type": "card", "direction": "debit", "amount": money(g["amt"]), "currency": cur_code(g["cur"]),
                      "merchant": g["m"].strip()[:60], "core": m.group(0), "raw": text[:700]}]
     m = re.search(_CARD_REFUND_CREDITED, text, re.I) or re.search(_CARD_REVERSAL, text, re.I)
@@ -163,26 +177,93 @@ _CUR = r"(?:₹|Rs\.?|INR)\s?"
 _D = r"(\d{1,2}[-/ ](?:\d{1,2}|[A-Za-z]{3,9})[-/ ,]+\d{2,4}|[A-Za-z]{3,9} \d{1,2},? \d{4})"
 
 
+_SUMMARY_COLS = [("total", r"Total (?:Payment|Amount) Due"), ("min_due", r"Minimum (?:Payment|Amount) Due"),
+                 ("period", r"Statement Period"), ("due_date", r"Payment Due Date"),
+                 ("statement_date", r"Statement (?:Generation )?Date")]
+_SUMMARY_VAL = re.compile(r"(?P<period>" + _D + r"\s*-\s*" + _D + r")|(?P<date>" + _D + r")|"
+                          r"(?:₹|`|r(?=\d)|Rs\.?\s?|INR\s?)?(?P<amt>[\d,]+\.\d\d)\s*(?P<side>Dr|Cr|DR|CR)?")
+
+
+def summary_row(text, received):
+    """A statement's summary table: one line of column labels (Total Payment Due, Minimum Payment Due, Statement
+    Period, Payment Due Date, ...) in any order, and the next line holding their values in that order. Read by
+    position, so a worked example elsewhere in the terms ('Total Amount Due 8159.89') is never taken for the bill."""
+    lines = text.splitlines()
+    for i, ln in enumerate(lines[:-1]):
+        if not (re.search(_SUMMARY_COLS[0][1], ln, re.I) and re.search(_SUMMARY_COLS[1][1], ln, re.I)):
+            continue
+        cols = sorted((m.start(), k) for k, rx in _SUMMARY_COLS for m in [re.search(rx, ln, re.I)] if m)
+        vals = []
+        for m in _SUMMARY_VAL.finditer(lines[i + 1]):
+            if m.group("period"):
+                vals.append(("period", m.group("period")))
+            elif m.group("date"):
+                vals.append(("date", m.group("date")))
+            elif m.group("amt"):
+                a = money(m.group("amt"))
+                vals.append(("amt", -a if (m.group("side") or "").lower() == "cr" else a))
+        if len(vals) < len(cols):
+            continue
+        out = {}
+        for (_, k), (kind, v) in zip(cols, vals):
+            want = "amt" if k in ("total", "min_due") else "period" if k == "period" else "date"
+            if kind != want:
+                return {}                                       # columns and values out of step: trust nothing
+            if kind == "amt":
+                out[k] = v
+            elif kind == "period":
+                d = parse_date(re.split(r"\s*-\s*", v)[-1], received.date(), 120)
+                if d:
+                    out.setdefault("statement_date", d.isoformat())
+            else:
+                d = parse_date(v, received.date(), 120)
+                if d:
+                    out[k] = d.isoformat()
+        return out
+    return {}
+
+
 def statement_terms(text, received):
     """Due date, minimum due, credit limit and statement date from a card statement mail/SMS, by label, any bank."""
     def amt(label):
-        m = re.search(r"(?:" + label + r")\s*(?:is|:|-)?\s*" + r"(?:" + _CUR + r")?" + NUM, text, re.I)
+        # the label's first appearance, and the amount right after it (same line, or the next line when the value is
+        # set under its label). A later appearance is a worked example in the terms, not this bill.
+        first = re.search(r"(?:" + label + r")", text, re.I)
+        if not first:
+            return None
+        rest = "\n".join(text[first.end():].split("\n")[:2])
+        m = re.match(r"\s*(?:is|:|-)?\s*" + r"(?:" + _CUR + r"|`)?" + NUM, rest) or \
+            re.match(r"[^\d\n]*\n\s*(?:" + _CUR + r"|`)?" + NUM, rest)
         return money(m.group(1)) if m else None
 
     def day(label):
         m = re.search(r"(?:" + label + r")\s*(?:\(DD-MM-YYYY\))?\s*(?:is|:|-|by|on)?\s*" + _D, text, re.I)
         d = parse_date(m.group(1), received.date(), 120) if m else None
         return d.isoformat() if d else None
+    def period_end():
+        """A statement period 'from - to' ends on the statement date (used when the labelled date is laid out apart)."""
+        m = re.search(r"Statement Period\b[^\d]{0,40}?" + _D + r"\s*(?:-|to)\s*" + _D, text, re.I) or \
+            re.search(r"^\s*" + _D + r"\s+-\s+" + _D + r"\s*$", text, re.M)
+        d = parse_date(m.group(2), received.date(), 120) if m else None
+        return d.isoformat() if d else None
+
+    row = summary_row(text, received)
+    if row.get("due_date") or row.get("min_due") is not None:
+        return {k: v for k, v in {"min_due": row.get("min_due"), "due_date": row.get("due_date"),
+                                  "credit_limit": amt(r"(?:Total )?Credit Limit"),
+                                  "statement_date": row.get("statement_date") or day(r"Statement Date|Bill(?:ing)? Date")
+                                  or period_end()}.items() if v is not None}
     # table layout: a header row of labels, then one row of values
     # "Total Amount Due INR  Minimum Amount Due (INR)  Payment Due Date (DD-MM-YYYY)  5,000.05 Dr  156 Dr  30/11/2026"
+    g = r"(?:₹|`|r(?=\d))?"                    # a rupee sign some PDF fonts extract as 'r' or '`'
     tbl = re.search(r"Total Amount Due[^\d]{0,40}?Minimum Amount Due[^\d]{0,40}?Payment Due Date[^\d]{0,20}?"
-                    r"(?:\(DD-MM-YYYY\))?\s*" + NUM + r"\s*(?:Dr|Cr)?\s*" + NUM + r"\s*(?:Dr|Cr)?\s*(\d{1,2}[-/]\d{1,2}[-/]\d{4})",
-                    text, re.I)
+                    r"(?:\(DD-MM-YYYY\))?\s*" + g + NUM + r"\s*(?:Dr|Cr)?\s*" + g + NUM +
+                    r"\s*(?:Dr|Cr)?\s*(\d{1,2}[-/](?:\d{1,2}|[A-Za-z]{3})[-/]\d{4})", text, re.I)
     if tbl:
         d = parse_date(tbl.group(3), received.date(), 120)
         return {k: v for k, v in {"min_due": money(tbl.group(2)), "due_date": d.isoformat() if d else None,
                                   "credit_limit": amt(r"(?:Total )?Credit Limit"),
-                                  "statement_date": day(r"Statement Date|Bill(?:ing)? Date")}.items() if v is not None}
+                                  "statement_date": day(r"Statement Date|Bill(?:ing)? Date") or period_end()}.items() if v is not None}
     return {k: v for k, v in {
         "due_date": day(r"(?:Payment )?Due (?:Date|by)|Pay(?:ment)? by|due on"),
         "min_due": amt(r"Min(?:imum)?\.? (?:Amount |Amt\.? )?Due"),
@@ -207,16 +288,21 @@ def card_statement(bank, subject, text, received):
     pats = [
         # generic labelled field, any bank: "Total Amount due: INR 1,234.00", "Total Amount Due : ₹ 99", "Total Due Rs 5"
         r"(?i:Total (?:Amount )?Due|Total Amt\.? Due|Total Outstanding)\s*:?\s*(?:₹|Rs\.?|INR)\s?" + NUM + r"\s*(Dr|Cr)?",
-        r"Total Amount Due\s*(?:₹|Rs\.?|INR)\s?" + NUM,                                    # ICICI
+        r"(?i:Total Amount Due)\s*(?:₹|`|Rs\.?|INR)\s?" + NUM,                              # ICICI (` = ₹ glyph)
         r"Payment Due Date \(DD-MM-YYYY\)\s*" + NUM + r"\s*(Dr|Cr)?",                       # Axis table
         r"Total Amount Due Rewards Earned Payment Due Date [\d/-]+ ₹?\s?" + NUM,            # IDFC table (old)
         r"Total Amount Due\s+" + NUM,                                                       # IDFC summary (new)
+        r"(?i:Total Amount Due)\s*=\s*(?:₹|`|r)?" + NUM + r"\s*(DR|CR|Dr|Cr)?",              # IDFC summary (2025+)
     ]
+    row = summary_row(text, received)
+    if row.get("total") is not None:
+        return [{"kind": "card_statement", "bank": bank, "last4": l4.group(1) if l4 else "????", "amount": row["total"],
+                 "ts": received.isoformat(), "notice": notice_kind(subject, text), **statement_terms(text, received)}]
     for p in pats:
         m = re.search(p, text)
         if m:
             amt = money(m.group(1))
-            if m.lastindex and m.lastindex >= 2 and m.group(2) == "Cr":
+            if m.lastindex and m.lastindex >= 2 and (m.group(2) or "").lower() == "cr":
                 amt = -amt
             return [{"kind": "card_statement", "bank": bank, "last4": l4.group(1) if l4 else "????",
                      "amount": amt, "ts": received.isoformat(), "notice": notice_kind(subject, text),

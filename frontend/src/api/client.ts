@@ -37,6 +37,7 @@ export const useTree = (kind: "spending" | "income", o: TreeOpts) => useSourced(
 export const useCashflow = (o: CashflowOpts) => useSourced(`cashflow|${JSON.stringify(o)}`, (s, sig) => s.cashflow(o, sig));
 export const useNetworth = (includeClosed = false) => useSourced(`networth|${includeClosed}`, (s, sig) => s.networth(sig, includeClosed));
 export const useMoves = () => useSourced("moves", (s, sig) => s.moves(sig));
+export const useYearly = (basis: "calendar" | "fy") => useSourced(`yearly|${basis}`, (s, sig) => s.yearly(basis, sig));
 export const useHistory = (step: "day" | "week" | "month" = "week") => useSourced(`history|${step}`, (s, sig) => s.history(step, undefined, sig));
 export const useInvestments = (by: "class" | "platform" | "instrument", includeClosed = false) => useSourced(`inv|${by}|${includeClosed}`, (s, sig) => s.investments(by, sig, includeClosed));
 /** accounts including closed ones (the snapshot holds the default, closed-hidden list) */

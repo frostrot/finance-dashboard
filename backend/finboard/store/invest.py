@@ -130,6 +130,20 @@ def name_instrument(con, hint, cls, box):
     return None
 
 
+def _step(x):
+    """One unit in the last decimal place a figure is written to: 26.57 -> 0.01, 0.00051283 -> 0.00000001."""
+    t = f"{x:.10f}".rstrip("0")
+    return 10 ** -(len(t.split(".")[1]) if "." in t else 0) if t.split(".")[-1] else 1
+
+
+def same_units(a, b):
+    """Two reports of one trade: the same figure, rounded or cut to the coarser report's precision. Two fills of one
+    order (16.03 and 15.97) or a small deposit next to an order are different figures, however close."""
+    if a is None or b is None:
+        return False
+    return abs(a - b) <= max(_step(a), _step(b)) + 1e-9
+
+
 def alert_trades(con):
     n = 0
     box = []
@@ -147,10 +161,10 @@ def alert_trades(con):
             if price is None and not amount_p:
                 price = price_on(con, iid, ev["date"])
                 amount_p = P(price * units) if price else 0
-            dup = con.execute(f"""SELECT id FROM trade WHERE instrument_id=? AND type=? AND ABS(julianday(date)-julianday(?))<=4
-                                  AND ABS(units-?) < 0.01 AND id NOT IN (SELECT ts.trade_id FROM trade_source ts JOIN source so ON so.id=ts.source_id
-                                  WHERE so.raw_message_id = ?) AND {CLAIM}""",
-                              (iid, ev["direction"], ev["date"], units, ev["raw_message_id"], inv or "")).fetchone()
+            dup = next((r for r in con.execute(f"""SELECT id, units FROM trade WHERE instrument_id=? AND type=?
+                                  AND ABS(julianday(date)-julianday(?))<=4 AND id NOT IN (SELECT ts.trade_id FROM trade_source ts
+                                  JOIN source so ON so.id=ts.source_id WHERE so.raw_message_id = ?) AND {CLAIM}""",
+                                  (iid, ev["direction"], ev["date"], ev["raw_message_id"], inv or "")) if same_units(r[1], units)), None)
         else:
             dup = con.execute("""SELECT t.id FROM trade t JOIN trade_source s ON s.trade_id=t.id JOIN source so ON so.id=s.source_id
                                  WHERE so.raw_message_id=? AND t.instrument_id=?

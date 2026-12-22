@@ -9,7 +9,7 @@ import time
 
 from flask import Flask, jsonify, request, send_from_directory
 
-from ..analytics import cashflow, frame, goals, hierarchy, investments, moves, portfolio, recurring, store, summary
+from ..analytics import cashflow, frame, goals, hierarchy, investments, moves, portfolio, recurring, store, summary, yearly
 from ..analytics.accounts import accounts, liabilities
 from ..analytics.periods import add_months, month_keys, resolve as resolve_period
 from ..analytics.taxonomy import RAIL_LABELS, Taxonomy, settings as load_settings
@@ -224,7 +224,8 @@ def api_meta():
         "accounts": sorted(accts.values(), key=lambda a: (a["account_type"], a["label"])),
         "months": [{"month": m, "rows": counts.get(m, 0), **status[m]} for m in months],
         "asset_classes": [x["class"] for x in p["classes"]],
-        "platforms": sorted({(h["platform_key"] or h["platform"], h["platform"]) for h in p["holdings"]}),
+        "platforms": sorted({(x["platform_key"] or x["platform"], x["platform"])
+                             for h in p["holdings"] for x in h.get("positions") or [h]}),
         "periods": ["this_month", "last_month", "3m", "6m", "12m", "24m", "ytd", "fy", "last_fy", "all", "YYYY-MM", "YYYY", "FYyy-yy"],
         "settings": {k: c.s[k] for k in ("essential_groups", "emergency_fund_months", "burn_months", "rebalance_band",
                                          "card_due_days", "target_allocation", "monthly_budget")}})
@@ -308,6 +309,16 @@ def api_networth_history():
     return respond("NetworthHistory", {"points": pts, "step": step, "materialized": bool(pts),
                                        "classes": sorted({k for h in pts for k in h["classes"]})})
 
+
+
+@app.get("/api/networth/yearly")
+def api_networth_yearly():
+    """Investments year by year: start value, money added, growth and end value per calendar or financial year."""
+    c = Ctx()
+    basis = request.args.get("basis", "calendar")
+    if basis not in ("calendar", "fy"):
+        raise BadRequest("`basis` accepts calendar, fy")
+    return respond("Yearly", yearly.compute(c.con, basis))
 
 
 @app.get("/api/networth/moves")

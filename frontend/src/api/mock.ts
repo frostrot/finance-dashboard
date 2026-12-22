@@ -3,7 +3,7 @@
 // validated against the backend's pydantic models by scripts/validate-mock.mjs. All names and amounts are invented.
 import type {
   Account, Accounts, Allocation, Attention, Card, Cashflow, Facet, Holding, HistoryPoint, Liabilities, Lot, Meta, Metric, MonthRow,
-  Moves, MonthStatus, MoveRow, NetworthHistory, NetworthNode, NetworthTree, Overview, Period, Recurring, Ref, ReturnRow, Returns, Stream, System, Tax,
+  Moves, MonthStatus, MoveRow, Yearly, YearRow, NetworthHistory, NetworthNode, NetworthTree, Overview, Period, Recurring, Ref, ReturnRow, Returns, Stream, System, Tax,
   TradeRow, Tree, TreeNode, Txn, TxnDetail, TxnList, Upcoming, Version,
 } from "./types.gen";
 import type { CashflowOpts, DataSource, Filters, TreeOpts, TxnOpts } from "./source";
@@ -599,24 +599,55 @@ function moves(): Moves {
     const r = ((i * 37) % 7 - 3) / 100;                        // a deterministic -3%..+3% day
     const pNow = h.px!, pThen = pNow / (1 + r);
     const back = i === 2 ? Math.round(h.units / 4) : 0;        // one statement import that adds an old purchase
-    const uThen = h.units - back;
+    const bought = i === 0 ? +(5000 / pNow).toFixed(3) : 0;    // a ₹5,000 SIP allotted today
+    const uThen = h.units - back - bought;
     const row = { instrument: { key: h.p.ins.key, label: h.p.ins.label }, class: h.p.ins.cls, platform: h.p.ins.platform.label,
       units_then: uThen, units_now: h.units, price_then: pThen, price_now: pNow, value_then: uThen * pThen, value_now: h.units * pNow,
-      market: uThen * (pNow - pThen), new_trades: 0, back_dated: back * pNow, change: 0 };
-    return { ...row, change: row.market + row.back_dated };
-  }).sort((a, b) => Math.abs(b.change) - Math.abs(a.change));
+      market: uThen * (pNow - pThen), new_trades: bought * pNow, back_dated: back * pNow, change: 0, at_cost: false };
+    return { ...row, change: row.market + row.new_trades + row.back_dated };
+  });
+  const cls0 = priced[0]?.p.ins.cls ?? "Mutual Funds";
+  const pending: MoveRow = { instrument: { key: "Mutual Funds:Fund purchase awaiting units", label: "Fund purchase awaiting units" }, class: cls0, platform: priced[0]?.p.ins.platform.label ?? null,
+    units_then: 0, units_now: 3000, price_then: null, price_now: null, value_then: 0, value_now: 3000, market: 0, new_trades: 3000, back_dated: 0, change: 3000, at_cost: true };
+  rows.push(pending);
+  rows.sort((a, b) => Math.abs(b.change) - Math.abs(a.change));
   const classes = [...new Set(rows.map(r => r.class!))].map(c => {
     const rs = rows.filter(r => r.class === c);
     const s = (f: "market" | "new_trades" | "back_dated" | "change") => rs.reduce((a, r) => a + r[f], 0);
     const now = d.hold.filter(h => h.p.ins.cls === c).reduce((a, h) => a + h.value, 0);
-    return { class: c, value_then: now - s("change"), value_now: now, change: s("change"), market: s("market"), new_trades: s("new_trades"), back_dated: s("back_dated"), other: 0 };
+    return { class: c, value_then: now - s("change"), value_now: now, change: s("change"), market: s("market"), new_trades: s("new_trades"), back_dated: s("back_dated"), interest: 0, unexplained: 0 };
   });
-  const sum = (f: "market" | "back_dated") => rows.reduce((a, r) => a + r[f], 0);
-  const buckets = { market: sum("market"), new_trades: 0, back_dated: sum("back_dated"), cash: -1840, other: 312 };
+  classes.push({ class: "EPF", value_then: 400000, value_now: 400312, change: 312, market: 0, new_trades: 0, back_dated: 0, interest: 312, unexplained: 0 });
+  const sum = (f: "market" | "back_dated" | "new_trades") => rows.reduce((a, r) => a + r[f], 0);
+  const moved = sum("new_trades"), cashChange = -moved - 1840;  // the purchases came out of the bank, plus a day's spending
+  const buckets = { market: sum("market"), interest: 312, spending_income: cashChange + moved, back_dated: sum("back_dated"), unexplained: 0 };
   const change = Object.values(buckets).reduce((a, b) => a + b, 0);
-  const byMarket = [...rows].sort((a, b) => b.market - a.market);
+  const bought = rows.filter(r => Math.abs(r.new_trades) >= 0.5);
+  const byMarket = rows.filter(r => r.market).sort((a, b) => b.market - a.market);
   return { available: true, base_date: localIso(addDays(TODAY, -1)), base_net_worth: d.investments + d.cash - d.cardOut - change, net_worth: d.investments + d.cash - d.cardOut,
-    change, buckets, classes, rows, gainers: byMarket.filter(r => r.market > 0).slice(0, 5), losers: byMarket.filter(r => r.market < 0).reverse().slice(0, 5), note: null };
+    change, buckets, transfer: { amount: moved, cash_change: cashChange, count: bought.length, at_cost: 3000, classes: [...new Set(bought.map(r => r.class!))], rows: bought },
+    classes, rows, gainers: byMarket.filter(r => r.market > 0).slice(0, 5), losers: byMarket.filter(r => r.market < 0).reverse().slice(0, 5), note: null };
+}
+
+// ------------------------------------------------------------------ investments year by year
+function yearly(basis: "calendar" | "fy" = "calendar"): Yearly {
+  const pts = history().points;
+  if (!pts.length) return { basis, rows: [], note: "" };
+  const at = (iso: string) => { let p: HistoryPoint | null = null; for (const x of pts) { if (x.date <= iso) p = x; else break; } return p; };
+  const first = pts[0].date, last = pts[pts.length - 1].date;
+  const fy = basis === "fy";
+  let y = Number(first.slice(0, 4)) - (fy && Number(first.slice(5, 7)) < 4 ? 1 : 0);
+  const rows: YearRow[] = [];
+  for (; ; y++) {
+    const start = fy ? `${y}-04-01` : `${y}-01-01`, end = fy ? `${y + 1}-03-31` : `${y}-12-31`;
+    if (start > last) break;
+    const prev = localIso(addDays(new Date(Number(start.slice(0, 4)), Number(start.slice(5, 7)) - 1, Number(start.slice(8))), -1));
+    const a = at(prev), b = at(end < last ? end : last)!;
+    const v0 = a?.value ?? 0, c0 = a?.invested ?? 0, added = b.invested - c0, growth = b.value - v0 - added, base = v0 + added / 2;
+    rows.push({ label: fy ? `FY ${y}-${String(y + 1).slice(2)}` : String(y), start: start < first ? first : start, end: b.date, partial: end > last,
+      start_value: v0, money_added: added, growth, growth_pct: base > 0 ? growth / base : null, end_value: b.value, classes: b.classes });
+  }
+  return { basis, rows, note: "Investments only (cash is not recorded for past years). Growth = end value − start value − money added; growth % = growth ÷ (start value + half the money added)." };
 }
 
 // ------------------------------------------------------------------ overview, meta, system
@@ -927,6 +958,7 @@ export const mockSource: DataSource = {
   networth: (_s, closed) => wait(networth(closed)),
   history: () => wait(history()),
   moves: () => wait(moves()),
+  yearly: basis => wait(yearly(basis)),
   cashflow: o => wait(cashflow(o)),
   tree: (kind, o) => wait(tree(kind, o)),
   txns(filters: Filters, opts: TxnOpts = {}): Promise<TxnList> {
@@ -974,7 +1006,7 @@ export async function fixtures(): Promise<[string, unknown][]> {
   const inst = (await s.investments("instrument")).rows[0].key;
   return [
     ["Version", await s.version()], ["Meta", await s.meta()], ["System", await s.system()], ["Overview", await s.overview()],
-    ["NetworthTree", await s.networth()], ["NetworthHistory", await s.history()], ["Moves", await s.moves()],
+    ["NetworthTree", await s.networth()], ["NetworthHistory", await s.history()], ["Moves", await s.moves()], ["Yearly", await s.yearly("calendar")], ["Yearly", await s.yearly("fy")],
     ["Cashflow", await s.cashflow({ period: "24m" })], ["Cashflow", await s.cashflow({ period: "12m", compare: "prev", filters: { category: catRef("Groceries").key! } })],
     ["Tree", await s.tree("spending", { period: "this_month" })], ["Tree", await s.tree("spending", { period: "12m", levels: "rail,merchant" })], ["Tree", await s.tree("income", { period: "3m" })],
     ["TxnList", await s.txns({ kind: "spend" }, { limit: 20 })], ["TxnDetail", await s.txn(first.id)],
