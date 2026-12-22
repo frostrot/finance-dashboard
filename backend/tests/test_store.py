@@ -659,3 +659,24 @@ def test_units_match_only_as_the_same_figure_rounded():
     assert same_units(26.574, 26.57) and same_units(0.0068, 0.0068)
     assert not same_units(16.03, 15.97)            # two fills of one order
     assert not same_units(0.0068, 0.00051283)      # a deposit next to an order
+
+
+def test_an_unlisted_share_that_lists_is_priced_by_the_market(con, monkeypatch):
+    """An IPO: the share's ISIN appears in the exchange's equity list, so it becomes a listed stock and its manual
+    price from config stops applying (the manual prices it had stay as its history)."""
+    from finboard.core import config
+    from finboard.store import entities as E, market, prices
+    cfg = json.loads(config.CONFIG.read_text())
+    cfg["manual_prices"] = {"ACME": 24.0}
+    config.CONFIG.write_text(json.dumps(cfg))
+    iid = E.instrument(con, "ACME", "Unlisted", isin="INE000X01019")
+    listing = []
+    monkeypatch.setattr(market, "_nse_master", lambda: listing)
+    prices.classify(con)
+    row = lambda: con.execute("SELECT asset_class, provider, symbol FROM instrument WHERE id=?", (iid,)).fetchone()
+    assert tuple(row()) == ("Unlisted", "manual", None)                 # not traded yet: the manual price applies
+    listing.append({"SYMBOL": "ACMETECH", "ISIN NUMBER": "INE000X01019"})
+    prices.classify(con)
+    assert tuple(row()) == ("Stocks", "yahoo", "ACMETECH.NS")
+    prices.classify(con)                                                  # stays listed on the next run
+    assert tuple(row()) == ("Stocks", "yahoo", "ACMETECH.NS")
