@@ -129,17 +129,18 @@ def us_trades(con, fills, meta, fname, text=""):
     from ..core.parsers import broker_name
     from .store import fx_rate
     broker = broker_name(*((meta or {}).get(k) or "" for k in ("sender", "subject", "body"))) or broker_name(text[:3000])
-    groups = defaultdict(lambda: [0.0, 0.0, None])
+    groups = defaultdict(lambda: [0.0, 0.0, None, 0.0])
     for f in fills:
         g = groups[(f["symbol"], f["date"], f["side"])]
         g[0] += f["units"]
         g[1] += f["amount"]
         g[2] = f["currency"]
+        g[3] += f.get("units_tol") or 0.0
     rows = []
-    for (sym, day, side), (units, amt, cur) in groups.items():
+    for (sym, day, side), (units, amt, cur, tol) in groups.items():
         inr = round(amt * (fx_rate(con, cur, day) or 0), 2)
         rows.append({"asset": sym, "cls": "US Stocks", "date": day, "side": side, "units": round(units, 9), "price": inr / units,
-                     "amount": inr, "currency_amount": round(amt, 2), "currency": cur})
+                     "amount": inr, "currency_amount": round(amt, 2), "currency": cur, **({"units_tol": tol} if tol else {})})
     if not rows:
         return {"trades": 0}
     days = sorted(r["date"] for r in rows)
