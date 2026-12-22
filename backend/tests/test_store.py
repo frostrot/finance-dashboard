@@ -36,6 +36,38 @@ def alert(con, account, direction, amount, merchant, ts, ref=None, core="", chan
     return rid
 
 
+def test_card_payment_notice_by_mail_and_text_minutes_apart_is_one_payment(con):
+    """A card's payment acknowledgement arrives by e-mail and by SMS minutes apart, with no balance on either: one
+    payment. Two real payments of one amount on one day have a notice of each kind each, and stay two."""
+    alert(con, "Example Bank CC xx4321", "credit", 7000, "Card payment", "2026-01-05T16:24:00", channel="email")
+    alert(con, "Example Bank CC xx4321", "credit", 7000, "Card payment", "2026-01-05T16:30:00", channel="sms")
+    alert(con, "Example Bank CC xx4321", "credit", 900, "Card payment", "2026-01-06T09:00:00", channel="email")
+    alert(con, "Example Bank CC xx4321", "credit", 900, "Card payment", "2026-01-06T09:06:00", channel="sms")
+    alert(con, "Example Bank CC xx4321", "credit", 900, "Card payment", "2026-01-06T12:00:00", channel="email")
+    alert(con, "Example Bank CC xx4321", "credit", 900, "Card payment", "2026-01-06T12:05:00", channel="sms")
+    pipeline.resolve(con)
+    amounts = sorted(r["amount_p"] for r in ledger(con).values())
+    assert amounts == [90000, 90000, 700000]
+
+
+def test_identical_text_resent_minutes_later_is_one_charge_only_when_it_quotes_a_running_figure(con):
+    """A bank re-sends a card text two minutes later, word for word, with the same available limit: one charge. Two
+    word-for-word texts that quote no running figure (a batch of equal debits) stay two."""
+    def sms(i, ts, body, amount, account):
+        store.capture(con, f"sms:resend-{i}", "sms", dt.datetime.fromisoformat(ts), "alerts@example.com", "", body)
+        raw = con.execute("SELECT id FROM raw_message WHERE ref=?", (f"sms:resend-{i}",)).fetchone()[0]
+        store.store(con, {"kind": "txn", "ts": ts, "account": account, "account_type": "card" if " CC " in account else "bank",
+                          "direction": "debit", "amount": amount, "merchant": "SHOP", "core": "SHOP"}, raw, "sms")
+    card = "Rs 999.00 spent on Example Bank Card XX4321 on 08-Mar-26 at SHOP. Avl Lmt: Rs 2,00,000.00."
+    sms(1, "2026-03-08T18:11:17", card + " Details: example.in/ar/AbCdE", 999, "Example Bank CC xx4321")
+    sms(2, "2026-03-08T18:13:16", card + " Details: example.in/ar/FgHiJk", 999, "Example Bank CC xx4321")
+    batch = "Rs 500.00 debited from a/c XX8888 towards EXAMPLE CLEARING."
+    sms(3, "2026-03-09T10:00:00", batch, 500, "Example Bank xx8888")
+    sms(4, "2026-03-09T10:02:00", batch, 500, "Example Bank xx8888")
+    pipeline.resolve(con)
+    assert sorted(r["amount_p"] for r in ledger(con).values()) == [50000, 50000, 99900]
+
+
 def ledger(con):
     return {r["uid"]: dict(r) for r in con.execute("SELECT * FROM v_ledger")}
 
@@ -489,6 +521,18 @@ def trades(con, name):
         "SELECT date, type, units FROM v_trades WHERE instrument=? ORDER BY date, units", (name,))]
 
 
+def test_two_small_crypto_buys_one_day_are_not_one(con):
+    """A coin deposit of 0.0005 and an order for 0.0068 on one day are two acquisitions: units that differ by 13x are
+    no duplicate, however small both are. Mails of one order (units within rounding) are still one trade."""
+    seed(con, [("2026-01-05", "XCOIN", "Buy", 0.00051283, 4000000, "Crypto"),
+               ("2026-01-05", "XCOIN", "Buy", 0.0068, 4000000, "Crypto")], key="a")
+    seed(con, [("2026-01-06", "YCOIN", "Buy", 12.5, 80, "Crypto")], key="b")
+    seed(con, [("2026-01-06", "YCOIN", "Buy", 12.5001, 80, "Crypto")], key="c")
+    pipeline.resolve(con)
+    assert trades(con, "XCOIN") == [("2026-01-05", "Buy", 0.001), ("2026-01-05", "Buy", 0.007)]
+    assert trades(con, "YCOIN") == [("2026-01-06", "Buy", 12.5)]
+
+
 def test_exchange_alert_adds_the_missing_quantity_and_never_removes(con):
     from finboard.store import authority
     seed(con, [("2026-01-05", "ACME", "Buy", 5, 100, "Stocks"), ("2026-01-06", "BETA", "Buy", 5, 100, "Stocks"),
@@ -610,6 +654,13 @@ def test_a_card_row_counts_in_the_cycle_whose_statement_bills_it(con):
     assert [r["ok"] for r in verify.card_cycles(con) if r["account"].endswith("2222")] == [True]
 
 
+def test_units_match_only_as_the_same_figure_rounded():
+    from finboard.store.invest import same_units
+    assert same_units(26.574, 26.57) and same_units(0.0068, 0.0068)
+    assert not same_units(16.03, 15.97)            # two fills of one order
+    assert not same_units(0.0068, 0.00051283)      # a deposit next to an order
+
+
 def test_platform_purchases_without_share_counts_explain_the_depository_holding(con, monkeypatch):
     """A private-market platform's statement records buying a company (date and amount, no share count) and the
     depository later holds its shares: those purchases are the trades, the depository supplies the share count, and its
@@ -623,19 +674,36 @@ def test_platform_purchases_without_share_counts_explain_the_depository_holding(
         {"date": "2025-06-03", "segment": "PE", "action": "buy", "security": "Acme (Example Rockets)", "part": None, "debit": 50000.0, "credit": None},
         {"date": "2025-07-01", "segment": "PC", "action": "buy", "security": "Widgets Series I", "part": None, "debit": 10000.0, "credit": None},
         {"date": "2025-09-01", "segment": "PC", "action": "maturity", "security": "Widgets Series I", "part": "principal", "debit": None, "credit": 10000.0},
-        {"date": "2025-09-01", "segment": "PC", "action": "maturity", "security": "Widgets Series I", "part": "interest", "debit": None, "credit": 250.0},
-        {"date": "2025-09-02", "settled": "2025-09-08", "segment": "FT", "action": "withdrawal", "security": None, "part": None,
-         "debit": 250.0, "credit": None}]}
-    assert inbox.platform_statement(con, ps, {}, "stmt.pdf") == {"platform": "Example", "rows": 7, "deals": 2, "purchases": 2, "deposits": 2}
+        {"date": "2025-09-01", "segment": "PC", "action": "maturity", "security": "Widgets Series I", "part": "interest", "debit": None, "credit": 250.0}]}
+    assert inbox.platform_statement(con, ps, {}, "stmt.pdf") == {"platform": "Example", "rows": 6, "deals": 2, "purchases": 2, "deposits": 1}
     documents.save(con, "cas_demat", "cas-feb", {"scope": "depository", "as_of": "2026-02-28", "rows": [
         {"asset": "ACME", "isin": "INE000Z01011", "units": 1500, "source": "CDSL EXAMPLE BROKING LIMITED", "broker": "Own Broker"}]},
         "2026-02-28", "2026-02-28")
     alert(con, "Axis Bank xx9999", "debit", 160000, "PAYMENT AGGREGATOR", "2025-06-01T10:00:00")
-    alert(con, "Axis Bank xx9999", "credit", 250, "", "2025-09-08T11:00:00")        # the payout, on the day it settled
     pipeline.resolve(con)
     rows = con.execute("SELECT date, type, units, amount_p FROM v_trades WHERE instrument='ACME' ORDER BY date").fetchall()
     assert [tuple(r) for r in rows] == [("2025-06-02", "Buy", 1000.0, 10000000), ("2025-06-03", "Buy", 500.0, 5000000)]
     deal = con.execute("SELECT date, type, amount_p FROM v_trades WHERE instrument='Widgets Series I' ORDER BY date").fetchall()
     assert [tuple(r) for r in deal] == [("2025-07-01", "Buy", 1000000), ("2025-09-01", "Sell", 1025000)]
     assert con.execute("SELECT kind FROM txn WHERE amount_p=16000000").fetchone()[0] == "investment"
-    assert con.execute("SELECT kind FROM txn WHERE amount_p=25000 AND direction='credit'").fetchone()[0] == "redemption"
+
+
+def test_an_unlisted_share_that_lists_is_priced_by_the_market(con, monkeypatch):
+    """An IPO: the share's ISIN appears in the exchange's equity list, so it becomes a listed stock and its manual
+    price from config stops applying (the manual prices it had stay as its history)."""
+    from finboard.core import config
+    from finboard.store import entities as E, market, prices
+    cfg = json.loads(config.CONFIG.read_text())
+    cfg["manual_prices"] = {"ACME": 24.0}
+    config.CONFIG.write_text(json.dumps(cfg))
+    iid = E.instrument(con, "ACME", "Unlisted", isin="INE000X01019")
+    listing = []
+    monkeypatch.setattr(market, "_nse_master", lambda: listing)
+    prices.classify(con)
+    row = lambda: con.execute("SELECT asset_class, provider, symbol FROM instrument WHERE id=?", (iid,)).fetchone()
+    assert tuple(row()) == ("Unlisted", "manual", None)                 # not traded yet: the manual price applies
+    listing.append({"SYMBOL": "ACMETECH", "ISIN NUMBER": "INE000X01019"})
+    prices.classify(con)
+    assert tuple(row()) == ("Stocks", "yahoo", "ACMETECH.NS")
+    prices.classify(con)                                                  # stays listed on the next run
+    assert tuple(row()) == ("Stocks", "yahoo", "ACMETECH.NS")

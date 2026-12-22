@@ -83,14 +83,43 @@ def tax_rule(asset, cls):
 
 # ---------------------------------------------------------------- ledger replay
 class Lot:
-    __slots__ = ("date", "units", "cost")
+    __slots__ = ("date", "units", "cost", "acct")
 
-    def __init__(self, date, units, cost):
-        self.date, self.units, self.cost = date, units, cost
+    def __init__(self, date, units, cost, acct=None):
+        self.date, self.units, self.cost, self.acct = date, units, cost, acct
 
 
-def replay(trades):
-    """Replay trades per asset with FIFO. Returns open lots, realized gains, split factors and cash flows."""
+def multi_account(trades):
+    """Instruments traded through more than one account (e.g. the same share in the user's and a family member's
+    demat). Each account is then its own position: its own FIFO lots, flows and platform."""
+    accts = defaultdict(set)
+    for t in trades:
+        if t.get("platform_key"):
+            accts[t["asset"]].add(t["platform_key"])
+    return {a for a, s in accts.items() if len(s) > 1}
+
+
+def position_of(t, multi):
+    """(instrument key, account key or None): account only for instruments held through several accounts."""
+    return (t["asset"], t.get("platform_key") if t["asset"] in multi else None)
+
+
+def position_flows(trades, multi):
+    """Dated cash flows per position (buys negative, sells positive), the same basis as replay()'s per-asset flows."""
+    out = defaultdict(list)
+    for t in trades:
+        if t["type"] in ("Buy", "SIP"):
+            out[position_of(t, multi)].append((D(t["date"]), -t["amount"]))
+        elif t["type"] == "Sell":
+            out[position_of(t, multi)].append((D(t["date"]), t["amount"]))
+    return out
+
+
+def replay(trades, multi=None):
+    """Replay trades per asset with FIFO. Returns open lots, realized gains, split factors and cash flows.
+    An instrument held through several accounts (multi_account) is replayed per account: a sale consumes only that
+    account's lots, and each lot carries its account in `acct`."""
+    multi = multi_account(trades) if multi is None else multi
     lots = defaultdict(list)
     realized = []                       # (sell_date, asset, cls, buy_date, units, cost, proceeds)
     splits = defaultdict(list)          # asset -> [(date, factor)]
@@ -102,41 +131,45 @@ def replay(trades):
     for t in trades:
         a, cls, typ, d = t["asset"], t["asset_class"], t["type"], D(t["date"])
         u, amt = t["units"], t["amount"]
+        acct = position_of(t, multi)[1]
+        pk = (a, acct)
         cls_of[a] = cls
-        held = sum(l.units for l in lots[a])
+        mine = [l for l in lots[a] if l.acct == acct]
+        held = sum(l.units for l in mine)
         if typ in ("Buy", "SIP"):
             flows[a].append((d, -amt))
-            if deficit[a] > 1e-9 and u > 0:
+            if deficit[pk] > 1e-9 and u > 0:
                 # closes an earlier sell that had no recorded buy (gap in the source log)
-                take = min(deficit[a], u)
-                sd, spx = deficit_px[a]
+                take = min(deficit[pk], u)
+                sd, spx = deficit_px[pk]
                 realized.append((sd, a, cls, d, take, amt * take / u, take * spx))
-                deficit[a] -= take
+                deficit[pk] -= take
                 amt -= amt * take / u
                 u -= take
             if u > 1e-9:
-                lots[a].append(Lot(d, u, amt))
+                lots[a].append(Lot(d, u, amt, acct))
         elif typ == "Split":
             # sheet logs a split as "extra units"; convert to a ratio and scale existing lots (cost kept)
             if held > 0:
                 f = (held + u) / held
-                for l in lots[a]:
+                for l in mine:
                     l.units *= f
-                splits[a].append((d, f))
+                if not any(sd == d for sd, _ in splits[a]):          # one factor per corporate action
+                    splits[a].append((d, f))
         elif typ == "Bonus":
-            if held > 0:
+            if held > 0 and not any(sd == d for sd, _ in splits[a]):
                 splits[a].append((d, (held + u) / held))   # price feeds adjust bonus like a split
-            lots[a].append(Lot(d, u, 0.0))                # tax: bonus acquired on allotment at nil cost
+            lots[a].append(Lot(d, u, 0.0, acct))           # tax: bonus acquired on allotment at nil cost
         elif typ == "Interest":
             if cls == "PPF":
                 ppf_interest.append((d, amt))
-                lots[a].append(Lot(d, 0.0, 0.0))
+                lots[a].append(Lot(d, 0.0, 0.0, acct))
         elif typ == "Sell":
             flows[a].append((d, amt))
             rem = u
             px = amt / u if u else 0
-            while rem > 1e-9 and lots[a]:
-                l = lots[a][0]
+            while rem > 1e-9 and mine:
+                l = mine[0]
                 take = min(l.units, rem)
                 cost = l.cost * (take / l.units) if l.units else 0
                 realized.append((d, a, cls, l.date, take, cost, take * px))
@@ -144,10 +177,11 @@ def replay(trades):
                 l.cost -= cost
                 rem -= take
                 if l.units <= 1e-9:
-                    lots[a].pop(0)
+                    mine.pop(0)
+                    lots[a].remove(l)
             if rem > 1e-9:
-                deficit[a] += rem
-                deficit_px[a] = (d, px)
+                deficit[pk] += rem
+                deficit_px[pk] = (d, px)
     return lots, realized, splits, flows, ppf_interest, cls_of
 
 
@@ -200,37 +234,70 @@ def _member(v):
     return d.get("member") if isinstance(d, dict) else None
 
 
-def combine_valuations(vals):
+def combine_valuations(vals, transfers=(), today=None):
     """One valuation for an instrument held through several members/accounts (RULINGS N2).
 
     Valuations are grouped by (account, member ID); each group's latest row counts (a passbook 'closing' wins a tie);
     the instrument's value is the sum over groups. A transferred/closed member's zero balance therefore zeroes only that
     member, never the instrument. Aggregate rows without a member (e.g. an all-members interest notice) are ignored
     when member rows exist. `as_of` is the latest date among groups with a non-zero balance: contributions after it
-    are added at cost. -> {"value", "as_of", "contributed", "members"} or None."""
+    are added at cost.
+
+    `transfers` ([{member, date, amount}], money moved out of a member ID into a later one, dated up to `today`): from
+    its date the member's last balance no longer counts (the money left it), and the moved amount counts in transit
+    until a later member shows a balance after that date, or moves it on with its own transfer. Money changing employer
+    is thus never lost while it moves and never counted in two member IDs. -> {"value", "as_of", "contributed",
+    "members"} or None."""
     if not vals:
         return None
     rows = [v for v in vals if _member(v)] or list(vals)
     latest = {}
     rank = lambda v: (v["as_of"][:10], 1 if '"closing"' in (v.get("detail") or "") else 0)
+    out_on = {}
+    for t in transfers:
+        out_on.setdefault(t["member"], []).append(t["date"][:10])
     for v in rows:
+        if not (v.get("value") or 0) and any(d > v["as_of"][:10] for d in out_on.get(_member(v), ())):
+            continue        # a zero balance dated before the member moved its money out is mis-dated, not empty
         k = (v.get("account_id"), _member(v))
         if k not in latest or rank(v) >= rank(latest[k]):
             latest[k] = v
-    live = [v for v in latest.values() if (v.get("value") or 0) > 0] or list(latest.values())
-    contributed = [v.get("contributed") for v in latest.values()]
-    return {"value": sum(v.get("value") or 0 for v in latest.values()), "as_of": max(v["as_of"] for v in live),
+    if not latest:
+        return None
+    cut = (today.isoformat() if hasattr(today, "isoformat") else str(today)[:10]) if today else None
+    moves = [t for t in transfers if cut is None or t["date"][:10] <= cut]
+    for t in moves:
+        d = t["date"][:10]
+        for k, v in list(latest.items()):
+            if k[1] == t["member"] and v["as_of"][:10] <= d:     # the member's balance before it moved out
+                latest[k] = {**v, "value": 0.0, "contributed": None if v.get("contributed") is None else 0.0}
+    real = list(latest.values())
+    live = [v for v in real if (v.get("value") or 0) > 0] or real
+    as_of = max(v["as_of"] for v in live)
+    for t in moves:
+        d = t["date"][:10]
+        shown = any(_member(v) not in (None, t["member"]) and v["as_of"][:10] > d and (v.get("value") or 0) > 0 for v in rows)
+        moved_on = any(x["member"] != t["member"] and x["date"][:10] > d for x in moves)
+        if not shown and not moved_on:
+            # in transit: the moved amount, less the member's contributions after `as_of` (added at cost by the caller
+            # with every other contribution after it). A transit never moves `as_of`, so contributions to other member
+            # IDs around the move still count.
+            later = sum(a for dd, a in t.get("contributions", ()) if as_of[:10] < dd <= d)
+            latest[(None, t["member"], "transit")] = {"as_of": d, "value": t["amount"] - later, "contributed": None,
+                                                      "detail": json.dumps({"member": t["member"], "kind": "transit"})}
+    contributed = [v.get("contributed") for v in real]
+    return {"value": sum(v.get("value") or 0 for v in latest.values()), "as_of": as_of,
             "contributed": sum(contributed) if contributed and all(x is not None for x in contributed) else None,
-            "members": len(latest)}
+            "members": len({k[1] for k in latest})}
 
 
-def valued_holding(asset, cls, trades_a, interest, vals, today, c):
+def valued_holding(asset, cls, trades_a, interest, vals, today, c, transfers=()):
     """(value, cost, as_of) for EPF/NPS/PPF: the per-member sum of latest valuations (combine_valuations) +
     contributions since + accrual."""
     rate = {"EPF": c.get("epf_rate", 0.0825), "PPF": c.get("ppf_rate", 0.071)}.get(cls, 0.0)
     buys = [t for t in trades_a if t["type"] in ("Buy", "SIP")]
     cost = sum(t["amount"] for t in buys)
-    v = combine_valuations(vals)
+    v = combine_valuations(vals, transfers if cls == "EPF" else (), today)
     if v is None:
         if cls == "PPF":
             value, contrib = ppf_value(trades_a, interest, today, rate)
@@ -284,40 +351,34 @@ def compute(con=None, today=None):
     assert con is not None, "pass a v3 connection"
     c = cfg()
     trades = load_trades(con)
-    lots, realized, splits, flows, ppf_int, cls_of = replay(trades)
+    multi = multi_account(trades)
+    lots, realized, splits, flows, ppf_int, cls_of = replay(trades, multi)
     pb = PriceBook(con)
     today = today or dt.date.today()
     plat_trade = platforms_for(con, trades, c)
     names = {t["asset"]: t["name"] for t in trades}
+    acct_label = {t["platform_key"]: t["platform"] for t in trades if t.get("platform_key")}
+    pflows = position_flows(trades, multi)
     vals = defaultdict(list)
+    epf_moves = store.epf_transfers(con)
     for v in store.valuations(con):
         vals[v["instrument"]].append(v)
     by_asset = defaultdict(list)
     for t in trades:
         by_asset[t["asset"]].append(t)
 
-    holdings = []
-    for a, ls in lots.items():
-        cls = cls_of[a]
+    def day_change(key, price, pdate, units):
+        older = [p for d, p in pb.series.get(key, []) if d < (pdate or "")]
+        return (price - older[-1]) * units if (older and price) else 0.0
+
+    def priced(a, cls, ls, px, pdate, fl, plat):
+        """Holding row for open lots `ls` of one instrument (all its accounts, or one account's position)."""
         units = sum(l.units for l in ls)
         cost = sum(l.cost for l in ls)
-        if cls in VALUED:
-            if not by_asset[a]:
-                continue
-            value, cost, pdate = valued_holding(a, cls, by_asset[a], [x for x in ppf_int] if cls == "PPF" else [],
-                                                vals.get(a, []), today, c)
-            if value <= 0 and cost <= 0:
-                continue
-            px, units = None, 1
-        else:
-            if units <= 1e-6:
-                continue
-            px, pdate = pb.latest(a)
-            value = units * px if px is not None else cost
-        tf = flows[a] + [(today, value)]
-        lt_days, ltr, str_, _ = tax_rule(names.get(a, a), cls)
+        value = units * px if px is not None else cost
+        lt_days = tax_rule(names.get(a, a), cls)[0]
         lt_gain = st_gain = 0.0
-        if cls not in VALUED and px is not None:
+        if px is not None:
             for l in ls:
                 g = l.units * px - l.cost
                 if lt_days is not None and (today - l.date).days > lt_days:
@@ -325,27 +386,61 @@ def compute(con=None, today=None):
                 else:
                     st_gain += g
         first_buy = min((l.date for l in ls), default=today)
-        holdings.append({
+        return {
             "key": a, "asset": names.get(a, a), "class": cls,
             # platform only from evidence (trades' accounts, statements, config); never guessed (UNKNOWN otherwise)
-            "platform": platform_of(plat_trade, a)[0], "platform_key": platform_of(plat_trade, a)[1],
+            "platform": plat[0], "platform_key": plat[1],
             "units": units, "avg_cost": cost / units if units else 0, "price": px, "price_date": pdate,
             "invested": cost, "value": value, "gain": value - cost,
             "gain_pct": (value - cost) / cost if cost else None,
-            "xirr": xirr(tf), "st_gain": st_gain, "lt_gain": lt_gain,
+            "xirr": xirr(fl + [(today, value)]), "st_gain": st_gain, "lt_gain": lt_gain,
             "held_days": (today - first_buy).days,
             "stale": pdate is not None and (today - D(pdate)).days > 5 and cls not in ("PPF", "Unlisted", "NPS", "EPF", "P2P Lending"),
-        })
+            "day_change": day_change(a, px, pdate, units),
+        }
 
-    # day change
-    yday = (today - dt.timedelta(days=1)).isoformat()
-    for h in holdings:
-        prev = None
-        s = pb.series.get(h["key"], [])
-        older = [p for d, p in s if d < (h["price_date"] or "")]
-        if older:
-            prev = older[-1]
-        h["day_change"] = (h["price"] - prev) * h["units"] if (prev and h["price"]) else 0.0
+    holdings = []
+    for a, ls in lots.items():
+        cls = cls_of[a]
+        if cls in VALUED:
+            if not by_asset[a]:
+                continue
+            value, cost, pdate = valued_holding(a, cls, by_asset[a], [x for x in ppf_int] if cls == "PPF" else [],
+                                                vals.get(a, []), today, c, epf_moves)
+            if value <= 0 and cost <= 0:
+                continue
+            first_buy = min((l.date for l in ls), default=today)
+            holdings.append({
+                "key": a, "asset": names.get(a, a), "class": cls,
+                "platform": platform_of(plat_trade, a)[0], "platform_key": platform_of(plat_trade, a)[1],
+                "units": 1, "avg_cost": cost, "price": None, "price_date": pdate,
+                "invested": cost, "value": value, "gain": value - cost,
+                "gain_pct": (value - cost) / cost if cost else None,
+                "xirr": xirr(flows[a] + [(today, value)]), "st_gain": 0.0, "lt_gain": 0.0,
+                "held_days": (today - first_buy).days, "stale": False, "day_change": 0.0,
+            })
+            continue
+        if sum(l.units for l in ls) <= 1e-6:
+            continue
+        px, pdate = pb.latest(a)
+        if a not in multi:
+            holdings.append(priced(a, cls, ls, px, pdate, flows[a], platform_of(plat_trade, a)))
+            continue
+        # held through several accounts: one position per account, and the instrument row is their sum
+        positions = []
+        for acct in sorted({l.acct for l in ls}, key=lambda x: x or ""):
+            pls = [l for l in ls if l.acct == acct]
+            if sum(l.units for l in pls) <= 1e-6:
+                continue
+            plat = (acct_label.get(acct, acct), acct) if acct else platform_of(plat_trade, a)
+            positions.append(priced(a, cls, pls, px, pdate, pflows[(a, acct)], plat))
+        h = priced(a, cls, [l for l in ls if l.units > 1e-9], px, pdate, flows[a], UNKNOWN_PLATFORM)
+        if len(positions) == 1:
+            h["platform"], h["platform_key"] = positions[0]["platform"], positions[0]["platform_key"]
+        else:
+            h["platform"], h["platform_key"] = " + ".join(x["platform"] for x in positions), None
+        h["positions"] = sorted(positions, key=lambda x: -x["value"])
+        holdings.append(h)
 
     # cash
     cash = cash_balances(con, today)
@@ -418,7 +513,8 @@ def compute(con=None, today=None):
 
     platforms = defaultdict(float)
     for h in holdings:
-        platforms[h["platform"]] += h["value"]
+        for x in h.get("positions") or [h]:
+            platforms[x["platform"]] += x["value"]
 
     insights = build_insights(holdings, classes, top, inv_value, realized_fy[cur_fy], eq_lt, used, today)
 
@@ -478,7 +574,8 @@ def history(con=None, step_days=7, dates=None):
     if not trades:
         return []
     pb = PriceBook(con)
-    _, _, splits, _, ppf_int, _ = replay(trades)
+    multi = multi_account(trades)
+    _, _, splits, _, ppf_int, _ = replay(trades, multi)
     start = D(trades[0]["date"])
     today = dt.date.today()
     if dates is not None:
@@ -495,11 +592,12 @@ def history(con=None, step_days=7, dates=None):
     for t in trades:
         by_asset[t["asset"]].append(t)
     vals = defaultdict(list)
+    epf_moves = store.epf_transfers(con)
     for v in store.valuations(con):
         vals[v["instrument"]].append(v)
     snaps = store.snapshots(con)
 
-    held_now = {h for h, ls in replay(trades)[0].items() if sum(l.units for l in ls) > 1e-6}
+    held_now = {h for h, ls in replay(trades, multi)[0].items() if sum(l.units for l in ls) > 1e-6}
     corr = {a: anchor_factors(ts, pb, a in held_now) for a, ts in by_asset.items()}
 
     out = []
@@ -513,12 +611,12 @@ def history(con=None, step_days=7, dates=None):
                 continue
             if cls in VALUED:        # same rule as compute(): latest valuation known on that day + contributions + accrual
                 v, cost, _ = valued_holding(a, cls, sub, [x for x in ppf_int if x[0] <= d] if cls == "PPF" else [],
-                                            [x for x in vals.get(a, []) if x["as_of"][:10] <= ds], d, c)
+                                            [x for x in vals.get(a, []) if x["as_of"][:10] <= ds], d, c, epf_moves)
                 row["invested"] += cost
                 row["value"] += v
                 row["classes"][cls] += v
                 continue
-            ls, _, _, _, _, _ = replay(sub)
+            ls, _, _, _, _, _ = replay(sub, multi)
             units = sum(l.units for l in ls[a])
             cost = sum(l.cost for l in ls[a])
             if units <= 1e-9:

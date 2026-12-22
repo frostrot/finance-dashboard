@@ -44,6 +44,27 @@ DEFAULT_TEMPLATES = [
 CORE_FIELDS = {"pan", "name", "dob", "pran", "cas"}
 
 
+def page_text(page):
+    """A PDF page's text with overprinted characters removed. Some statements draw text twice for a bold effect (the
+    same character at the same spot, read as '2200//1111'), and some print a second layer in a symbol font over the
+    amounts (a letter on top of each digit, read as 'W5,3U8V0'). Exact repeats are dropped, and where a digit and a
+    non-digit share a spot the digit is kept."""
+    if not hasattr(page, "dedupe_chars"):              # a page object without character data: its plain text
+        return page.extract_text() or ""
+    page = page.dedupe_chars(extra_attrs=())          # same character, same spot: one, whatever its font
+    digits = [c for c in page.chars if c["text"].isdigit()]
+    by_row = {}
+    for c in digits:
+        by_row.setdefault(round(c["top"]), []).append(c)
+
+    def hidden(o):
+        if o.get("object_type") != "char" or o["text"].isdigit() or not o["text"].strip():
+            return False
+        near = by_row.get(round(o["top"]), []) + by_row.get(round(o["top"]) - 1, []) + by_row.get(round(o["top"]) + 1, [])
+        return any(abs(d["x0"] - o["x0"]) < 0.5 and abs(d["top"] - o["top"]) < 0.5 for d in near)
+    return page.filter(lambda o: not hidden(o)).extract_text() or ""
+
+
 def stored_accounts():
     """Account names stored under the finboard-cas service (names only; secrets are never read here)."""
     return secrets.accounts(secrets.CAS)

@@ -81,6 +81,9 @@ def statement(con, text, meta, fname):
         rows = [{"date": r["ts"][:10], "desc": r.get("core") or r.get("merchant") or "", "amount": r["amount"],
                  "credit": r["direction"] == "credit", "merchant": r.get("merchant")} for r in recs]
         summary = parsers.card_statement(bank or "Card", sub, text, received) or [{}]
+        if not rows and acct.endswith("xx????") and (summary[0] or {}).get("amount") is None:
+            # names a credit card (a payment app's history, say) but no card number, bill or lines: not a statement
+            return {"skipped": "mentions a credit card but is not a card statement"}
         terms = parsers.statement_terms(text, received)
         dates = [r["date"] for r in rows] or [received.date().isoformat()]
         documents.save(con, "card_statement", fname, {"account": acct, "rows": rows, "terms": terms,
@@ -132,17 +135,18 @@ def us_trades(con, fills, meta, fname, text=""):
     from ..core.parsers import broker_name
     from .store import fx_rate
     broker = broker_name(*((meta or {}).get(k) or "" for k in ("sender", "subject", "body"))) or broker_name(text[:3000])
-    groups = defaultdict(lambda: [0.0, 0.0, None])
+    groups = defaultdict(lambda: [0.0, 0.0, None, 0.0])
     for f in fills:
         g = groups[(f["symbol"], f["date"], f["side"])]
         g[0] += f["units"]
         g[1] += f["amount"]
         g[2] = f["currency"]
+        g[3] += f.get("units_tol") or 0.0
     rows = []
-    for (sym, day, side), (units, amt, cur) in groups.items():
+    for (sym, day, side), (units, amt, cur, tol) in groups.items():
         inr = round(amt * (fx_rate(con, cur, day) or 0), 2)
         rows.append({"asset": sym, "cls": "US Stocks", "date": day, "side": side, "units": round(units, 9), "price": inr / units,
-                     "amount": inr, "currency_amount": round(amt, 2), "currency": cur})
+                     "amount": inr, "currency_amount": round(amt, 2), "currency": cur, **({"units_tol": tol} if tol else {})})
     if not rows:
         return {"trades": 0}
     days = sorted(r["date"] for r in rows)
@@ -495,7 +499,7 @@ def run(con):
                 for pw in pws or [""]:
                     try:
                         with pdfplumber.open(str(f), password=pw) as p:
-                            text = "\n".join((pg.extract_text() or "") for pg in p.pages)
+                            text = "\n".join(src.page_text(pg) for pg in p.pages)
                         break
                     except Exception:
                         continue
@@ -506,9 +510,10 @@ def run(con):
                         res = {"error": str(e)[:200]}
                     if res is None and re.search(r"Account Statement|FOLIO NUMBER", text):
                         res = {"rta_rows": rta_statement(con, text, f.name)}
-        dest = src.DONE if res is not None else src.FAILED
+        failed = res is None or (isinstance(res, dict) and "error" in res)    # a parser crash is a failure, never "done"
+        dest = src.FAILED if failed else src.DONE
         shutil.move(str(f), dest / f.name)
-        stats[f.name] = res if res is not None else "failed"
+        stats[f.name] = res if not failed else (res or "failed")
     for mf in src.INBOX.glob("*.meta.json"):
         pdf = mf.name[:-len(".meta.json")]
         if not (src.INBOX / pdf).exists():

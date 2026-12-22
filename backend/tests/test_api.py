@@ -42,7 +42,8 @@ def client(db, monkeypatch):
 
 
 ENDPOINTS = ["/api/health", "/api/version", "/api/meta", "/api/overview", "/api/networth",
-             "/api/networth/history", "/api/networth/history?step=month", "/api/networth/moves", "/api/cashflow",
+             "/api/networth/history", "/api/networth/history?step=month", "/api/networth/moves",
+             "/api/networth/yearly", "/api/networth/yearly?basis=fy", "/api/cashflow",
              "/api/cashflow?period=6m&compare=prev&split=category", "/api/spending", "/api/spending?compare=prev,yoy,avg",
              "/api/income", "/api/txns", "/api/txns?facets=0", "/api/txns/1", "/api/investments",
              "/api/investments?group_by=platform", "/api/investments?group_by=instrument",

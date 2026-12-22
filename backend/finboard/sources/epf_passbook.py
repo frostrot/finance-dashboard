@@ -43,7 +43,9 @@ def parse(text, fname):
     if ob:
         balances.append({"member": key, "date": d(ob.group(1)), "balance": NUM(ob.group(2)) + NUM(ob.group(3)), "kind": "opening"})
     if close and printed:
-        last = max([r["date"] for r in rows if r["kind"] == "contribution"] or [d(printed.group(1))])
+        # the balance closes at the last entry, a transfer out ("DR Claim") included: a claim-only passbook would
+        # otherwise be dated the day it was printed, and the moved-out member would keep its balance until then
+        last = max([r["date"] for r in rows] or [d(printed.group(1))])
         balances.append({"member": key, "date": min(last, d(printed.group(1))), "balance": NUM(close.group(2)) + NUM(close.group(3)),
                          "kind": "closing", "fy_end": d(close.group(1))})
     return {"member": key, "fy": fy.group(0) if fy else None, "rows": rows, "balances": balances,

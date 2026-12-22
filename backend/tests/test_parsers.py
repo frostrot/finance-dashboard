@@ -105,6 +105,28 @@ def test_exchange_pair_trade_records_both_legs():
     assert legs[1]["units"] == pytest.approx(39.1289)
 
 
+def test_exchange_coin_deposit_is_a_holding_priced_later():
+    """Coins moved in from another wallet: held from then on, so a later sale has units to sell. No rupee amount
+    (priced at the day's close when it becomes a trade). A rupee deposit is cash, not a holding."""
+    body = "Deposit Completed! A deposit of 0.00012345 BTC to Your WazirX account has been completed! Happy trading!"
+    r = parse_invest("noreply@wazirx.com", "Your BTC deposit is complete!", body, NOW)
+    assert [(x["asset_hint"], x["type"], x["units"], x["amount"]) for x in r] == [("BTC", "Buy", 0.00012345, None)]
+    body = "Deposit Completed! A deposit of 5000.0 INR to Your WazirX account has been completed!"
+    assert parse_invest("noreply@wazirx.com", "Your INR deposit is complete!", body, NOW) == []
+
+
+def test_card_alert_time_on_a_12_hour_clock_without_am_pm():
+    """'at 10:15:03' in a mail sent at 22:15 is 22:15 (the bank prints a 12-hour clock with no AM/PM); a morning mail
+    keeps its morning time."""
+    import datetime as dt
+    body = ("Dear Customer, Your Example Bank Credit Card XX4321 has been used for a transaction of INR 318.26 on "
+            "Dec 12, 2026 at 10:15:03. Info: EXAMPLE SHOP. The Available Credit Limit on your card is INR 1,000.00")
+    from finboard.core.parsers.banking import card_alert
+    late = card_alert("Example Bank", "Transaction alert", body, dt.datetime(2026, 12, 12, 22, 15, 21))[0]
+    early = card_alert("Example Bank", "Transaction alert", body, dt.datetime(2026, 12, 12, 10, 15, 30))[0]
+    assert (late["ts"], early["ts"]) == ("2026-12-12T22:15:03", "2026-12-12T10:15:03")
+
+
 def test_epf_passbook_and_interest():
     r = parse_invest("epfo@epfindia.gov.in", "", "Dear XXXXXXXX1234, your passbook balance against ABCDE**************1234 is "
                      "Rs. 2,40,000/-. Contribution of Rs. 12,000/- for due month Jun-26 has been received.", NOW)[0]
@@ -127,6 +149,20 @@ Printed On : 01-09-2026 10:00:00"""
     assert p["member"] == "ABCDE…1234"
     assert [r["ee"] + r["er"] for r in p["rows"]] == [48000, 48000]
     assert [(b["kind"], b["balance"]) for b in p["balances"]] == [("opening", 900000), ("closing", 996000)]
+
+
+def test_epf_passbook_that_ends_in_a_transfer_closes_on_the_transfer_date():
+    """A member ID moved to a new employer: its passbook closes on the claim, not on the day it was printed."""
+    from finboard.sources.epf_passbook import parse
+    text = """EPF Passbook [ Financial Year - 2026-2027 ]
+OB Int. Updated upto 31/03/2026 3,00,000 2,00,000 0
+May-2026 16-05-2026 DR Claim Against PARA 57(1) 0 0 3,00,000 2,00,000 0
+Closing Balance as on 31/03/2027 0 0 0
+Printed On : 07-09-2027 10:00:00"""
+    p = parse(text, "ABCDE00000000000001234_2026.pdf")
+    assert [r["kind"] for r in p["rows"]] == ["claim"]
+    assert [(b["kind"], b["date"], b["balance"]) for b in p["balances"]] == [
+        ("opening", "2026-03-31", 500000), ("closing", "2026-05-16", 0)]
 
 
 @pytest.mark.parametrize("text,kind", [
@@ -513,6 +549,14 @@ def test_summary_statement_lines_add_up_to_their_summary():
     assert st["rows"][0]["desc"] == "ACH D- Example Clearing Corp-ABC123 Ref 000111"
     # a line that does not add up to the summary keeps the section a balance only
     assert summary_statements("Kotak", SUMMARY_WITH_LINES.replace("0.00 1,00,000.00 1,01,000.00", "0.00 1,00,000.00 1,01,100.00")) == []
+
+
+def test_bank_named_by_the_sender_before_the_statement_text():
+    """A statement whose first page lists a transfer from another bank belongs to the bank that sent it."""
+    from finboard.core.parsers.institutions import detect_bank
+    text = "CONSOLIDATED STATEMENT OF ACCOUNT\n01-03-2026 NEFT from AXIS BANK salary 50,000.00"
+    assert detect_bank("statements@federalbank.co.in", "Your monthly statement", text) == "Federal"
+    assert detect_bank(None, "Your monthly statement", text) == "Axis"
 
 
 def test_platform_funds_statement():

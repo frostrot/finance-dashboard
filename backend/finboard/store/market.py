@@ -85,7 +85,7 @@ REF = ROOT / "data" / "ref"
 def _nse_master():
     REF.mkdir(parents=True, exist_ok=True)
     f = REF / "EQUITY_L.csv"
-    if not f.exists() or time.time() - f.stat().st_mtime > 7 * 86400:
+    if not f.exists() or time.time() - f.stat().st_mtime > 86400:      # daily: a listing (IPO) is picked up the day it trades
         try:
             from ..sources.prices import S
             r = S.get("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv", timeout=30)
