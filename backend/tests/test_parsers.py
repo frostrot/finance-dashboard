@@ -151,6 +151,20 @@ Printed On : 01-09-2026 10:00:00"""
     assert [(b["kind"], b["balance"]) for b in p["balances"]] == [("opening", 900000), ("closing", 996000)]
 
 
+def test_epf_passbook_that_ends_in_a_transfer_closes_on_the_transfer_date():
+    """A member ID moved to a new employer: its passbook closes on the claim, not on the day it was printed."""
+    from finboard.sources.epf_passbook import parse
+    text = """EPF Passbook [ Financial Year - 2026-2027 ]
+OB Int. Updated upto 31/03/2026 3,00,000 2,00,000 0
+May-2026 16-05-2026 DR Claim Against PARA 57(1) 0 0 3,00,000 2,00,000 0
+Closing Balance as on 31/03/2027 0 0 0
+Printed On : 07-09-2027 10:00:00"""
+    p = parse(text, "ABCDE00000000000001234_2026.pdf")
+    assert [r["kind"] for r in p["rows"]] == ["claim"]
+    assert [(b["kind"], b["date"], b["balance"]) for b in p["balances"]] == [
+        ("opening", "2026-03-31", 500000), ("closing", "2026-05-16", 0)]
+
+
 @pytest.mark.parametrize("text,kind", [
     ("ईपीएफ पासबुक / EPF Passbook [ Financial Year - 2026-2027 ]", "epf_passbook"),
     ("INDIAN INCOME TAX RETURN ITR-2 ... Opening balance ... Closing balance", "tax_return"),     # must not look like a bank statement

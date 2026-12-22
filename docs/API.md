@@ -133,16 +133,25 @@ Each metric carries its `formula` and `inputs`, so the UI can explain any number
 | `/api/networth` | | `NetworthTree` |
 | `/api/networth/history` | `step=day\|week\|month` (default week), `from=YYYY-MM-DD` | `NetworthHistory` |
 | `/api/networth/moves` | | `Moves` |
+| `/api/networth/yearly` | `basis=calendar\|fy` (default calendar) | `Yearly` |
 
 
 `Moves` compares today's valuation with the latest earlier daily snapshot (the valuation as seen that day) and splits the
-change into `buckets` that add up to it: `market` (units held at the baseline × price change), `new_trades` (trades
-dated after the baseline day), `back_dated` (data changes: units that changed with no such trade behind them, as when a
-statement adds, corrects or removes an older trade), `cash` (bank balances less card dues) and `other` (what cannot be
-attributed: dated EPF/NPS/PPF valuations, unpriced holdings). The snapshot stores each holding's units and price, so
-the baseline is exact; against an older snapshot without them, data changes land in `other` and `note` says so.
-`classes` gives the same split per asset class, `rows` per priced holding, `gainers` and `losers` the top five by
-market move. Before a first earlier snapshot exists, `available` is false and `note` says why.
+change into `buckets` that add up to it: `market` (units held at the baseline × price change), `interest` (EPF/NPS/PPF
+accrual or a new statement value, net of money put in), `spending_income` (bank balances less card dues, net of money
+moved into or out of investments), `back_dated` (data changes: units that changed with no trade dated after the
+baseline behind them, as when a statement adds, corrects or removes an older trade) and `unexplained` (the rest).
+Money moved between one's own accounts is no gain: `transfer` reports it (`amount` into investments, the purchases in
+`rows`, `at_cost` the part still held at cost such as a fund purchase awaiting units) and the buckets net it out. The
+snapshot stores each holding's units and price, so the baseline is exact; against an older snapshot without them, data
+changes land in `unexplained` and `note` says so. `classes` gives the split per asset class, `rows` per holding,
+`gainers` and `losers` the top five by market move. Before a first earlier snapshot exists, `available` is false and
+`note` says why.
+
+`Yearly` (`/api/networth/yearly?basis=calendar|fy`, default calendar) gives investments per calendar or financial year
+from `networth_daily`: `start_value` (the day before the period; 0 before the first trade), `money_added` (purchases
+less sales), `growth` (end − start − money added), `growth_pct` (growth ÷ (start + money added / 2)), `end_value`,
+`classes` at the end, and `partial: true` for the period still running. Cash is not included (no history).
 The tree runs Net worth → asset class (incl. `Cash`) → platform → instrument, plus a negative `Credit cards` node
 (`liability: true`) → card. Each investment node has `value, invested, gain, gain_pct, xirr, xirr_basis,
 annualised, xirr_reliable, day_change, st_gain, lt_gain, count, first_flow, share_total`. Class nodes add

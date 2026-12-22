@@ -470,6 +470,30 @@ def test_epf_is_the_sum_of_members_so_a_closed_member_cannot_zero_it(con):
     assert abs(hist[1]["classes"]["EPF"] - hist[0]["classes"]["EPF"]) < 1      # no cliff on the closed member's date
 
 
+def test_epf_transfer_between_member_ids_is_never_lost_or_double_counted():
+    """Money moved A -> B -> C (job changes): counted once, in transit at the claimed amount until the next member
+    shows it; a member's mis-dated zero balance before its move does not empty it."""
+    import json
+    from finboard.analytics.portfolio import combine_valuations as cv
+    v = lambda m, d, val, kind=None: {"account_id": 1, "as_of": d, "value": val, "contributed": None,
+                                      "detail": json.dumps({"member": m, **({"kind": kind} if kind else {})})}
+    vals = [v("A", "2024-03-31", 400000, "opening"),
+            v("B", "2025-03-31", 0, "opening"), v("B", "2025-04-19", 100000), v("B", "2025-07-01", 0, "closing"),
+            v("C", "2025-12-10", 820000)]
+    moves = [{"member": "A", "date": "2025-05-16", "amount": 420000, "contributions": []},
+             {"member": "B", "date": "2025-11-04", "amount": 626000,
+              "contributions": [("2025-05-01", 28000), ("2025-06-01", 28000)]}]
+    at = lambda d: cv([x for x in vals if x["as_of"] <= d], moves, d)
+    assert at("2025-04-30")["value"] == 500000                  # before any move: both members
+    jun = at("2025-06-30")
+    assert jun["value"] == 100000 + 420000 and jun["as_of"] == "2025-04-19"     # A in transit; B's July zero is ignored
+    nov = at("2025-11-30")
+    # B moved on (with A's money inside): only B's claim is in transit, less B's own contributions after as_of,
+    # which the caller adds at cost with every other contribution after as_of
+    assert nov["value"] == 626000 - 56000 and nov["as_of"] == "2025-04-19"
+    assert at("2025-12-31")["value"] == 820000                  # C shows it: nothing in transit, nothing twice
+
+
 def test_verify_flags_unexplained_networth_jumps(con):
     from finboard.analytics import materialize, verify
     materialize.run(con)
@@ -716,7 +740,8 @@ def test_moves_split_market_new_trades_and_back_dated_imports(con):
     assert stock["new_trades"] == 0 and stock["units_then"] == pytest.approx(5)
     assert fund["new_trades"] == pytest.approx(10000) and fund["back_dated"] == 0
     assert fund["market"] == pytest.approx(fund["units_then"] * 1)
-    assert m["buckets"]["back_dated"] == pytest.approx(4100) and m["buckets"]["new_trades"] == pytest.approx(10000)
+    assert m["buckets"]["back_dated"] == pytest.approx(4100) and m["transfer"]["amount"] == pytest.approx(10000)
+    assert m["transfer"]["count"] == 1 and m["transfer"]["rows"][0]["instrument"]["label"] == "Example Index Fund"
     assert [g["instrument"]["label"] for g in m["gainers"]][:1] == ["Example Index Fund"]
     assert m["note"] is None
 
@@ -725,6 +750,83 @@ def test_moves_split_market_new_trades_and_back_dated_imports(con):
     fund = {r["instrument"]["label"]: r for r in m["rows"]}["Example Index Fund"]
     assert fund["back_dated"] < 0 and fund["market"] == pytest.approx(fund["units_then"] * 1)
     assert sum(m["buckets"].values()) == pytest.approx(m["change"])
+
+
+def test_moves_net_money_moved_into_investments_to_zero(monkeypatch):
+    """₹50k leaves the bank for three fund purchases: two priced (₹32.5k) and one still at cost awaiting units
+    (₹17.5k). With markets +₹16.5k and EPF accrual +₹0.4k, the change reads as markets + interest; the ₹50k is a
+    transfer (no effect), not "cash −50k, new trades +32.5k, other +17.5k"."""
+    from finboard.analytics import moves
+    base = "2030-01-09"
+    today = dt.date(2030, 1, 10)
+    snap = {"net_worth": 1_000_000.0, "cash": 100_000.0, "card_due": 0.0,
+            "classes": {"Mutual Funds": 500_000.0, "Stocks": 200_000.0, "EPF": 200_000.0},
+            "holdings": {"FUND-A": [5000.0, 100.0], "STOCK-B": [1000.0, 200.0]}}
+    trades = [{"instrument_key": "FUND-A", "instrument": "Fund A", "asset_class": "Mutual Funds", "date": "2030-01-10",
+               "signed_units": 200.0, "amount_p": 2_000_000},
+              {"instrument_key": "FUND-C", "instrument": "Fund C", "asset_class": "Mutual Funds", "date": "2030-01-10",
+               "signed_units": 125.0, "amount_p": 1_250_000},
+              {"instrument_key": "PENDING", "instrument": "Fund flows awaiting statement", "asset_class": "Mutual Funds",
+               "date": "2030-01-10", "signed_units": 17_500.0, "amount_p": 1_750_000}]
+
+    class Prices:                                                  # not consulted: every holding is in the portfolio
+        def __init__(self, con): pass
+        def latest(self, k): return (None, None)
+        def on(self, k, d): return None
+    monkeypatch.setattr(moves.store, "snapshots", lambda con: {base: snap})
+    monkeypatch.setattr(moves.store, "trade_units", lambda con: trades)
+    monkeypatch.setattr(moves, "PriceBook", Prices)
+    h = lambda key, asset, cls, units, price, value: {"key": key, "asset": asset, "class": cls, "platform": "Example Broker",
+                                                     "units": units, "price": price, "value": value}
+    # markets: FUND-A 5000 x +1.3 = +6.5k, STOCK-B 1000 x +10 = +10k; new units valued at today's price
+    hold = [h("FUND-A", "Fund A", "Mutual Funds", 5200.0, 101.3, 5200 * 101.3),
+            h("FUND-C", "Fund C", "Mutual Funds", 125.0, 100.0, 12_500.0),
+            h("PENDING", "Fund flows awaiting statement", "Mutual Funds", 17_500.0, None, 17_500.0),
+            h("STOCK-B", "Stock B", "Stocks", 1000.0, 210.0, 210_000.0),
+            h("EPF", "EPF", "EPF", 1, None, 200_400.0)]
+    mf = 500_000.0 + 5000 * 1.3 + 200 * 101.3 + 12_500 + 17_500
+    p = {"net_worth": 0.0, "cash": 50_000.0, "card_due": 0.0, "holdings": hold,
+         "classes": [{"class": "Mutual Funds", "value": mf}, {"class": "Stocks", "value": 210_000.0},
+                     {"class": "EPF", "value": 200_400.0}]}
+    p["net_worth"] = mf + 210_000.0 + 200_400.0 + 50_000.0
+    m = moves.compute(None, p, today)
+    b, t = m["buckets"], m["transfer"]
+    priced_in = 200 * 101.3 + 12_500
+    assert m["change"] == pytest.approx(16_500 + 400 + (priced_in - 32_500))
+    assert sum(b.values()) == pytest.approx(m["change"])
+    assert b["market"] == pytest.approx(16_500) and b["interest"] == pytest.approx(400)
+    assert b["spending_income"] == pytest.approx(priced_in - 32_500)           # the fills' rounding, nothing else
+    assert b["back_dated"] == 0 and abs(b["unexplained"]) < 1e-6
+    assert t["amount"] == pytest.approx(priced_in + 17_500) and t["cash_change"] == pytest.approx(-50_000)
+    assert t["count"] == 3 and t["at_cost"] == pytest.approx(17_500) and t["classes"] == ["Mutual Funds"]
+    mfc = {c["class"]: c for c in m["classes"]}["Mutual Funds"]
+    assert abs(mfc["unexplained"]) < 1e-6 and mfc["new_trades"] == pytest.approx(priced_in + 17_500)
+
+
+def test_yearly_splits_each_year_into_money_added_and_growth(con):
+    """Calendar and financial years from networth_daily: the first period starts at 0, growth = end - start - added,
+    growth % on start + half the money added, and the running period is partial."""
+    from finboard.analytics import store, yearly
+    con.execute("DELETE FROM networth_daily")
+    row = lambda d, v, c: {"date": d, "invested_value_p": v * 100, "cost_p": c * 100, "contributions_p": c * 100,
+                           "cash_p": None, "card_outstanding_p": None, "total_p": None, "by_class": {"Stocks": v * 100}}
+    store.write_networth_daily(con, [row("2028-06-01", 1000, 1000), row("2028-12-31", 1500, 1200),
+                                     row("2029-03-31", 1800, 1400), row("2029-12-31", 2600, 2000),
+                                     row("2030-02-10", 2500, 2100)])
+    cal = yearly.compute(con, "calendar")["rows"]
+    assert [r["label"] for r in cal] == ["2028", "2029", "2030"]
+    y28, y29, y30 = cal
+    assert y28["start_value"] == 0 and y28["money_added"] == 1200 and y28["growth"] == 300 and y28["start"] == "2028-06-01"
+    assert y29["start_value"] == 1500 and y29["money_added"] == 800 and y29["growth"] == 300
+    assert y29["growth_pct"] == pytest.approx(300 / (1500 + 400)) and not y29["partial"]
+    assert y30["partial"] and y30["end"] == "2030-02-10" and y30["growth"] == -200 and y30["end_value"] == 2500
+    assert y30["classes"] == {"Stocks": 2500}
+    fy = yearly.compute(con, "fy")["rows"]
+    assert [r["label"] for r in fy] == ["FY 2028-29", "FY 2029-30"]
+    assert fy[0]["end_value"] == 1800 and fy[0]["money_added"] == 1400 and fy[0]["growth"] == 400
+    assert fy[1]["start_value"] == 1800 and fy[1]["money_added"] == 700 and fy[1]["partial"]
+    con.execute("DELETE FROM networth_daily")
+    assert yearly.compute(con)["rows"] == []
 
 
 def test_a_buy_filled_above_the_close_on_a_small_portfolio_is_a_price_move(monkeypatch):

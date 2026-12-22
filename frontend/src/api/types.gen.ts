@@ -349,10 +349,10 @@ export interface MonthStatus {
 
 export interface MoveBuckets {
   market: number;
-  new_trades: number;
+  interest: number;
+  spending_income: number;
   back_dated: number;
-  cash: number;
-  other: number;
+  unexplained: number;
 }
 
 export interface MoveClass {
@@ -363,7 +363,8 @@ export interface MoveClass {
   market: number;
   new_trades: number;
   back_dated: number;
-  other: number;
+  interest: number;
+  unexplained: number;
 }
 
 export interface MoveRow {
@@ -380,6 +381,16 @@ export interface MoveRow {
   new_trades: number;
   back_dated: number;
   change: number;
+  at_cost: boolean;
+}
+
+export interface MoveTransfer {
+  amount: number;
+  cash_change: number;
+  count: number;
+  at_cost: number;
+  classes: string[];
+  rows: MoveRow[];
 }
 
 export interface Mover {
@@ -397,6 +408,7 @@ export interface Moves {
   net_worth: number;
   change: number | null;
   buckets: MoveBuckets | null;
+  transfer: MoveTransfer | null;
   classes: MoveClass[];
   rows: MoveRow[];
   gainers: MoveRow[];
@@ -921,5 +933,24 @@ export interface Version {
   oldest_feed: string | null;
   oldest_feed_at: string | null;
   generated: string;
+}
+
+export interface YearRow {
+  label: string;
+  start: string;
+  end: string;
+  partial: boolean;
+  start_value: number;
+  money_added: number;
+  growth: number;
+  growth_pct: number | null;
+  end_value: number;
+  classes: Record<string, number>;
+}
+
+export interface Yearly {
+  basis: "calendar" | "fy";
+  rows: YearRow[];
+  note: string;
 }
 

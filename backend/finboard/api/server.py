@@ -9,7 +9,7 @@ import time
 
 from flask import Flask, jsonify, request, send_from_directory
 
-from ..analytics import cashflow, frame, goals, hierarchy, investments, moves, portfolio, recurring, store, summary
+from ..analytics import cashflow, frame, goals, hierarchy, investments, moves, portfolio, recurring, store, summary, yearly
 from ..analytics.accounts import accounts, liabilities
 from ..analytics.periods import add_months, month_keys, resolve as resolve_period
 from ..analytics.taxonomy import RAIL_LABELS, Taxonomy, settings as load_settings
@@ -309,6 +309,16 @@ def api_networth_history():
     return respond("NetworthHistory", {"points": pts, "step": step, "materialized": bool(pts),
                                        "classes": sorted({k for h in pts for k in h["classes"]})})
 
+
+
+@app.get("/api/networth/yearly")
+def api_networth_yearly():
+    """Investments year by year: start value, money added, growth and end value per calendar or financial year."""
+    c = Ctx()
+    basis = request.args.get("basis", "calendar")
+    if basis not in ("calendar", "fy"):
+        raise BadRequest("`basis` accepts calendar, fy")
+    return respond("Yearly", yearly.compute(c.con, basis))
 
 
 @app.get("/api/networth/moves")
