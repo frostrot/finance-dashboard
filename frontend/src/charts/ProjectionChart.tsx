@@ -8,7 +8,7 @@ import { moneyMax, Tip, uniqueTicks, useWidth } from "./common";
 export interface ProjPoint { year: number; corpus: number; target: number }
 
 /** Projected corpus vs the FI target, one axis (both in the same rupees). The crossing year is marked. */
-export function ProjectionChart({ points, fiYear, height = 300, unitLabel }: { points: ProjPoint[]; fiYear: number | null; height?: number; unitLabel: string }) {
+export function ProjectionChart({ points, fiYear, fiAt, height = 300, unitLabel }: { points: ProjPoint[]; fiYear: number | null; /** exact position on the year axis (first point = now) */ fiAt?: number | null; height?: number; unitLabel: string }) {
   const [ref, W] = useWidth<HTMLDivElement>();
   const reduce = useReducedMotion();
   const [hi, setHi] = useState<number | null>(null);
@@ -40,8 +40,8 @@ export function ProjectionChart({ points, fiYear, height = 300, unitLabel }: { p
         <text x={W - m.r + 8} y={y(points[points.length - 1].target) - 8} style={{ fill: "var(--ink)", fontWeight: 600 }}>Target</text>
         {fiYear != null && fiYear >= points[0].year && fiYear <= points[points.length - 1].year && (
           <g>
-            <line x1={x(fiYear)} x2={x(fiYear)} y1={m.t} y2={H - m.b} stroke="var(--up)" strokeDasharray="3 3" strokeWidth={1.5} />
-            <text x={x(fiYear) + 6} y={m.t + 12} style={{ fill: "var(--up)", fontWeight: 600 }}>FI {fiYear}</text>
+            <line x1={x(fiAt ?? fiYear)} x2={x(fiAt ?? fiYear)} y1={m.t} y2={H - m.b} stroke="var(--up)" strokeDasharray="3 3" strokeWidth={1.5} />
+            <text x={x(fiAt ?? fiYear) + 6} y={m.t + 12} style={{ fill: "var(--up)", fontWeight: 600 }}>FI {fiYear}</text>
           </g>
         )}
         {p && <g pointerEvents="none"><line x1={x(p.year)} x2={x(p.year)} y1={m.t} y2={H - m.b} stroke="var(--ink-2)" /><circle cx={x(p.year)} cy={y(p.corpus)} r={4.5} fill="var(--accent)" stroke="var(--surface)" strokeWidth={2} /></g>}

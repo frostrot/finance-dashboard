@@ -359,7 +359,7 @@ pre.log { white-space: pre-wrap; font-size: 12px; line-height: 1.5; margin: 6px 
 .tbl.tree tr.depth-1 td, .tbl.tree tr.depth-2 td, .tbl.tree tr.depth-3 td { font-size: 13px; }
 
 /* Month coverage strip (Data health) */
-.coverage { display: grid; grid-template-columns: repeat(auto-fill, minmax(42px, 1fr)); gap: 6px; }
+.coverage { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 6px; }
 .cov { display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; color: var(--ink-3); }
 .cov i, .cov-key { display: block; width: 100%; height: 26px; border-radius: 6px; }
 .cov-key { width: 12px; height: 12px; border-radius: 3px; }

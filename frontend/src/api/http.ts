@@ -51,6 +51,8 @@ export const httpSource: DataSource = {
   holding: (instrument, s) => get("investments/holding", { instrument }, s),
   allocation: s => get("investments/allocation", {}, s),
   tax: s => get("investments/tax", {}, s),
+  sips: s => get("investments/sips", {}, s),
+  benchmark: s => get("investments/benchmark", {}, s),
   recurring: (o = {}, s) => get("recurring", { status: o.status, days: o.days }, s),
   accounts: (s, closed) => get("accounts", { include_closed: closed ? 1 : undefined }, s),
   liabilities: s => get("liabilities", {}, s),

@@ -60,8 +60,8 @@ def bank_alert(bank, subject, text, received):
     bal = re.search(_BAL, text, re.I)
     # time of day: HH:MM:SS, or HH:MM when the bank omits seconds ("on 27/11/2026 00:07"). Falling back to the mail's arrival
     # time put the email copy of an alert hours away from its SMS copy, so the two were never recognised as one transaction
-    tm = re.search(r"(?<![\d:])(\d{2}):(\d{2})(?::(\d{2}))?(?![\d:])", text[m.start():m.start() + 120])
-    ts = dt.datetime.combine(when, dt.time(*(int(x or 0) for x in tm.groups())) if tm else received.time())
+    tm = re.search(r"(?<![\d:])(\d{2}):(\d{2})(?::(\d{2}))?(?![\d:])(?: ?([AP])\.?M\b)?", text[m.start():m.start() + 120], re.I)
+    ts = dt.datetime.combine(when, clock(*tm.groups()) if tm else received.time())
     core = trim_core(text[m.start(): m.start() + 400])
     # an alert that names no account is about your own account at that bank (config "primary_accounts"), when there is one
     return [{"kind": "txn", "ts": ts.isoformat(), "account": f"{bank} Bank xx{acct.group(1)[-4:] if acct else _primary().get(bank, '????')}",
@@ -121,6 +121,14 @@ _CARD_REFUND_CREDITED = (r"(?:(?P<m>[A-Za-z][\w &.*'-]{1,40}?) )?refund of (?:IN
 _CARD_REVERSAL = (r"(?:Txn |Transaction )?reversal of (?:INR|Rs\.?|₹) ?(?P<amt>[\d,]+(?:\.\d+)?) at (?P<m>.+?) (?:was|is|has been) "
                   r"successful\.?\s*Card (?:no\.? |ending (?:with )?)?(?:XX|x+|\*+)(?P<l4>\d{4})")
 _CARD_REFUND = r"(?:refund|reversal|credit|transaction) of ?(?:INR|Rs\.?) ?(?P<amt>[\d,.]+) (?:on your |.*?)Card (?:ending (?:with )?|no\.? )XX(?P<l4>\d{4})(?=.*(?:reversed|refund|credited))"
+
+
+def clock(hh, mm, ss=None, half=None):
+    """A printed time of day; `half` is the A or P of AM/PM ("04:51 PM" is 16:51)."""
+    h = int(hh)
+    if half and h <= 12:
+        h = h % 12 + (12 if half.upper() == "P" else 0)
+    return dt.time(h, int(mm), int(ss or 0))
 
 
 def twelve_hour(stamp, received):
@@ -223,6 +231,28 @@ def summary_row(text, received):
     return {}
 
 
+_LIMIT_COLS = re.compile(r"(?P<limit>(?:Total )?Credit Limit)|(?P<other>Available Credit(?: Limit)?|(?:Available )?Cash (?:Credit )?Limit|Available Cash|Available Limit)", re.I)
+_LIMIT_VAL = r"(?:₹|`|Rs\.?\s?|INR\s?|r(?=\d))?([\d,]+\.\d\d)"
+
+
+def credit_limit_row(text):
+    """The credit limit from a limits table: a line of labels (Credit Limit, Available Credit, Cash Limit, ...) and,
+    within the next three lines, their amounts in the same order. Other text may share the amounts' line. The available
+    credit is never taken for the limit: the amounts must agree with their labels (limit >= everything beside it)."""
+    lines = text.splitlines()
+    for i, ln in enumerate(lines):
+        cols = [m.lastgroup for m in _LIMIT_COLS.finditer(ln)]
+        if "limit" not in cols or len(cols) < 2:
+            continue
+        for nxt in lines[i + 1:i + 4]:
+            m = re.search(r"(?<![\d,.])" + _LIMIT_VAL + (r"\s+" + _LIMIT_VAL) * (len(cols) - 1), nxt)
+            if m:
+                vals = [money(v) for v in m.groups()]
+                limit = vals[cols.index("limit")]
+                return limit if limit and limit == max(vals) else None
+    return None
+
+
 def statement_terms(text, received):
     """Due date, minimum due, credit limit and statement date from a card statement mail/SMS, by label, any bank."""
     def amt(label):
@@ -247,10 +277,11 @@ def statement_terms(text, received):
         d = parse_date(m.group(2), received.date(), 120) if m else None
         return d.isoformat() if d else None
 
+    limit = credit_limit_row(text) or amt(r"(?<!Available )(?:Total )?Credit Limit")
     row = summary_row(text, received)
     if row.get("due_date") or row.get("min_due") is not None:
         return {k: v for k, v in {"min_due": row.get("min_due"), "due_date": row.get("due_date"),
-                                  "credit_limit": amt(r"(?:Total )?Credit Limit"),
+                                  "credit_limit": limit,
                                   "statement_date": row.get("statement_date") or day(r"Statement Date|Bill(?:ing)? Date")
                                   or period_end()}.items() if v is not None}
     # table layout: a header row of labels, then one row of values
@@ -262,12 +293,12 @@ def statement_terms(text, received):
     if tbl:
         d = parse_date(tbl.group(3), received.date(), 120)
         return {k: v for k, v in {"min_due": money(tbl.group(2)), "due_date": d.isoformat() if d else None,
-                                  "credit_limit": amt(r"(?:Total )?Credit Limit"),
+                                  "credit_limit": limit,
                                   "statement_date": day(r"Statement Date|Bill(?:ing)? Date") or period_end()}.items() if v is not None}
     return {k: v for k, v in {
         "due_date": day(r"(?:Payment )?Due (?:Date|by)|Pay(?:ment)? by|due on"),
         "min_due": amt(r"Min(?:imum)?\.? (?:Amount |Amt\.? )?Due"),
-        "credit_limit": amt(r"(?:Total )?Credit Limit"),
+        "credit_limit": limit,
         "statement_date": day(r"Statement Date|Bill(?:ing)? Date|(?:Bill|Statement) generated on"),
     }.items() if v is not None}
 
@@ -315,7 +346,7 @@ def card_statement(bank, subject, text, received):
 
 _SMS_STATEMENT = [
     r"Card XX(?P<l4>\d{4}) bill due by .*?Total (?:Due|Amt): INR (?P<amt>[\d,.]+)",
-    r"Card XX(?P<l4>\d{4}) is here .*?Total Due: INR (?P<amt>[\d,.]+)",
+    r"Card XX(?P<l4>\d{4}) is here\b.*?Total Due: INR (?P<amt>[\d,.]+)",
     r"Card XX(?P<l4>\d{4}) Statement is sent .*?Total of Rs (?P<amt>[\d,.]+)",
     r"Statement for your Axis Bank Credit Card XX(?P<l4>\d{4}) of INR (?P<amt>[\d,.]+) has been generated",
     r"Statement generated for .*?Credit Card no\. \*+(?P<l4>\d{4})\. Total amt\. due INR (?P<amt>[\d,.]+)",
@@ -441,6 +472,17 @@ _REVISED_DUE = re.compile(r"(?:Remaining|Revised|Balance) (?:total )?(?:Amount |
                           r"(?:INR|Rs\.?|₹)\s?" + NUM + r"(?:\s+is)?(?:\s+(?:due|payable))?(?:\s+(?:by|on)\s+(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}))?", re.I)
 
 
+# "Credit limit on your Acme Credit Card XX1234 is revised to INR 300000.00 effective 01-01-2026": done, not an offer
+_LIMIT_CHANGED = re.compile(r"credit limit (?:on|of|for) your [\w .&-]{0,60}?Card (?:no\.? |ending (?:with |in )?)?(?:X+|x+|\*+)?(?P<l4>\d{4}) (?:is|has been|was) "
+                            r"(?:now )?(?:revised|increased|enhanced|reduced|decreased|changed|set|updated) to (?:INR|Rs\.?|₹)\s?" + NUM, re.I)
+
+
+def limit_change(bank, text, received):
+    m = _LIMIT_CHANGED.search(text)
+    return [{"kind": "card_statement", "bank": bank, "last4": m.group("l4"), "amount": None, "credit_limit": money(m.group(2)),
+             "ts": received.isoformat(), "notice": "reminder"}] if m else []
+
+
 def revised_due(bank, text, received):
     """A card notice that restates the amount still due on the current bill ('reminder' with `revised`): billed dues
     are then that figure minus what reached the card after it, rather than the printed total."""
@@ -461,6 +503,9 @@ def parse_alert(sender, subject, body, received):
     text = flat(body)
     if _NO_MONEY.search(f"{subject} {text}"):
         return [{"kind": "noise"}]
+    limit = limit_change(bank, text, received)
+    if limit:
+        return limit
     rev = revised_due(bank, text, received)
     if rev:                                           # may come with the credit that caused it (a refund, a payment)
         return card_alert(bank, subject or "", text, received) + rev

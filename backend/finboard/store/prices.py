@@ -1,5 +1,6 @@
 """Market prices for instruments (the fetchers are sources/prices.py; this module only stores by instrument id)."""
 import datetime as dt
+import json
 import time
 
 from . import entities as E
@@ -51,6 +52,26 @@ def held(con):
     return {r[0] for r in con.execute("""SELECT instrument_id FROM v_trades GROUP BY instrument_id HAVING ABS(SUM(signed_units)) > 1e-9""")}
 
 
+BENCHMARK = {"amfi": "120716", "name": "Nifty 50 index fund"}       # config "benchmark" {amfi, name} picks another scheme
+
+
+def benchmark(con):
+    """Keep the comparison index fund's NAV history current (analytics/benchmark.py): the whole history the first time or
+    after a gap, else the latest NAV."""
+    from ..sources.prices import mfapi
+    from .pipeline import set_state, transaction
+    b = {**BENCHMARK, **(E.cfg().get("benchmark") or {})}
+    pair = f"BENCH:{b['amfi']}"
+    last = con.execute("SELECT MAX(date) FROM fx WHERE pair=?", (pair,)).fetchone()[0]
+    recent = last and (dt.date.today() - dt.date.fromisoformat(last)).days <= 1
+    if recent:
+        return
+    _, _, hist = mfapi(b["amfi"], full=not last or (dt.date.today() - dt.date.fromisoformat(last)).days > 4)
+    with transaction(con):
+        con.executemany("INSERT OR REPLACE INTO fx(pair, date, rate) VALUES(?,?,?)", [(pair, d, v) for d, v in hist.items() if v > 0])
+        set_state(con, "benchmark", json.dumps({"pair": pair, "name": b["name"]}))
+
+
 def refresh_live(con):
     from ..sources.prices import coingecko, ibja_gold_per_gram, mfapi, yahoo_chart
     from .pipeline import transaction
@@ -98,6 +119,10 @@ def refresh_live(con):
         except Exception as e:
             errors.append(f"{i['name']}: {e}")
         time.sleep(0.15)
+    try:
+        benchmark(con)
+    except Exception as e:
+        errors.append(f"benchmark: {e}")
     with transaction(con):                     # network outside the write transaction; writes in one short one
         for kind, k, d, v in quotes:
             if kind == "fx":

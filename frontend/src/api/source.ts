@@ -2,7 +2,7 @@
 // (types.gen.ts). Two implementations: http.ts (the backend) and mock.ts (a synthetic investor that produces the
 // same types, checked at compile time and validated against the backend schemas by scripts/validate-mock.mjs).
 import type {
-  Accounts, Allocation, Cashflow, Holding, Liabilities, Meta, Moves, NetworthHistory, NetworthTree, Overview, Recurring,
+  Accounts, Allocation, Benchmark, Sips, Cashflow, Holding, Liabilities, Meta, Moves, NetworthHistory, NetworthTree, Overview, Recurring,
   Returns, Review, System, Tax, Tree, TxnDetail, TxnList, Version, Yearly,
 } from "./types.gen";
 import type { FireGoal, FireGoalSetup, RuleResult } from "./types.gen";
@@ -41,6 +41,9 @@ export interface DataSource {
   holding(instrument: string, signal?: AbortSignal): Promise<Holding>;
   allocation(signal?: AbortSignal): Promise<Allocation>;
   tax(signal?: AbortSignal): Promise<Tax>;
+  /** Each market-priced class against the same money on the same dates in one index fund. */
+  sips(signal?: AbortSignal): Promise<Sips>;
+  benchmark(signal?: AbortSignal): Promise<Benchmark>;
   recurring(o?: { status?: string; days?: number }, signal?: AbortSignal): Promise<Recurring>;
   accounts(signal?: AbortSignal, includeClosed?: boolean): Promise<Accounts>;
   liabilities(signal?: AbortSignal): Promise<Liabilities>;

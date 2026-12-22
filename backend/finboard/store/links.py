@@ -6,8 +6,9 @@ All rules are deterministic and one-to-one per kind (a row is consumed once), st
   own_transfer        debit in one own account -> credit in another own account: same network reference, else same
                       amount 0..3 days with one side classified as an own-account transfer, else both sides naming
                       nobody, same amount, nearest within -1..+2 days
-  investment_funding  bank debit -> Buy/SIP trade: the trade was created from the debit, else amount within
-                      max(Rs 3, 1%) and trade date -1..+7 days from the debit
+  investment_funding  bank debit -> Buy/SIP trade: the trade was created from the debit, else a remittance (one day's,
+                      summed) that paid for an overseas purchase, else amount within max(Rs 3, 1%) and trade date
+                      -1..+7 days from the debit
   redemption_payout   bank credit -> Sell trade: amount within max(Rs 5, 2%), credit 0..7 days after the sale
   refund              credit (refund) -> earlier debit of the same merchant on the same account, within 90 days
 """
@@ -136,7 +137,15 @@ def investment_funding(con):
         kind = "redemption_payout" if r["type"] == "Sell" else "investment_funding"
         _link(con, kind, r["txn_id"], trade=r["trade_id"], amount_p=r["amount_p"], rule="trade created from this txn")
         n += 1
-    linked_txn = {r[0] for r in con.execute("SELECT txn_id FROM link WHERE kind IN ('investment_funding','redemption_payout')")}
+    from .cash import fx_funding
+    paid = {r["id"]: r["amount_p"] for r in con.execute("SELECT id, amount_p FROM txn WHERE direction='debit' AND kind='investment'")}
+    remitted, funded = fx_funding(con), set()
+    for txn, trade in remitted.items():
+        if txn in paid and trade not in funded:          # a trade carries one link: its day's first remittance
+            funded.add(trade)
+            _link(con, "investment_funding", txn, trade=trade, amount_p=paid[txn], rule="remittance(s) of one day = overseas purchase")
+            n += 1
+    linked_txn = {r[0] for r in con.execute("SELECT txn_id FROM link WHERE kind IN ('investment_funding','redemption_payout')")} | set(remitted)
     linked_trade = {r[0] for r in con.execute("SELECT trade_id FROM link WHERE trade_id IS NOT NULL")}
     for direction, kind, types, lo, hi, tol in (("debit", "investment_funding", "('Buy','SIP')", -1, 7, (300, 0.01)),
                                                  ("credit", "redemption_payout", "('Sell')", 0, 7, (500, 0.02))):

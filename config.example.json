@@ -93,6 +93,8 @@
     "burn_months": 6,
     "rebalance_band": 0.05,
     "card_due_days": 20,
+    "tax_slab_rate": 0.312,
+    "_tax_slab_rate_comment": "your income-tax slab with cess, for gains taxed at slab rate (debt funds, P2P interest); 0.312 = 30% slab + 4% cess",
     "closed_accounts": [],
     "recurring_exclude_categories": [
       "Food & Dining",
@@ -108,5 +110,7 @@
       "fire": {}
     }
   },
+  "benchmark": {},
+  "_benchmark_comment": "the index fund your returns are compared with; default Nifty 50. Another one: {\"amfi\": \"<AMFI scheme code>\", \"name\": \"<name>\"}",
   "household": false
 }

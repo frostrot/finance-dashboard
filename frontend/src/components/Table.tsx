@@ -12,11 +12,14 @@ export interface Col<T> {
   wrap?: boolean;
 }
 
-export function Table<T>({ cols, rows, sort, dir = -1, sortable = false, onRow, rowKey, empty = "Nothing yet.", showExtra = false, rowClass, footer, label, canClick }: {
+export function Table<T>({ cols, rows, sort, dir = -1, sortable = false, onRow, rowKey, empty = "Nothing yet.", showExtra = false, rowClass, footer, label, canClick, limit }: {
   cols: Col<T>[]; rows: T[]; sort?: string; dir?: 1 | -1; sortable?: boolean; onRow?: (r: T) => void; rowKey?: (r: T, i: number) => string;
   empty?: ReactNode; showExtra?: boolean; rowClass?: (r: T) => string; footer?: ReactNode; label?: string; canClick?: (r: T) => boolean;
+  /** show this many rows first, with a "Show all" row under them */
+  limit?: number;
 }) {
   const [s, setS] = useState<{ key?: string; dir: 1 | -1 }>({ key: sort, dir });
+  const [all, setAll] = useState(false);
   const visible = cols.filter(c => showExtra || !c.extra);
   const sorted = useMemo(() => {
     if (!s.key) return rows;
@@ -51,7 +54,7 @@ export function Table<T>({ cols, rows, sort, dir = -1, sortable = false, onRow, 
         </tr>
       </thead>
       <tbody>
-        {sorted.map((r, i) => { const click = !!onRow && (!canClick || canClick(r)); return (
+        {(limit && !all ? sorted.slice(0, limit) : sorted).map((r, i) => { const click = !!onRow && (!canClick || canClick(r)); return (
           <tr key={rowKey ? rowKey(r, i) : i} className={`${click ? "clickable" : ""} ${rowClass ? rowClass(r) : ""}`}
             onClick={click ? () => onRow!(r) : undefined} tabIndex={click ? 0 : undefined} onKeyDown={click ? e => key(e, r) : undefined}>
             {visible.map(c => (
@@ -61,6 +64,7 @@ export function Table<T>({ cols, rows, sort, dir = -1, sortable = false, onRow, 
             ))}
           </tr>
         ); })}
+        {limit && rows.length > limit && <tr><td colSpan={visible.length}><button className="link" onClick={() => setAll(v => !v)}>{all ? "Show fewer" : `Show all ${rows.length}`}</button></td></tr>}
         {footer}
       </tbody>
     </table>

@@ -681,7 +681,7 @@ GROUPS = [
     ("Essentials", "spend", 1, ["Rent & Housing", "Groceries", "Bills & Utilities", "Health", "Insurance", "Education", "Fuel", "EMI & Loans"]),
     ("Lifestyle", "spend", 0, ["Food & Dining", "Shopping", "Travel", "Entertainment"]),
     ("People & family", "spend", 0, ["Paid to people", "Family support"]),
-    ("Fees & charges", "spend", 0, ["Fees & Charges"]),
+    ("Fees & charges", "spend", 0, ["Taxes", "Fees & Charges"]),
     ("Unclassified", "spend", 0, ["Other", "Uncategorised", "Wallets & UPI apps", "Cash"]),
     ("Other spending", "spend", 0, []),
     ("Earned", "income", 0, ["Salary"]),

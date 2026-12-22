@@ -44,6 +44,8 @@ export const useInvestments = (by: "class" | "platform" | "instrument", includeC
 export const useAccountsWithClosed = (on: boolean) => useSourced(on ? "accounts|closed" : null, (s, sig) => s.accounts(sig, true));
 export const useHolding = (instrument: string | null) => useSourced(instrument ? `holding|${instrument}` : null, (s, sig) => s.holding(instrument!, sig));
 export const useTax = () => useSourced("tax", (s, sig) => s.tax(sig));
+export const useSips = () => useSourced("sips", (s, sig) => s.sips(sig));
+export const useBenchmark = () => useSourced("benchmark", (s, sig) => s.benchmark(sig));
 export const useRecurring = () => useSourced("recurring", (s, sig) => s.recurring({}, sig));
 export const useTxnDetail = (id: number | null) => useSourced(id != null ? `txn|${id}` : null, (s, sig) => s.txn(id!, sig));
 export const useReview = (period = "12m", top = 25) => useSourced(`review|${period}|${top}`, (s, sig) => s.review(period, top, sig));

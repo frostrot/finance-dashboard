@@ -3,7 +3,7 @@
 // validated against the backend's pydantic models by scripts/validate-mock.mjs. All names and amounts are invented.
 import type {
   Account, Accounts, Allocation, Attention, Card, Cashflow, Facet, Holding, HistoryPoint, Liabilities, Lot, Meta, Metric, MonthRow,
-  Moves, MonthStatus, MoveRow, Yearly, YearRow, NetworthHistory, NetworthNode, NetworthTree, Overview, Period, Recurring, Ref, ReturnRow, Returns, Stream, System, Tax,
+  Moves, MonthStatus, MoveRow, Yearly, YearRow, NetworthHistory, NetworthNode, NetworthTree, Overview, Period, Recurring, Ref, ReturnRow, Returns, Stream, System, Tax, Benchmark, Sips,
   TradeRow, Tree, TreeNode, Txn, TxnDetail, TxnList, Upcoming, Version,
 } from "./types.gen";
 import type { CashflowOpts, DataSource, Filters, TreeOpts, TxnOpts } from "./source";
@@ -538,9 +538,29 @@ function tax(): Tax {
   }
   const st = d.hold.reduce((a, h) => a + Math.max(0, h.st), 0), lt = d.hold.reduce((a, h) => a + Math.max(0, h.lt), 0);
   return { fy: fy(d.today), realized: [...realized.values()].sort((a, b) => (a.fy < b.fy ? -1 : 1)), tax_if_sold_today: Math.max(0, lt - 125000) * 0.125 + st * 0.2, ltcg_exemption_left: 102350,
+    by_investor: [{ investor: null, tax: Math.max(0, lt - 125000) * 0.125 + st * 0.2, exemption_left: 102350, harvestable: Math.min(lt, 102350), lt, st }],
     unrealised: { st, lt }, harvestable_ltcg: Math.min(lt, 102350),
     harvest_candidates: d.hold.filter(h => h.lt > 0).slice(0, 4).map(h => ({ key: h.p.ins.key, label: h.p.ins.label, class: h.p.ins.cls, platform: h.p.ins.platform.label, lt_gain: h.lt })),
     loss_candidates: d.hold.filter(h => h.value < h.cost).map(h => ({ key: h.p.ins.key, label: h.p.ins.label, loss: h.value - h.cost })), turning_long_term: [] };
+}
+function sips(): Sips {
+  const months = Array.from({ length: 12 }, (_, i) => monthAdd(CUR, i - 12));
+  const rows: Sips["rows"] = INSTRUMENTS.filter(x => x.sip > 0).slice(0, 4).map((x, i) => {
+    const missed = i === 2 ? [months[4]] : [];
+    return { key: x.key, label: x.label, class: x.cls, platform: x.platform, status: i === 3 ? "stopped" : "active", first: `${START}-05`, last: `${months[11]}-05`, count: 12 - missed.length,
+      monthly_amount: x.sip, total: x.sip * (12 - missed.length), months_expected_12m: 12, months_hit_12m: 12 - missed.length, consistency_12m: (12 - missed.length) / 12, missed_months_12m: missed,
+      step_up: i === 0 ? 0.1 : 0, calendar_12m: months.map(m => ({ month: m, amount: missed.includes(m) ? 0 : x.sip })) };
+  });
+  const active = rows.filter(r => r.status === "active");
+  return { rows, active: active.length, monthly_commitment: active.reduce((s, r) => s + r.monthly_amount, 0), consistency_12m: 0.97 };
+}
+
+function benchmark(): Benchmark {
+  const rows = returns("class").rows.filter(r => ["Mutual Funds", "Stocks", "US Stocks", "Gold", "Crypto"].includes(r.label))
+    .map((r, i) => ({ class: r.label, value: r.value, xirr: r.xirr ?? null, benchmark_value: r.value * (1.04 - i * 0.05), benchmark_xirr: r.xirr != null ? r.xirr + 0.012 - i * 0.015 : null, since: "2024-01-05" }));
+  const value = rows.reduce((a, r) => a + r.value, 0);
+  return { available: true, name: "Nifty 50 index fund", as_of: db().today, rows,
+    total: { class: "All of these", value, xirr: 0.121, benchmark_value: value * 0.99, benchmark_xirr: 0.117, since: "2024-01-05" } };
 }
 function allocation(): Allocation {
   const n = networth();
@@ -746,25 +766,25 @@ function system(): System {
       { channel: "email", sender: "@example-bank.test", subject: "Your account statement is ready", reason: "no parser matched", sample: "Dear <name>,\nyour e-statement for XX9999 for the period 99-99-9999 to 99-99-9999 is attached.", count: 1, first: ago(180), last: ago(180) },
       { channel: "sms", sender: "EX-BANK", subject: "", reason: "no parser matched", sample: "Rs 9,999 debited from A/c XX9999 via NEWPAY to <name> ref 999999999999", count: 1, first: ago(1500), last: ago(1500) },
     ],
-    unparsed_count: 2,
+    unparsed_count: 2, unparsed_recent: 2,
     coverage: [
       { channel: "email", sender: "alerts@example-bank.test", messages: 812, produced: 790, not_understood: 1 },
       { channel: "sms", sender: "EX-BANK", messages: 1460, produced: 1441, not_understood: 1 },
       { channel: "email", sender: "statements@example-cc.test", messages: 48, produced: 48, not_understood: 0 },
     ],
     documents: [
-      { kind: "cas_mf", docs: 3, date_from: `${START}-01`, date_to: localIso(addDays(TODAY, -12)), n: d.trades.filter(t => t.origin === "cas").length },
-      { kind: "tradebook", docs: 2, date_from: `${monthAdd(START, 3)}-01`, date_to: localIso(addDays(TODAY, -30)), n: d.trades.filter(t => t.origin === "tradebook").length },
+      { kind: "cas_mf", docs: 3, date_from: `${START}-01`, date_to: localIso(addDays(TODAY, -12)), rows: d.trades.filter(t => t.origin === "cas").length },
+      { kind: "tradebook", docs: 2, date_from: `${monthAdd(START, 3)}-01`, date_to: localIso(addDays(TODAY, -30)), rows: d.trades.filter(t => t.origin === "tradebook").length },
     ],
     link_coverage: [{ kind: "card_settlement (card side)", eligible: 48, linked: 47 }, { kind: "own_transfer", eligible: 40, linked: 40 }, { kind: "funded investment", eligible: 42, linked: 38 }],
     kind_violations: [],
-    reconciliation: d.hold.filter(h => ["Mutual Funds", "Stocks", "Gold"].includes(h.p.ins.cls)).map((h, i) => ({ asset: h.p.ins.label, key: h.p.ins.key, source: h.p.ins.cls === "Mutual Funds" ? "CAMS CAS" : "CDSL demat",
-      asof: localIso(addDays(TODAY, -12)), source_units: h.units, ledger_units: i === 3 ? h.units * 0.97 : h.units, ok: i !== 3 })),
-    verify: { passed: 11, failed: 1, checks: [
-      { check: "folio units vs latest CAS", ok: true, detail: "6 of 6 folios match" },
-      { check: "demat vs depository CAS", ok: false, detail: "ACMEBANK: ledger 3% below statement" },
-      { check: "bank roll-forward vs statement closing", ok: true, detail: "2 accounts within ₹1" },
-      { check: "card billed vs statement", ok: true, detail: "2 cards match" },
+    reconciliation: d.hold.filter(h => ["Mutual Funds", "Stocks", "Gold"].includes(h.p.ins.cls)).map((h, i) => ({ instrument: h.p.ins.label, instrument_key: h.p.ins.key, platform: null, scope: h.p.ins.cls === "Mutual Funds" ? "registrar" : "depository",
+      as_of: localIso(addDays(TODAY, -12)), source_units: h.units, ledger_units: i === 3 ? h.units * 0.97 : h.units, ok: i !== 3 })),
+    verify: { passed: 71, failed: 1, checks: [
+      { name: "mf_units_vs_cas", description: "ledger vs registrar statement", kind: "consistency", pass: true, passed: 6, failed: 0, skipped: 0, failures: [] },
+      { name: "demat_vs_depository", description: "ledger vs depository statement", kind: "consistency", pass: false, passed: 7, failed: 1, skipped: 0, failures: [{ label: "ACMEBANK", as_of: localIso(addDays(TODAY, -12)), reason: "ledger 3% below statement" }] },
+      { name: "bank_statement_rollforward", description: "statement lines vs closing balances", kind: "consistency", pass: true, passed: 48, failed: 0, skipped: 0, failures: [] },
+      { name: "card_cycle_identity", description: "next due = due + spend - credits", kind: "independent", pass: true, passed: 10, failed: 0, skipped: 0, failures: [] },
     ] },
     months: d.months, feeds: version().feeds, latest_price_date: d.today, sms_cursor_reset: null,
     ledger: { first: d.ledger.at(-1)?.ts, last: d.ledger[0]?.ts, rows: d.ledger.length, version: VERSION },
@@ -984,6 +1004,8 @@ export const mockSource: DataSource = {
   holding: k => wait(holding(k)),
   allocation: () => wait(allocation()),
   tax: () => wait(tax()),
+  sips: () => wait(sips()),
+  benchmark: () => wait(benchmark()),
   recurring: () => wait(recurring()),
   accounts: (_s, closed) => wait(accounts(closed)),
   liabilities: () => wait(liabilities()),
@@ -1011,7 +1033,7 @@ export async function fixtures(): Promise<[string, unknown][]> {
     ["Tree", await s.tree("spending", { period: "this_month" })], ["Tree", await s.tree("spending", { period: "12m", levels: "rail,merchant" })], ["Tree", await s.tree("income", { period: "3m" })],
     ["TxnList", await s.txns({ kind: "spend" }, { limit: 20 })], ["TxnDetail", await s.txn(first.id)],
     ["Returns", await s.investments("class")], ["Returns", await s.investments("platform")], ["Returns", await s.investments("instrument")],
-    ["Holding", await s.holding(inst)], ["Allocation", await s.allocation()], ["Tax", await s.tax()], ["Recurring", await s.recurring()],
+    ["Holding", await s.holding(inst)], ["Allocation", await s.allocation()], ["Tax", await s.tax()], ["Benchmark", await s.benchmark()], ["Sips", await s.sips()], ["Recurring", await s.recurring()],
     ["Accounts", await s.accounts()], ["Liabilities", await s.liabilities()], ["Review", await s.review()], ["FireGoal", await s.fire()],
     ["Returns", await s.investments("platform", undefined, true)], ["Returns", await s.investments("instrument", undefined, true)], ["Accounts", await s.accounts(undefined, true)],
     ["NetworthTree", await s.networth(undefined, true)], ["SetupState", await s.setup()],

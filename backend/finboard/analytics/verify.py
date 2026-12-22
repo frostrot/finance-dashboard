@@ -178,8 +178,8 @@ def card_cycles(con):
         if not 25 <= days <= 35:
             out.append({"ok": None, "account": a["account_key"], "statement": b["statement_date"], "spacing_days": days})
             continue
-        f0 = store.account_flow(con, a["account_id"], a["statement_date"] + "T23:59:59")
-        f1 = store.account_flow(con, a["account_id"], b["statement_date"] + "T23:59:59")
+        f0 = store.statement_flow(con, a["account_id"], a["statement_date"])
+        f1 = store.statement_flow(con, a["account_id"], b["statement_date"])
         debit, credit = f0["debit_p"] - f1["debit_p"], f0["credit_p"] - f1["credit_p"]
         diff = b["total_due_p"] - (a["total_due_p"] + debit - credit)
         out.append({"ok": abs(diff) <= TOL_P, "account": a["account_key"], "statement": b["statement_date"],

@@ -453,10 +453,59 @@ def stock_plan_statement(con, sp, meta, fname, text=""):
     return {"releases": len(rows), "units": sp.get("units"), "as_of": sp["as_of"]}
 
 
+def _pdf_text(path, pws):
+    """A PDF's text, trying each candidate password; None when none opens it."""
+    import pdfplumber
+    from ..sources import inbox as src
+    for pw in pws or [""]:
+        try:
+            with pdfplumber.open(str(path), password=pw) as p:
+                return "\n".join(src.page_text(pg) for pg in p.pages)
+        except Exception:
+            continue
+    return None
+
+
+CARD_TERMS = 1          # raise when statement_terms learns to read more, so stored statements are read once again
+
+
+def refresh_card_terms(con, budget=8):
+    """Statements keep the terms their parser read on the day they arrived. After the parser learns more (CARD_TERMS),
+    each stored PDF is read once again and only terms it lacked are added: nothing already known is overwritten. A few
+    PDFs per run (newest first), so the sync never stalls. Returns {"card_terms": statements completed} or {}."""
+    from ..core import parsers
+    from ..sources import inbox as src
+    from .pipeline import get_state, set_state, transaction
+    done = json.loads(get_state(con, "card_terms", "{}"))
+    seen = set(done["docs"]) if done.get("version") == CARD_TERMS else set()
+    todo = [r for r in con.execute("""SELECT id, file_name, received, payload FROM document WHERE kind='card_statement'
+                                      ORDER BY date_to DESC""").fetchall() if r["id"] not in seen]
+    if not todo:
+        return {}
+    pws, added = src._passwords(), 0
+    for r in todo[:budget]:
+        f, new = src.DONE / (r["file_name"] or "?"), {}
+        text = _pdf_text(f, pws) if f.is_file() else None
+        if text:
+            received = dt.datetime.fromisoformat(r["received"]) if r["received"] else dt.datetime.now()
+            new = parsers.statement_terms(text, received)
+        p = json.loads(r["payload"])
+        old = p.get("terms") or {}
+        fresh = {k: v for k, v in new.items() if old.get(k) is None}
+        seen.add(r["id"])
+        with transaction(con):
+            if fresh:
+                p["terms"] = {**old, **fresh}
+                con.execute("UPDATE document SET payload=? WHERE id=?", (json.dumps(p, sort_keys=True, default=str), r["id"]))
+                documents.expand(con, r["id"])
+                added += 1
+            set_state(con, "card_terms", json.dumps({"version": CARD_TERMS, "docs": sorted(seen)}))
+    return {"card_terms": added} if added else {}
+
+
 def run(con):
     """Watch-folder intake, tradebook CSVs, then PDFs (CAS first, then statements, then single-AMC statements)."""
     import logging
-    import pdfplumber
     from ..sources import inbox as src, intake
     from .pipeline import transaction
     for p in (src.INBOX, src.DONE, src.FAILED):
@@ -495,14 +544,7 @@ def run(con):
             if data is not None:
                 res = cas(con, data if isinstance(data, dict) else data.model_dump(), f.name, meta)
             else:
-                text = None
-                for pw in pws or [""]:
-                    try:
-                        with pdfplumber.open(str(f), password=pw) as p:
-                            text = "\n".join(src.page_text(pg) for pg in p.pages)
-                        break
-                    except Exception:
-                        continue
+                text = _pdf_text(f, pws)
                 if text:
                     try:
                         res = statement(con, text, meta, f.name)
@@ -518,4 +560,5 @@ def run(con):
         pdf = mf.name[:-len(".meta.json")]
         if not (src.INBOX / pdf).exists():
             shutil.move(str(mf), (src.DONE if (src.DONE / pdf).exists() else src.FAILED) / mf.name)
+    stats.update(refresh_card_terms(con))
     return stats

@@ -69,7 +69,7 @@ export default function Goal() {
         actions={<Segmented label="Money" value={money} onChange={setMoney} options={[{ value: "today", label: "Today’s ₹" }, { value: "future", label: "Future ₹" }]} />}>
         <ChartCard title={money === "today" ? "In today’s money" : "In future rupees (after inflation)"} note="Hover to read any year."
           legend={<div className="legend"><span className="lg"><i style={{ background: "var(--accent)" }} />Projected investments</span><span className="lg"><i className="line" style={{ background: "var(--ink)" }} />Target corpus</span>{fiYear && <span className="lg"><i className="line" style={{ background: "var(--up)" }} />Financially independent</span>}</div>}
-          chart={<ProjectionChart points={points} fiYear={fiYear} unitLabel={money === "today" ? "today’s ₹" : "future ₹"} />}
+          chart={<ProjectionChart points={points} fiYear={fiYear} fiAt={g.years_to_fi != null && points.length ? points[0].year + g.years_to_fi : null} unitLabel={money === "today" ? "today’s ₹" : "future ₹"} />}
           table={<Table rows={points} label="Projection" rowKey={r => String(r.year)} cols={[
             { key: "year", label: "Year", render: r => String(r.year) },
             { key: "corpus", label: "Projected", num: true, render: r => inr(r.corpus) },
