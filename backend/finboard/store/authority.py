@@ -20,15 +20,17 @@ ORDER = {"exchange": 0, "tradebook": 1, "cas_mf": 2}
 
 
 def save(con, doc_key, kind, rows, date_from=None, date_to=None, assets=(), platform=None, meta=None, file_name=None, investor=None,
-         holdings=None):
+         holdings=None, extra=None):
     """rows: [{asset, cls, date, side: buy|sell, units, price, amount?, trade_id?, platform?, estimated?, note?}] with
     instruments resolved. investor: whose statement (None = the user); it is authoritative only for that person's trades
     (core/investors.py). holdings: {as_of, rows: [{asset, cls, units}]}, the balance the statement states on its platform
-    (applied by invest.confirmed_balances)."""
+    (applied by invest.confirmed_balances). extra: further payload keys, e.g. a platform statement's `deposits`
+    (cash.deposit_notices) and `purchases` without share counts (invest.depository)."""
     from .documents import save as save_doc
-    if not rows and not assets and not holdings:
+    if not rows and not assets and not holdings and not any((extra or {}).values()):
         return None
-    dates = [r["date"] for r in rows] + ([holdings["as_of"]] if holdings else [])
+    dates = [r["date"] for r in rows] + ([holdings["as_of"]] if holdings else []) + \
+        [x["date"] for v in (extra or {}).values() if isinstance(v, list) for x in v if isinstance(x, dict) and x.get("date")]
     lo = date_from or min(dates)
     hi = date_to or max(dates)
     allassets = sorted(set(assets) | {r["asset"] for r in rows})
@@ -37,6 +39,7 @@ def save(con, doc_key, kind, rows, date_from=None, date_to=None, assets=(), plat
         payload["holdings"] = holdings
     if investor:
         payload["investor"] = investor
+    payload.update({k: v for k, v in (extra or {}).items() if v})     # facts beside the trades (deposits, unit-less buys)
     return save_doc(con, kind, doc_key, payload, lo, hi, platform=platform, meta=meta, file_name=file_name)
 
 
