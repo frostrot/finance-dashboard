@@ -664,7 +664,8 @@ def test_sip_instalments_recorded_as_buys(monkeypatch):
              [t(months_ago(i, 5).isoformat(), "Buy", 1_000_000 - 37) for i in (3, 2, 1)] + \
              [t(months_ago(1, 9).isoformat(), "Buy", 5_000_000)]
     monkeypatch.setattr(portfolio, "load_trades", lambda con: trades)
-    row = investments.sips(None, today=TODAY)["rows"][0]
+    # judged 20 days after the last instalment (always inside the active window, whatever day the suite runs)
+    row = investments.sips(None, today=months_ago(1, 5) + dt.timedelta(days=20))["rows"][0]
     assert row["status"] == "active" and row["last"] == months_ago(1, 5).isoformat() and row["count"] == 6
 
 

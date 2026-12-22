@@ -88,10 +88,19 @@ def _day(ts):
 
 
 # ---------------------------------------------------------------- 1. alerts
+_LINK = re.compile(r"\S+\.\S+/\S*")          # a link (a resend carries a fresh tracking token)
+
+
+def _same_text(a, b):
+    return bool(a) and _LINK.sub("", a).strip() == _LINK.sub("", b or "").strip()
+
+
+_RUNNING = re.compile(r"(?:Avl|Avail(?:able)?)\.?\s*(?:Lmt|Limit|Bal(?:ance)?|Credit)\b.{0,12}?[\d,]+\.\d\d", re.I)
 def alerts(con):
-    facts = con.execute("""SELECT f.* FROM txn_fact f JOIN raw_message r ON r.id = f.raw_message_id WHERE f.source IN ('sms','email')
+    facts = con.execute("""SELECT f.*, r.body raw_body FROM txn_fact f JOIN raw_message r ON r.id = f.raw_message_id WHERE f.source IN ('sms','email')
                            ORDER BY r.received, COALESCE(f.ref, ''), r.ref, f.id""").fetchall()     # received order (C12)
     by_ref, by_amt = {}, {}                        # (account, ref, direction) / (account, direction, amount) -> rows
+    cards = {r[0] for r in con.execute("SELECT id FROM account WHERE type='card'")}
     stats = {"alerts": 0, "duplicates": 0}
     for f in facts:
         same = by_amt.get((f["account_id"], f["direction"], f["amount_p"]), [])
@@ -109,6 +118,10 @@ def alerts(con):
                     # other channel: within 3 min; or up to 3 h when both print the same balance afterwards (an SMS stamped
                     # on arrival vs an email stamped on sending). Two real payments of one amount leave different balances.
                     close = gap <= 181 or (gap <= 3 * 3600 and bal is not None and r["bal"] == bal)
+                    # a card's "payment received" notice by mail and by text carries no balance and is sent minutes
+                    # apart: same card, credit, same day, within 3 h is one payment (two real payments get two of each)
+                    close = close or (f["account_id"] in cards and f["direction"] == "credit" and gap <= 3 * 3600
+                                      and _day(r["ts"]) == _day(f["ts"]))
                     sameday = _day(r["ts"]) == _day(f["ts"]) and (r["ts"].endswith("T00:00:00") or f["ts"].endswith("T00:00:00"))
                 else:
                     # same channel, the exact time the bank printed: a bank may send two texts for one debit (one naming
@@ -116,6 +129,9 @@ def alerts(con):
                     # same one. Identical texts are NOT evidence: batch debits (two SIPs of one amount through one
                     # clearing house) arrive as word-for-word identical texts stamped to the same second.
                     close = r["ts"] == f["ts"] and ((r["bal"] is None) != (bal is None) or (bal is not None and r["bal"] == bal))
+                    # the same text again, minutes later, quoting a running figure (available limit or balance): a resend.
+                    # Two real charges move that figure, so their texts differ.
+                    close = close or (gap <= 1800 and _same_text(r["body"], f["raw_body"]) and bool(_RUNNING.search(f["raw_body"] or "")))
                     sameday = False
                 if close or sameday:
                     fits.append((f["source"] in r["chans"], gap, len(fits), r))
@@ -141,7 +157,7 @@ def alerts(con):
         tid = _add_txn(con, f, "alert")
         row = {"id": tid, "direction": f["direction"], "amount_p": f["amount_p"], "ref": f["ref"], "source": f["source"],
                "ts": f["ts"], "merchant_raw": f["merchant_raw"], "description": f["description"], "raw": f["raw_message_id"],
-               "bal": f["balance_after_p"], "chans": {f["source"]}}
+               "bal": f["balance_after_p"], "chans": {f["source"]}, "body": f["raw_body"]}
         by_amt.setdefault((f["account_id"], f["direction"], f["amount_p"]), []).append(row)
         if f["ref"]:
             by_ref.setdefault((f["account_id"], f["ref"], f["direction"]), row)

@@ -342,3 +342,61 @@ def test_rounded_contract_note_confirms_the_exact_confirmation(con, names):
     pipeline.resolve(con)
     rows = con.execute("SELECT instrument, units, amount_p FROM v_trades ORDER BY instrument").fetchall()
     assert [tuple(r) for r in rows] == [("ABCD", 12.801654, 10241323), ("EFGH", 12.80165, 10241320)]
+
+
+def test_idfc_card_statement_2025_layout_with_wrapped_descriptions():
+    """IDFC's 2025+ card statement: '19 Jul 26 <details> 2,000.00 DR', with long UPI details wrapped around the dated
+    line. Lines sum to the statement's own summary (purchases 2,635.00, payments 1,000.00)."""
+    from finboard.sources import statements
+    text = "\n".join([
+        "Credit Card Statement", "(FIRST Power+ XX1234)", "Purchases + r2,635.00", "Payments & Refunds - r1,000.00",
+        "YOUR TRANSACTIONS", "Card Number: XXXX 1234", "Purchases, EMIs & Other Debits",
+        "UPICC/DR/600000000001/EXAMPLE",
+        "19 Jul 26 Convert 2,000.00 DR",
+        "/BANK/example/Paid via APP",
+        "19 Jul 26 Example Fuel Station 505.00 DR",
+        "UPICC/DR/600000000002/SHOP",
+        "20 Jul 26 RL/example/Pay to Shop 130.00 DR",
+        "Payments & Other Credits",
+        "BillDesk BBPS CC",
+        "04 Aug 26 1,000.00 CR",
+        "Payment/DP0000000000000000",
+        "Credit Card Statement",
+    ])
+    rows = statements.card_statement("IDFC First", text, "statement.pdf")
+    assert [(r["ts"][:10], r["amount"], r["direction"]) for r in rows] == [
+        ("2026-07-19", 2000.0, "debit"), ("2026-07-19", 505.0, "debit"), ("2026-07-20", 130.0, "debit"),
+        ("2026-08-04", 1000.0, "credit")]
+    assert rows[0]["account"] == "IDFC First CC xx1234"
+    assert rows[0]["core"].startswith("UPICC/DR/600000000001/EXAMPLE") and "Paid via APP" in rows[0]["core"]
+    assert rows[1]["core"] == "Example Fuel Station"
+    assert rows[3]["merchant"] == "Card payment"
+
+
+def test_card_summary_row_is_read_by_column_not_from_a_worked_example():
+    """The bill is the summary table's value under 'Total Payment Due'; the terms' worked example ('Total Amount Due
+    8159.89') is not. Columns come in any order, including a statement period whose end is the statement date."""
+    import datetime as dt
+    from finboard.core import parsers
+    text = "\n".join([
+        "PAYMENT SUMMARY",
+        "Total Payment Due Minimum Payment Due Statement Period Payment Due Date Statement Generation Date",
+        "15,576.37 Dr 779.00 Dr 12/04/2023 - 10/05/2023 30/05/2023 10/05/2023",
+        "Card Number XXXX1234",
+        "Illustration: Total Amount Due 8159.89 Minimum Amount Due 1509.89",
+    ])
+    r = parsers.card_statement("Example Bank", "credit card statement", text, dt.datetime(2023, 5, 11))[0]
+    assert (r["amount"], r["min_due"], r["due_date"], r["statement_date"]) == (15576.37, 779.0, "2023-05-30", "2023-05-10")
+    text = "\n".join(["Total Amount Due Minimum Amount Due Payment Due Date Statement Period",
+                      "r7,498.57 DR r150.00 DR 03/Sep/2026 20/Jul/2026 - 19/Aug/2026"])
+    r = parsers.card_statement("Example Bank", "credit card statement", text, dt.datetime(2026, 8, 20))[0]
+    assert (r["amount"], r["min_due"], r["due_date"], r["statement_date"]) == (7498.57, 150.0, "2026-09-03", "2026-08-19")
+
+
+def test_card_statement_line_with_a_labelled_reward_tag():
+    """ICICI prefixes some lines with a reward tag: '21% ' or 'Dining-21% ' before the date."""
+    text = "\n".join(["21% 09/01/2026 10000000001 EXAMPLE CINEMA MUMBAI IN 9 451.54",
+                      "Dining-21% 10/01/2026 10000000002 Principal Amount Amortization - 0 10,907.54",
+                      "10/01/2026 10000000003 EXAMPLE STORE IN 21 `1,090.00"])
+    rows = statements.card_statement("ICICI", text, "4111XXXXXXXX1234_1_Retail.pdf")
+    assert [r["amount"] for r in rows] == [451.54, 10907.54, 1090.0]
