@@ -69,7 +69,7 @@ export function SinceYesterday() {
         <MoverCard title="Top losers" rows={d.losers} empty="No holding fell on price." />
       </div>
       <Card title="By asset class" note="The same story per class. Hover a column heading for what it means." style={{ marginTop: 16 }}>
-        <Table<MoveClass> rows={d.classes.filter(c => Math.abs(c.change) >= 1 || Math.abs(c.unexplained) >= 1)} label="Moves by asset class" rowKey={c => c.class}
+        <div className="table-wrap"><Table<MoveClass> rows={d.classes.filter(c => Math.abs(c.change) >= 1 || Math.abs(c.unexplained) >= 1)} label="Moves by asset class" rowKey={c => c.class}
           empty="No class moved."
           cols={[{ key: "class", label: "Class", render: c => <><i style={{ display: "inline-block", width: 8, height: 8, borderRadius: 2, marginRight: 6, background: classColor(c.class) }} /> {c.class}</> },
             { key: "change", label: <Hint text="How much this class's value changed since yesterday, all causes together.">Change</Hint>, num: true, render: c => <b className={tone(c.change)}>{signed(c.change)}</b> },
@@ -77,7 +77,7 @@ export function SinceYesterday() {
             { key: "new_trades", label: <Hint text="Money you put in (or took out) since yesterday: it came from your bank, so it is not a gain.">Money in</Hint>, num: true, render: c => signed(c.new_trades) },
             { key: "interest", label: <Hint text="EPF/NPS/PPF interest or a new statement value.">Interest</Hint>, num: true, render: c => signed(c.interest) },
             { key: "back_dated", label: <Hint text="Older trades imported, corrected or removed since yesterday.">Data corrections</Hint>, num: true, render: c => signed(c.back_dated) },
-            { key: "unexplained", label: <Hint text="What the other columns don't account for. Should be close to ₹0.">Unexplained</Hint>, num: true, render: c => signed(c.unexplained) }]} />
+            { key: "unexplained", label: <Hint text="What the other columns don't account for. Should be close to ₹0.">Unexplained</Hint>, num: true, render: c => signed(c.unexplained) }]} /></div>
       </Card>
     </Section>
   );
@@ -123,5 +123,5 @@ const tone = (v: number) => (v > 0 ? "up" : v < 0 ? "down" : "");
 const fmtUnits = (u: number) => (Math.abs(u) >= 100 ? u.toLocaleString("en-IN", { maximumFractionDigits: 0 }) : String(+u.toFixed(3)));
 const signedPctOf = (r: MoveRow) => {
   const p = r.price_now! / r.price_then! - 1;
-  return `${p >= 0 ? "+" : ""}${(p * 100).toFixed(2)}%`;
+  return `${p >= 0 ? "+" : "−"}${Math.abs(p * 100).toFixed(2)}%`;
 };

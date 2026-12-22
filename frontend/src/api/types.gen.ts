@@ -77,6 +77,23 @@ export interface Attention {
   link: Record<string, unknown>;
 }
 
+export interface Benchmark {
+  available: boolean;
+  name?: string | null;
+  as_of?: string | null;
+  rows?: BenchmarkRow[];
+  total?: BenchmarkRow | null;
+}
+
+export interface BenchmarkRow {
+  class: string;
+  value: number;
+  xirr: number | null;
+  benchmark_value: number | null;
+  benchmark_xirr: number | null;
+  since: string;
+}
+
 export interface Card {
   account_id: number;
   account_key: string | null;
@@ -146,6 +163,14 @@ export interface Contributions {
   materialized: boolean;
   rows: ContributionRow[];
   total: Record<string, number>;
+}
+
+export interface DocumentRow {
+  kind: string;
+  date_from: string | null;
+  date_to: string | null;
+  docs: number;
+  rows: number;
 }
 
 export interface Error {
@@ -532,6 +557,17 @@ export interface Realized {
   term: "long" | "short";
 }
 
+export interface Reconciled {
+  instrument_key: string;
+  instrument: string;
+  platform: string | null;
+  scope: string;
+  as_of: string;
+  source_units: number;
+  ledger_units: number;
+  ok: boolean;
+}
+
 export interface Recurring {
   streams: Stream[];
   summary: Record<string, unknown>;
@@ -755,12 +791,13 @@ export interface System {
   unparsed: Record<string, unknown>[];
   unparsed_formats: UnparsedFormat[];
   unparsed_count: number;
+  unparsed_recent: number;
   coverage: Record<string, unknown>[];
-  documents: Record<string, unknown>[];
+  documents: DocumentRow[];
   link_coverage: Record<string, unknown>[];
   kind_violations: Record<string, unknown>[];
-  reconciliation: Record<string, unknown>[];
-  verify: Record<string, unknown> | null;
+  reconciliation: Reconciled[];
+  verify: Verify | null;
   months: MonthStatus[];
   feeds: Record<string, Feed>;
   latest_price_date: string | null;
@@ -773,12 +810,22 @@ export interface Tax {
   fy: string;
   realized: Record<string, unknown>[];
   tax_if_sold_today: number;
+  by_investor: TaxInvestor[];
   ltcg_exemption_left: number;
   unrealised: Record<string, number>;
   harvestable_ltcg: number;
   harvest_candidates: Record<string, unknown>[];
   loss_candidates: Record<string, unknown>[];
   turning_long_term: Record<string, unknown>[];
+}
+
+export interface TaxInvestor {
+  investor: string | null;
+  tax: number;
+  exemption_left: number;
+  harvestable: number;
+  lt: number;
+  st: number;
 }
 
 export interface Taxonomy {
@@ -925,6 +972,23 @@ export interface Upcoming {
   direction: string;
   type: string;
   stream: string;
+}
+
+export interface Verify {
+  checks: VerifyCheck[];
+  passed: number;
+  failed: number;
+}
+
+export interface VerifyCheck {
+  name: string;
+  description: string;
+  kind: string;
+  pass: boolean;
+  passed: number;
+  failed: number;
+  skipped: number;
+  failures: Record<string, unknown>[];
 }
 
 export interface Version {

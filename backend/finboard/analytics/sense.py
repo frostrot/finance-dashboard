@@ -5,6 +5,7 @@ All thresholds are relative to the user's own history or to plain impossibilitie
 particular person, bank or amount. Rows are frame.load rows (kinds already adjusted: own transfers are 'transfer').
 """
 import datetime as dt
+import re
 import statistics
 
 UNNAMED = ("Other", "Wallets & UPI apps", "Paid to people", "Uncategorised")      # spend that names no merchant
@@ -16,6 +17,14 @@ def _inr(v):
     a = abs(v)
     s = f"₹{a / 1e7:.2f} Cr" if a >= 1e7 else f"₹{a / 1e5:.2f}L" if a >= 1e5 else f"₹{a / 1e3:.1f}k" if a >= 1e3 else f"₹{a:.0f}"
     return ("−" if v < 0 else "") + s
+
+
+def rupees(v):
+    """Whole rupees with Indian digit groups: −₹1,85,982."""
+    s = str(round(abs(v)))
+    head, tail = s[:-3], s[-3:]
+    head = re.sub(r"(?<=\d)(?=(?:\d\d)+$)", ",", head)
+    return ("−" if round(v) < 0 else "") + "₹" + (f"{head},{tail}" if head else tail)
 
 
 def _nameless(t):
@@ -103,12 +112,15 @@ def checks(rows, series, accts=(), today=None):
                                 "under- or over-counted (a missing account, or transfers counted as income or spend)",
                         "link": {"page": "cashflow"}})
 
-    # 7. likely duplicates: same account, amount and direction within ~an hour (60 days)
+    # 7. likely duplicates: same account, amount and direction within ~an hour (60 days). Several instalments of one size
+    # (SIPs), card bills and own transfers repeat by design, and two rows with different balances after them both happened
     seen, dupes = {}, []
-    for t in sorted((t for t in rows if t["ts"][:10] >= since60 and t["amount"] >= 5000), key=lambda t: t["ts"]):
+    for t in sorted((t for t in rows if t["ts"][:10] >= since60 and t["amount"] >= 5000 and t["kind"] in ("spend", "income")
+                     and not t.get("linked_trade_id")), key=lambda t: t["ts"]):
         k = (t["account_key"], t["direction"], t["amount"])
         prev = seen.get(k)
-        if prev and (dt.datetime.fromisoformat(t["ts"]) - dt.datetime.fromisoformat(prev["ts"])).total_seconds() <= 3600:
+        both = prev and None not in (prev.get("balance_after_p"), t.get("balance_after_p"))
+        if prev and not (both and prev["balance_after_p"] != t["balance_after_p"]) and (dt.datetime.fromisoformat(t["ts"]) - dt.datetime.fromisoformat(prev["ts"])).total_seconds() <= 3600:
             dupes.append(t)
         seen[k] = t
     if dupes:

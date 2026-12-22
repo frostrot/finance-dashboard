@@ -81,7 +81,12 @@ content hash. Messages use Message-ID or the Messages guid. Rules applied everyw
 `analytics/` reads the views only (through `analytics/store.py`) and owns valuation and statistics: FIFO lots, XIRR,
 tax estimates, the net-worth series, recurring payments, goals and the `verify` checks. Money stays in integer paise
 until the API boundary. `api/server.py` serves the JSON API ([API.md](API.md)) and the UI bundle, on 127.0.0.1 only
-(Host header checked, no CORS).
+(Host header checked, no CORS). One request computes at a time (SQLite reads from many threads stall each other) and each
+opens and closes its own connection; an answer is reused until the database, the config or the day changes.
+
+`analytics/benchmark.py` replays the same purchases and sales into one index fund, whose NAVs the `live` job keeps in
+`fx` as `BENCH:<AMFI code>`. Stored card statements are read again, a few per tick, when the parser learns new terms
+(`store/inbox.refresh_card_terms`): only missing terms are filled.
 
 ## Adding a data source
 1. A message format: add a parser in `core/parsers/` that returns records with a `kind`, plus a synthetic test.

@@ -212,13 +212,23 @@ _OTP = re.compile(r"\bOTP\b|one time password|verification code", re.I)
 _SMS_MONEY = re.compile(r"(?:INR|Rs\.?|₹)\s?[\d,]+", re.I)
 
 
+# money words with no movement in your accounts: loyalty points and app credits that expire, a utility's bill notice, a
+# TDS summary, an offer to raise a limit
+_NOT_A_MOVEMENT = re.compile(r"\bbalance expires\b|\b(?:reward|loyalty|happy) (?:coins?|points?)\b|\bbill dated\b.{0,200}\b(?:due|payable)\b|"
+                             r"\bTDS by Employer\b|\blimit can be (?:increased|enhanced)\b|\bstill NOT received your\b", re.I | re.S)
+
+
 def worth_reviewing(channel, sender, subject, body):
-    """Is a message no parser understood worth a human look (the unparsed queue)?"""
-    from ..core import parsers
-    if _OTP.search(body[:3000]):
+    """Is a message no parser understood worth a human look (the unparsed queue)? Only one that states an amount and could
+    be a movement in an account of yours: a mail with no amount at all, or an offer naming no account, never is."""
+    from ..core import mailclass, parsers
+    if _OTP.search(body[:3000]) or _NOT_A_MOVEMENT.search(body[:3000]):
         return False
     if channel == "sms":
         return bool(_SMS_MONEY.search(body)) and not parsers.SMS_NOISE.search(body) and "NACH" not in body
+    s = mailclass.signals(sender, subject, body)
+    if not s["amount"] or (s["promo"] and not s["identifier"]):
+        return False
     from ..sources.gmail import is_transactional
     return is_transactional(sender, subject or "") and not ("cdslindia" in sender and "demat" in (subject or "").lower())
 def _stored_ref(ref, body):

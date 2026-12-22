@@ -386,6 +386,42 @@ def build(con):
 
 
 # ---------------------------------------------------------------- categories, merchants, rails
+# a bank debit that converts rupees at a stated rate: "USD1000.0@94.10", "EUR 250.00 @ 101.2"
+FX_CONVERSION = re.compile(r"\b(USD|EUR|GBP|SGD|AED|AUD|CAD|CHF|JPY|HKD)\s?([\d,]+(?:\.\d+)?)\s?@\s?\d", re.I)
+FX_LEAD_DAYS, FX_TOL = 30, 0.025      # money is sent before the overseas order; fees and the day's rate move the sum
+
+
+def fx_conversions(con):
+    """{txn id: (row, currency)}: outward remittances from a bank account."""
+    out = {}
+    for r in con.execute("""SELECT t.id, t.account_id, t.date, t.amount_p, t.merchant_raw, t.description FROM txn t JOIN account a ON a.id=t.account_id
+                            WHERE a.type IN ('bank','wallet') AND t.direction='debit' ORDER BY t.date, t.id"""):
+        m = FX_CONVERSION.search(f"{r['description'] or ''} {r['merchant_raw'] or ''}")
+        if m:
+            out[r["id"]] = (r, m.group(1).upper())
+    return out
+
+
+def fx_funding(con):
+    """{txn id: trade id}: remittances that paid for an overseas share purchase. Banks cap or split a remittance, so the
+    ones an account sends on one day are taken together, and their sum must match a US-stock buy made up to
+    FX_LEAD_DAYS later. Each trade is funded once. A remittance matching no purchase (fees abroad, family) stays spending."""
+    days = {}
+    for r, cur in fx_conversions(con).values():
+        days.setdefault((r["date"], r["account_id"], cur), []).append(r)
+    buys = con.execute("""SELECT t.id, t.date, t.amount_p FROM trade t JOIN instrument i ON i.id=t.instrument_id
+                          WHERE i.asset_class='US Stocks' AND t.type IN ('Buy','SIP') ORDER BY t.date, t.id""").fetchall()
+    out, used = {}, set()
+    for (day, _, _), rows in sorted(days.items(), key=lambda x: x[0]):
+        total = sum(r["amount_p"] for r in rows)
+        hit = next((b["id"] for b in buys if b["id"] not in used and -1 <= (D(b["date"]) - D(day)).days <= FX_LEAD_DAYS
+                    and abs(b["amount_p"] - total) <= FX_TOL * total), None)
+        if hit:
+            used.add(hit)
+            out.update({r["id"]: hit for r in rows})
+    return out
+
+
 def inv_match(con, t):
     """A bank debit/credit equal (+-1%) to a recorded purchase/sale within a week is investment cash flow."""
     if t["amount_p"] < 500000:
@@ -403,25 +439,33 @@ def classify(con):
     extra = [(r["kind"], r.get("category"), r["pattern"]) for r in c.get("category_rules", [])]
     selfp = c.get("self_patterns", [])
     acct_type = {r[0]: r[1] for r in con.execute("SELECT id, type FROM account")}
+    label = {}
+
+    def names(mid):
+        if mid is not None and mid not in label:
+            label[mid] = con.execute("SELECT name FROM merchant WHERE id=?", (mid,)).fetchone()[0]
+        return label.get(mid)
     rows = con.execute("SELECT id, account_id, ts, direction, amount_p, merchant_raw, description, origin FROM txn ORDER BY id").fetchall()
     mkind = {}
+    abroad, funded = fx_conversions(con), fx_funding(con)
     for r in rows:
         core = parsers.trim_core(r["description"] or "")
         atype = acct_type.get(r["account_id"])
-        try:
-            k, cat = parsers.categorize(r["direction"], r["merchant_raw"], core, extra, selfp, account_type=atype)
-        except TypeError:                          # parsers without the account_type keyword
-            k, cat = parsers.categorize(r["direction"], r["merchant_raw"], core, extra, selfp)
+        raw = f"Foreign remittance {abroad[r['id']][1]}" if r["id"] in abroad else r["merchant_raw"]
+        vpa = E.vpa_of(r["description"])
+        mid = E.merchant(con, raw or (vpa or ""), None if r["id"] in abroad else vpa)
+        # a rule written from the dashboard names the merchant as shown there, not as the bank spelled it
+        k, cat = parsers.categorize(r["direction"], r["merchant_raw"], core, extra, selfp, account_type=atype, label=names(mid))
         if r["origin"] == "nach_fill":
             k, cat = "investment", "Investments"
         if atype == "card" and r["direction"] == "credit" and k in ("income", "redemption", "transfer"):
             k, cat = "refund", "Refunds"           # a card never receives income: a refund or an EMI conversion
         if atype == "card" and r["direction"] == "debit" and k not in ("spend", "investment"):
             k, cat = "spend", ("Other" if k != "transfer" else "Wallets & UPI apps")   # C25: a card debit is spending
-        if k in ("income", "spend", "transfer") and inv_match(con, r):
+        if r["id"] in funded:
+            k, cat = "investment", "Investments"
+        elif k in ("income", "spend", "transfer") and inv_match(con, r):
             k, cat = ("redemption", "Investment redemptions") if r["direction"] == "credit" else ("investment", "Investments")
-        vpa = E.vpa_of(r["description"])
-        mid = E.merchant(con, r["merchant_raw"] or (vpa or ""), vpa)
         con.execute("UPDATE txn SET kind=?, category_id=?, merchant_id=?, rail=?, counterparty=? WHERE id=?",
                     (k, E.category(con, cat, k), mid, E.rail(acct_type.get(r["account_id"]), r["description"], r["merchant_raw"]), vpa, r["id"]))
         if mid:

@@ -26,7 +26,7 @@ def _included(row, include_family):
 
 def accounts(con, today=None, settings=None, include_family=False):
     """Bank/wallet: latest balance anchor rolled forward with every ledger row since; `anchor.error` is how far the
-    roll-forward missed the next anchor (alerts don't report every debit).
+    roll-forward missed the latest anchor, counted from the one before (alerts don't report every debit).
     Card: latest statement cycle. outstanding = total due + spend since the statement - every card-side credit since
     (payments, refunds, reversals). Credits settle the bill first (as issuers apply them), so billed = total due - credits
     since the statement; when the card has restated what is still due on the bill (cycle.revised_due_p: "Remaining
@@ -41,18 +41,19 @@ def accounts(con, today=None, settings=None, include_family=False):
         flow = store.account_flow(con, b["account_id"], b["as_of"])
         last = max(b["as_of"], flow["last"] or b["as_of"])
         hist = store.balance_history(con, b["account_id"])
-        errs = []
-        for a, c in zip(hist, hist[1:]):
-            if (D(c["ts"][:10]) - D(a["ts"][:10])).days < 20:
-                continue
+        err = None
+        # only the last stretch says anything about today's balance; a statement is measured from the one before it,
+        # because an alert between them may quote the available balance (less a hold), not the ledger's
+        prev = [h for h in hist[:-1] if h["kind"] != "alert"] if b["kind"] != "alert" else hist[:-1]
+        for a, c in zip(prev[-1:], hist[-1:]):
             between = store.account_flow(con, b["account_id"], a["ts"])["net_p"] - store.account_flow(con, b["account_id"], c["ts"])["net_p"]
-            errs.append(abs(a["balance_p"] + between - c["balance_p"]) / 100)
+            err = abs(a["balance_p"] + between - c["balance_p"]) / 100
         days = (today - D(last[:10])).days
         out.append({"account_id": b["account_id"], "account_key": b["account_key"], "account": b["account"],
                     "account_type": "bank", "owner": b["owner"], "balance": (b["balance_p"] + flow["net_p"]) / 100,
                     "as_of": last, "ts": last, "days_since_update": days, "stale": days > BANK_STALE_DAYS,
                     "anchor": {"ts": b["as_of"], "balance": b["balance"], "kind": b["kind"], "txns_since": flow["n"],
-                               "error": errs[-1] if errs else None}})
+                               "error": err}})
     latest, limit = {}, {}
     for c in store.card_cycles(con):
         if c["statement_date"] or c.get("start_date"):
@@ -68,7 +69,7 @@ def accounts(con, today=None, settings=None, include_family=False):
         if _closed({**meta, **(cyc or {})}, settings) or not _included(meta, include_family):
             continue
         since = (cyc["statement_date"] or cyc["start_date"]) if cyc else (today - dt.timedelta(days=30)).isoformat()
-        f = store.account_flow(con, aid, since + "T23:59:59")
+        f = store.statement_flow(con, aid, since)
         due_p = (cyc["total_due_p"] or 0) if cyc else 0
         paid_p = cyc["paid_p"] if cyc else f["payments_p"]
         outstanding_p = max(0, due_p + f["debit_p"] - f["credit_p"])

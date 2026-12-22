@@ -284,7 +284,8 @@ one-day jump).
    DriveWealth trade confirmation gives 2.527535 units; its cash ledger (account statement) is read and checks the buy.
 2. QCOM: save the E*TRADE 2025 orders page. Dividends are untracked; they may sit in a separate brokerage
    account, whose statement would need its own parser.
-3. GROWW 1600 shares (pre-IPO) and OYO 3979 shares (unlisted): origin and cost are unknown. Ask the user.
+3. ~~GROWW and OYO (bought unlisted): origin and cost are unknown.~~ Resolved: the deal statements are read, with
+   their real purchase dates and costs.
 4. ~~Mother's Kotak Gold Silver FoF: one SIP instalment has no mail.~~ Resolved 2026-12-09: her Groww order
    history (mailed as XLSX) has every instalment; there was no November one. The CAS check passes.
 5. ~~Nippon Small Cap: demat 859.6 vs trades 1078.7.~~ Resolved 2026-12-09: no missing trade. The 2026-02-27 SIP

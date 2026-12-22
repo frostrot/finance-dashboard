@@ -17,7 +17,7 @@ import re
 LEDGER_COLS = ("id", "uid", "ts", "date", "month", "account_id", "account_key", "account", "account_type", "owner",
                "included", "institution", "direction", "amount_p", "currency", "amount_orig", "kind", "category_id",
                "category", "category_group_id", "category_group", "essential", "merchant_id", "merchant_key", "merchant",
-               "merchant_kind", "rail", "origin", "internal", "link_kind", "linked_txn_id", "linked_trade_id", "refunded_p")
+               "merchant_kind", "rail", "origin", "internal", "link_kind", "linked_txn_id", "linked_trade_id", "refunded_p", "balance_after_p")
 TRADE_COLS = ("id", "uid", "date", "instrument_id", "instrument_key", "instrument", "asset_class", "sub_class", "isin",
               "account_id", "platform_key", "platform", "owner", "included", "investor", "type", "units", "price", "amount_p", "origin",
               "estimated", "note", "funded_by_txn_id")
@@ -97,6 +97,21 @@ def txns(con, start=None, end=None, include_family=False):
 def txn_span(con):
     r = con.execute("SELECT MIN(ts) a, MAX(ts) b, COUNT(*) n FROM v_ledger").fetchone()
     return (r["a"], r["b"], r["n"])
+
+
+def statement_flow(con, account_id, statement_date):
+    """account_flow after a card statement. When the statement's own lines are known, a purchase alerted on the
+    statement date that it does not list was posted too late for it: the next statement bills it, so it is owed on top."""
+    after = statement_date[:10] + "T23:59:59"
+    f = account_flow(con, account_id, after)
+    r = con.execute("""WITH l AS (SELECT * FROM v_ledger WHERE account_id=:a AND date BETWEEN date(:s, '-45 day') AND :s)
+                       SELECT COUNT(*) n, COALESCE(SUM(amount_p), 0) p, MAX(ts) last FROM l
+                       WHERE billed_on IS NULL AND direction='debit' AND origin='alert' AND date = :s
+                         AND EXISTS (SELECT 1 FROM l WHERE billed_on = :s)""",
+                    {"a": account_id, "s": statement_date[:10]}).fetchone()
+    if r["n"]:
+        f.update(n=f["n"] + r["n"], net_p=f["net_p"] - r["p"], debit_p=f["debit_p"] + r["p"], last=max(f["last"] or "", r["last"]))
+    return f
 
 
 def account_flow(con, account_id, after_ts):
@@ -180,6 +195,13 @@ def price_rows(con):
 def prices(con, instrument_key, since):
     return _rows(con, "SELECT date, price FROM v_prices WHERE instrument_key=? AND date>=? ORDER BY date",
                  (instrument_key, since))
+
+
+def benchmark(con):
+    """(name, [(date, NAV)]) of the index fund results are compared with; an empty series until the price job fetched it."""
+    r = con.execute("SELECT v FROM state WHERE k='benchmark'").fetchone()
+    b = json.loads(r["v"]) if r and r["v"] else {}
+    return b.get("name"), [(x[0], x[1]) for x in con.execute("SELECT date, rate FROM fx WHERE pair=? ORDER BY date", (b.get("pair"),))]
 
 
 def latest_price_date(con):
@@ -375,9 +397,23 @@ def _sender(sender, channel):
     return f"@{m.group(1).lower()}" if m else mask(s)
 
 
+_FORMATS = {}
+
+
 def unparsed_formats(con, private=(), limit=100):
     """Messages no parser understood, grouped by sender and masked format: one row per distinct wording, with a
-    masked sample. Personal details never leave this function unmasked (core/redact.py)."""
+    masked sample. Personal details never leave this function unmasked (core/redact.py). Masking hundreds of long mails
+    takes a second, so the result is kept until the queue itself changes."""
+    ids = tuple(r[0] for r in con.execute("SELECT raw_message_id FROM unparsed ORDER BY raw_message_id"))
+    db = con.execute("PRAGMA database_list").fetchone()[2]
+    key = (db, hash(ids), tuple(sorted(private)), limit)
+    if key not in _FORMATS or not db:                  # an unnamed (in-memory) database has no identity to keep it by
+        _FORMATS.clear()
+        _FORMATS[key] = _unparsed_formats(con, private, limit)
+    return _FORMATS[key]
+
+
+def _unparsed_formats(con, private, limit):
     from ..core.redact import mask, readable, template
     groups = {}
     for r in con.execute("SELECT received, sender, subject, body, reason, channel FROM v_unparsed ORDER BY received DESC"):
@@ -406,6 +442,7 @@ def health(con, private=()):
             "unparsed": unparsed,
             "unparsed_formats": unparsed_formats(con, private),
             "unparsed_count": con.execute("SELECT COUNT(*) FROM v_unparsed").fetchone()[0],
+            "unparsed_recent": con.execute("SELECT COUNT(*) FROM v_unparsed WHERE received >= date('now', '-90 day')").fetchone()[0],
             "coverage": _rows(con, "SELECT * FROM v_sender_coverage ORDER BY not_understood DESC, messages DESC LIMIT 200"),
             "documents": _rows(con, "SELECT * FROM v_documents ORDER BY date_to DESC LIMIT 200"),
             "link_coverage": link_coverage(con), "kind_violations": kind_violations(con)}

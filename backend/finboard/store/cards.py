@@ -10,6 +10,8 @@ one bill carry the same due date, so they become one cycle with all of them as p
     Reminders never set it.
   - total / minimum / limit come from the latest statement notice. A reminder only fills gaps: its total (which may
     already show a partial payment) never overrides a statement's.
+  - A limit notice ("credit limit ... is revised to INR X") names no bill: it gives the limit of every later cycle whose
+    statements don't print one, and never starts a cycle.
   - A revised notice (the card restating what is still due on the bill after a payment, refund or EMI change:
     "Remaining Amount of INR X is due by ...", "Revised total due Rs X") never sets the total; the latest one is the
     cycle's revised_due_p / revised_at (its full send time), and analytics settles billed dues from it. Without a due date
@@ -57,6 +59,9 @@ def _estimate(h, received, due):
 def build(con):
     notices = [dict(r) for r in con.execute("""SELECT n.*, COALESCE(r.received, n.received || 'T23:59:59') sent FROM card_notice n
                                                 LEFT JOIN raw_message r ON r.id = n.raw_message_id ORDER BY n.account_id, n.received, n.id""")]
+    limits = [x for x in notices if not x["due_date"] and x["total_due_p"] is None and x["credit_limit_p"] is not None and not x["statement_date"]
+              and x["notice"] == "reminder"]                      # "your credit limit is now X": about the card, no bill
+    notices = [x for x in notices if x not in limits]
     revised = [x for x in notices if x.get("revised") and not x["due_date"]]
     notices = [x for x in notices if not (x.get("revised") and not x["due_date"])]
     cycles = []                                  # dicts: account_id, due, notices[]
@@ -98,6 +103,9 @@ def build(con):
             max(own, key=lambda x: x[0])[1]["notices"].append(n)
     akey = {r[0]: r[1] for r in con.execute("SELECT id, key FROM account")}
     habit = _habits(cycles)
+    begins = lambda c: (D(c["due"]) - dt.timedelta(days=20)).isoformat() if c["due"] else min(x["statement_date"] or x["received"] for x in c["notices"])
+    order = sorted(cycles, key=lambda c: (c["account_id"], begins(c)))
+    until = {id(a): begins(b) for a, b in zip(order, order[1:]) if a["account_id"] == b["account_id"]}     # when the next bill starts
     for c in cycles:
         ns = c["notices"]
         stm = sorted([x for x in ns if x["notice"] == "statement"], key=lambda x: (x["received"], x["id"]))
@@ -111,6 +119,9 @@ def build(con):
             if v is None:
                 v = next((x[col] for x in reversed(rem) if x[col] is not None), None)
             vals[col] = v
+        if vals["credit_limit_p"] is None:              # no statement prints it: the latest change announced before the next one
+            vals["credit_limit_p"] = next((x["credit_limit_p"] for x in reversed(limits) if x["account_id"] == c["account_id"]
+                                           and x["received"] < until.get(id(c), "9999")), None)
         u = ids.uid("card_cycle", akey[c["account_id"]], c["due"] or f"stmt:{sdate or min(x['received'] for x in ns)}")
         cid = ids.as_int(u)
         con.execute("""INSERT INTO card_cycle(id, uid, account_id, statement_date, due_date, total_due_p, min_due_p, credit_limit_p, notices,

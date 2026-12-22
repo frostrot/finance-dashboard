@@ -14,7 +14,7 @@ SPEND_GROUPS = {
                    "EMI & Loans"],
     "Lifestyle": ["Food & Dining", "Shopping", "Travel", "Entertainment"],
     "People & family": ["Paid to people", "Family support"],
-    "Fees & charges": ["Fees & Charges"],
+    "Fees & charges": ["Taxes", "Fees & Charges"],
     "Unclassified": ["Other", "Uncategorised", "Wallets & UPI apps", "Cash"],
 }
 OTHER_SPEND = "Other spending"

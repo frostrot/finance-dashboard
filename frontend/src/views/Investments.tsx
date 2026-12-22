@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useHolding, useInvestments, useNetworth, useTax } from "../api/client";
+import { useBenchmark, useHolding, useInvestments, useNetworth, useSips, useTax } from "../api/client";
 import { useData, type Snapshot } from "../api/DataContext";
 import type { ReturnRow, TradeRow } from "../api/types";
 import { field, fromNetworth, num, str } from "../api/types";
@@ -97,6 +97,10 @@ export default function Investments() {
         </Section>
       )}
 
+      {!cl && !platform && <AgainstIndex />}
+
+      {!cl && !platform && <MonthlySips onOpen={open} />}
+
       <HoldingsSection rows={rows} closed={{ hidden: inst.data?.hidden_closed ?? 0, show: showClosed, toggle: toggleClosed }} all={all} classList={classList} total={total} cl={cl} onClass={c => setQ({ class: c })} onOpen={open} />
 
       <Section title="Platforms, gains and tax" id="tax">
@@ -183,16 +187,63 @@ function Gains() {
   );
 }
 
+/** Your return per class beside the same money, on the same dates, in one index fund. */
+function AgainstIndex() {
+  const b = useBenchmark().data;
+  const own = b?.rows ?? [];
+  if (!b?.available || !b.total || !own.length) return null;
+  const rows = own.length > 1 ? [...own, b.total] : own;
+  const gap = (r: (typeof rows)[number]) => (r.benchmark_value == null ? null : r.value - r.benchmark_value);
+  return (
+    <Section title="Against the index" note={<>What the same money, on the same dates, would be worth in a {b.name}. Its real NAVs are used, so dividends and costs are included.</>}>
+      <Card><div className="table-wrap"><Table rows={rows} label="Returns against an index fund" rowKey={r => r.class} cols={[
+        { key: "class", label: "Class", render: r => r === b.total ? <b>{r.class}</b> : <span className="cell-asset"><span className="sw" style={{ background: classColor(r.class) }} /><span className="name">{r.class}</span></span> },
+        { key: "value", label: "You have", num: true, render: r => full(r.value) },
+        { key: "benchmark_value", label: "Index fund", num: true, render: r => full(r.benchmark_value) },
+        { key: "gap", label: "Difference", num: true, render: r => <span className={tone(gap(r))}>{signed(gap(r), full)}</span> },
+        { key: "xirr", label: "Your XIRR", num: true, render: r => <span className={tone(r.xirr)}>{pct(r.xirr, 1)}</span> },
+        { key: "benchmark_xirr", label: "Index XIRR", num: true, render: r => <span className="muted">{pct(r.benchmark_xirr, 1)}</span> },
+      ]} /></div></Card>
+    </Section>
+  );
+}
+
+/** Each running SIP: what it adds, how steady it has been, and whether it grew. */
+function MonthlySips({ onOpen }: { onOpen: (key: string) => void }) {
+  const d = useSips().data;
+  const [ended, setEnded] = useState(false);
+  if (!d?.rows.length) return null;
+  const stopped = d.rows.filter(r => r.status === "stopped");
+  const rows = ended ? d.rows : d.rows.filter(r => r.status !== "stopped");
+  return (
+    <Section title="Monthly SIPs" note={<><b>{full(d.monthly_commitment)}</b> a month across {d.active} running SIP{d.active === 1 ? "" : "s"}. Step-up compares today’s instalment with a year ago.</>}>
+      <Card><div className="table-wrap"><Table rows={rows} label="Monthly SIPs" rowKey={r => r.key} onRow={r => onOpen(r.key)} empty="No SIP is running." cols={[
+        { key: "label", label: "SIP", render: r => <span className="cell-asset"><span className="sw" style={{ background: classColor(r.class ?? "") }} /><span className="name">{r.label}</span>{r.status !== "active" && <Pill kind="warn">{r.status}</Pill>}</span> },
+        { key: "monthly_amount", label: "Each month", num: true, render: r => full(r.monthly_amount) },
+        { key: "months", label: "Months paid", num: true, render: r => <span title={r.missed_months_12m.length ? `No instalment in ${r.missed_months_12m.join(", ")}` : "No month missed"}>{r.months_expected_12m ? `${r.months_hit_12m} of ${r.months_expected_12m}` : "—"}</span> },
+        { key: "step_up", label: "Step-up", num: true, render: r => (r.step_up == null ? "—" : <span className={tone(r.step_up)}>{pct(r.step_up, 0)}</span>) },
+        { key: "last", label: "Last", num: true, render: r => <span className="muted">{dateLong(r.last)}</span> },
+        { key: "total", label: "Put in so far", num: true, render: r => inr(r.total) },
+      ]} /></div>
+        <ClosedToggle hidden={stopped.length} show={ended} toggle={() => setEnded(v => !v)} noun="stopped" /></Card>
+    </Section>
+  );
+}
+
 function TaxCard({ d: _d }: { d: Snapshot }) {
   const t = useTax();
   const x = t.data;
   const row = (label: string, v: number | null | undefined) => <div style={{ display: "flex", justifyContent: "space-between" }}><span>{label}</span><b>{inr(v)}</b></div>;
   return (
-    <Card title="Tax if sold today" note="Estimate. Equity LTCG 12.5% above ₹1.25L, STCG 20%, crypto 30%, slab for debt.">
+    <Card title="Tax if sold today" note="Estimate with 4% cess, after setting off losses. Equity: 12.5% long-term above ₹1.25L a person, 20% short-term. Crypto 30%, no set-off.">
       <div className="stat-value" style={{ fontSize: 34, marginBottom: 14 }}>{x ? inr(x.tax_if_sold_today) : "—"}</div>
       {x && <div className="kv" style={{ gridTemplateColumns: "1fr", gap: 10, marginBottom: 0 }}>
         {row("Long-term gains", x.unrealised.lt)}{row("Short-term gains", x.unrealised.st)}
-        {row(`LTCG exemption left (${x.fy})`, x.ltcg_exemption_left)}{row("Harvestable LTCG", x.harvestable_ltcg)}
+        {x.by_investor.map(p => <div key={p.investor ?? "me"} style={{ display: "contents" }}>
+          {x.by_investor.length > 1 && row(`Tax · ${p.investor ?? "you"}`, p.tax)}
+          {row(`Tax-free gains left ${x.fy}${x.by_investor.length > 1 ? ` · ${p.investor ?? "you"}` : ""}`, p.exemption_left)}
+        </div>)}
+        {row("Can be booked tax-free now", x.harvestable_ltcg)}
       </div>}
       {x && x.harvest_candidates.length > 0 && <div className="stat-note" style={{ marginTop: 12 }}>Harvest candidates: {x.harvest_candidates.slice(0, 3).map(c => `${str(c, "label")} (${inr(num(c, "lt_gain"))})`).join(", ")}</div>}
     </Card>

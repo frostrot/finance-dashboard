@@ -5,13 +5,17 @@ import { field, num, str, type UnparsedFormat } from "../api/types";
 import { Icon } from "../components/icons";
 import { Table } from "../components/Table";
 import { Card, Page, Pill, Section, Stat } from "../components/ui";
-import { monthShort, num as fnum, pct, timeAgo, when } from "../lib/format";
+import { full, monthShort, num as fnum, pct, timeAgo, when } from "../lib/format";
 import { freshness, healthStatus } from "../lib/health";
 import { useFire } from "../api/client";
 import { GettingStarted } from "../components/GettingStarted";
 import { setupSteps } from "../lib/setup";
 
-const KIND: Record<string, string> = { exchange: "Exchange trade alert", tradebook: "Broker tradebook", cas_mf: "MF registrar statement", cas_demat: "Depository statement", bank_statement: "Bank statement", card_statement: "Card statement" };
+const KIND: Record<string, string> = { exchange: "Exchange trade alert", tradebook: "Broker tradebook", cas_mf: "MF registrar statement", cas_demat: "Depository statement", bank_statement: "Bank statement", card_statement: "Card statement", bank_balance: "Bank balance", epf_passbook: "EPF passbook", ppf_statement: "PPF statement", nps_statement: "NPS statement", rta_statement: "Registrar statement" };
+/** what each check compares, in words (the API sends its short name) */
+const CHECK: Record<string, string> = { alert_rollforward: "Bank alerts add up", cas_pre_correction: "Fund and share units, before any correction", networth_jumps: "No unexplained jumps", card_cycle_identity: "Card bills add up", mf_units_vs_cas: "Fund units match the registrar", demat_vs_depository: "Shares match the depository", bank_statement_rollforward: "Bank statements add up", networth_today: "Net worth matches live prices" };
+/** the exceptions behind a check, one short line each */
+const exception = (f: Rec) => [str(f, "label") ?? str(f, "account"), str(f, "statement") ?? str(f, "as_of") ?? str(f, "date"), num(f, "difference") != null ? `off by ${full(num(f, "difference"))}` : str(f, "reason") ?? str(f, "note")].filter(Boolean).join(" · ");
 type Rec = Record<string, unknown>;
 const s = (r: unknown, k: string) => { const v = field(r, k); return v == null ? "—" : String(v); };
 const okOf = (r: unknown, k = "ok") => { const v = field(r, k); return v === true || v === 1; };
@@ -39,7 +43,8 @@ export default function Health() {
   const [snip, setSnip] = useState<number | null>(null);
   const fire = useFire();
   const steps = setupSteps(d, fire.data);
-  const checks = (field<Rec[]>(sys.verify, "checks") || []) as Rec[];
+  const checks = sys.verify?.checks || [];
+  const passing = checks.filter(c => field(c, "pass") === true).length;
   return (
     <Page crumbs={[{ label: "Overview", to: "/" }, { label: "Data health" }]} eyebrow="Pipeline" title="Data health"
       actions={<Link href="/setup" className="btn ghost">Setup</Link>}
@@ -53,7 +58,7 @@ export default function Health() {
         ))}
         {(() => { const m = d.overview.metrics.find(x => x.id === "categorised_share"); return m ? <Stat label="Spend with a real category" value={pct(typeof m.value === "number" ? m.value : null, 0)} note="categorise the rest in one click" to="/review" /> : null; })()}
         <Stat label="Not understood" value={String(sys.unparsed_count)} note="messages kept for a parser" onClick={() => document.getElementById("unparsed")?.scrollIntoView({ behavior: "smooth" })} />
-        <Stat label="Checks" value={sys.verify ? `${num(sys.verify, "passed") ?? 0} pass · ${num(sys.verify, "failed") ?? 0} fail` : "not run"} toneOf={hs.verifyFailed ? -1 : sys.verify ? 1 : null}
+        <Stat label="Checks" value={sys.verify ? `${passing} of ${checks.length} pass` : "not run"} toneOf={hs.verifyFailed ? -1 : sys.verify ? 1 : null}
           note={sys.verify ? "statements vs ledger" : "run: python -m finboard verify"} onClick={() => document.getElementById("verify")?.scrollIntoView({ behavior: "smooth" })} />
       </div>
 
@@ -76,9 +81,9 @@ export default function Health() {
         <div className="grid g-2">
           <Card title="Verify">
             {checks.length ? <div className="table-wrap"><Table rows={checks} label="Verify checks" cols={[
-              { key: "check", label: "Check", render: r => <span className="name">{s(r, "check") !== "—" ? s(r, "check") : s(r, "name")}</span> },
-              { key: "ok", label: "", render: r => <span className={`status ${okOf(r) ? "ok" : "bad"}`}><Icon name={okOf(r) ? "check" : "alert"} size={14} />{okOf(r) ? "pass" : "fail"}</span> },
-              { key: "detail", label: "Detail", wrap: true, render: r => <span className="muted">{s(r, "detail")}</span> },
+              { key: "name", label: "Check", wrap: true, render: r => <span title={r.description}><span className="name">{CHECK[r.name] || r.name.replace(/_/g, " ")}</span>{r.failures.length > 0 && <details className="muted" style={{ fontSize: 13 }}><summary>{r.failures.length} exception{r.failures.length > 1 ? "s" : ""}</summary>{r.failures.map((f, i) => <div key={i}>{exception(f)}</div>)}</details>}</span> },
+              { key: "passed", label: "Agree", num: true, render: r => `${r.passed} / ${r.passed + r.failed}` },
+              { key: "pass", label: "", render: r => <span className={`status ${okOf(r, "pass") ? "ok" : "bad"}`}><Icon name={okOf(r, "pass") ? "check" : "alert"} size={14} />{okOf(r, "pass") ? "pass" : "look"}</span> },
             ]} /></div> : <div className="empty">{sys.verify ? "No individual checks reported." : "Checks have not run yet."}</div>}
           </Card>
           <Card title="Links between sources" note="How much of each kind of internal movement is matched one-to-one">
@@ -97,7 +102,6 @@ export default function Health() {
           <div className="table-wrap"><Table rows={sys.jobs as Rec[]} label="Jobs" cols={[
             { key: "job", label: "Job", render: r => <span className="name">{s(r, "job")}</span> },
             { key: "last_run", label: "Last run", render: r => <span className="muted">{str(r, "last_run") ? `${when(str(r, "last_run"))} · ${timeAgo(str(r, "last_run"))}` : "—"}</span> },
-            { key: "runs", label: "Runs", num: true, render: r => s(r, "runs") },
             { key: "failures_24h", label: "Failures 24h", num: true, render: r => <span className={num(r, "failures_24h") ? "down" : "faint"}>{s(r, "failures_24h")}</span> },
             { key: "last_ok", label: "Status", render: r => <span className={`status ${okOf(r, "last_ok") ? "ok" : "bad"}`}><Icon name={okOf(r, "last_ok") ? "check" : "alert"} size={14} />{okOf(r, "last_ok") ? "ok" : "failed"}</span> },
           ]} /></div>
@@ -107,10 +111,10 @@ export default function Health() {
 
       <Section title="Holdings reconciliation" id="recon" note="Latest depository / registrar statement units vs ledger units. Stocks are auto-corrected; funds are flagged.">
         <Card>
-          {sys.reconciliation.length ? <div className="table-wrap"><Table rows={sys.reconciliation as Rec[]} sortable sort="ok" dir={1} label="Holdings reconciliation" rowClass={r => (okOf(r) ? "" : "selected")} cols={[
-            { key: "asset", label: "Asset", render: r => <span className="name">{s(r, "asset")}</span> },
-            { key: "source", label: "Statement" },
-            { key: "asof", label: "As of", render: r => <span className="muted">{s(r, "asof")}</span> },
+          {sys.reconciliation.length ? <div className="table-wrap"><Table rows={sys.reconciliation} limit={12} sortable sort="ok" dir={1} label="Holdings reconciliation" rowClass={r => (okOf(r) ? "" : "selected")} cols={[
+            { key: "instrument", label: "Asset", render: r => <span className="name">{r.instrument}</span> },
+            { key: "scope", label: "Statement", render: r => (r.scope === "registrar" ? "Fund registrar" : "Depository") },
+            { key: "as_of", label: "As of", render: r => <span className="muted">{r.as_of}</span> },
             { key: "source_units", label: "Statement units", num: true, render: r => fnum(num(r, "source_units"), 3) },
             { key: "ledger_units", label: "Ledger units", num: true, render: r => fnum(num(r, "ledger_units"), 3) },
             { key: "ok", label: "", sortValue: r => (okOf(r) ? 1 : 0), render: r => <span className={`status ${okOf(r) ? "ok" : "bad"}`}><Icon name={okOf(r) ? "check" : "alert"} size={14} />{okOf(r) ? "match" : "mismatch"}</span> },
@@ -121,7 +125,7 @@ export default function Health() {
       <Section title="Coverage and documents" note="Did every captured message produce data? Which statements define the ledger?">
         <div className="grid g-2">
           <Card title="Coverage by sender" note="Senders with “not understood” need a parser.">
-            <div className="table-wrap"><Table rows={sys.coverage as Rec[]} sortable sort="not_understood" empty="Nothing captured yet." label="Coverage by sender" cols={[
+            <div className="table-wrap"><Table rows={sys.coverage as Rec[]} limit={12} sortable sort="not_understood" empty="Nothing captured yet." label="Coverage by sender" cols={[
               { key: "sender", label: "Sender", render: r => <span className="name">{s(r, "channel") === "sms" ? "SMS · " : ""}{s(r, "sender")}</span> },
               { key: "messages", label: "Messages", num: true, sortValue: r => num(r, "messages"), render: r => fnum(num(r, "messages"), 0) },
               { key: "produced", label: "Produced data", num: true, sortValue: r => num(r, "produced"), render: r => fnum(num(r, "produced"), 0) },
@@ -129,11 +133,11 @@ export default function Health() {
             ]} /></div>
           </Card>
           <Card title="Authoritative documents" note="Statements and exports that define the ledger for their date range">
-            <div className="table-wrap"><Table rows={sys.documents as Rec[]} empty="None yet. Request a CAMS + KFintech CAS (README, one-time setup)." label="Authoritative documents" cols={[
-              { key: "kind", label: "Document", render: r => <span className="name">{(KIND[s(r, "kind")] || s(r, "kind")) + ((num(r, "docs") || 0) > 1 ? ` ×${num(r, "docs")}` : "")}</span> },
+            <div className="table-wrap"><Table rows={sys.documents} limit={12} empty="None yet. Request a CAMS + KFintech CAS (README, one-time setup)." label="Authoritative documents" cols={[
+              { key: "kind", label: "Document", render: r => <span className="name">{(KIND[r.kind] || r.kind.replace(/_/g, " ")) + (r.docs > 1 ? ` ×${r.docs}` : "")}</span> },
               { key: "date_from", label: "From", render: r => <span className="muted">{s(r, "date_from")}</span> },
               { key: "date_to", label: "To", render: r => <span className="muted">{s(r, "date_to")}</span> },
-              { key: "n", label: "Rows", num: true, render: r => s(r, "n") },
+              { key: "rows", label: "Rows", num: true, render: r => (r.rows ? fnum(r.rows, 0) : "—") },
             ]} /></div>
           </Card>
         </div>
@@ -141,7 +145,7 @@ export default function Health() {
 
       <Section title="Not understood" id="unparsed" note="Messages from a bank or app that no parser recognised, grouped by wording. Personal details are masked: digits show as 9, names, emails, UPI ids and PANs as <…>. Copy one to ask for a parser.">
         <Card>
-          <div className="table-wrap"><Table rows={sys.unparsed_formats.map((r, i) => ({ ...r, _i: i }))} empty="Everything parsed." label="Message formats not understood"
+          <div className="table-wrap"><Table rows={sys.unparsed_formats.map((r, i) => ({ ...r, _i: i }))} limit={12} empty="Everything parsed." label="Message formats not understood"
             onRow={r => setSnip(snip === r._i ? null : r._i)} rowClass={r => (r._i === snip ? "selected" : "")} cols={[
               { key: "sender", label: "From", render: r => <span className="name">{r.channel === "sms" ? "SMS · " : ""}{r.sender}</span> },
               { key: "count", label: "Messages", num: true },

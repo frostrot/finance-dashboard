@@ -85,6 +85,21 @@ def mf_fields(text, received):
              "plan": "Direct" if re.search(r"direct|\bdir\b", f, re.I) else None}]
 
 
+# a registrar's purchase/redemption confirmation in a sentence: "We have processed your purchase request for Rs. 5000.00 in
+# Example Index Fund - Direct Growth. Accordingly 250.000 units have been allotted as per applicable NAV of 04/01/2026 for
+# Rs. 20.0000 per unit"
+RTA_PROCESSED = re.compile(r"processed your (?P<what>[\w -]{0,30}?(?:purchase|SIP|investment|redemption))\b[\w ]{0,20}? (?:for|of) (?:INR|Rs\.?|₹)\s?(?P<a>[\d,]+(?:\.\d+)?) "
+                           r"(?:in|from) (?P<f>.{5,120}?)\. Accordingly,? (?P<u>[\d,]+(?:\.\d+)?) units have been \w+ .{0,40}?NAV (?:of|dated) "
+                           r"(?P<d>\d\d[/-]\d\d[/-]\d{4}) (?:for|at|of|@) (?:INR|Rs\.?|₹)\s?(?P<n>[\d,]+(?:\.\d+)?)", re.I)
+
+
+def rta_processed(text, received):
+    return [{"kind": "mf", "date": dt.datetime.strptime(m.group("d").replace("-", "/"), "%d/%m/%Y").date().isoformat(), "fund": m.group("f").strip(),
+             "amount": money(m.group("a")), "units": money(m.group("u")), "nav": money(m.group("n")),
+             "type": "Sell" if re.search("redemption", m.group("what"), re.I) else "Buy", "platform": "RTA",
+             "plan": "Direct" if re.search(r"\bdirect\b", m.group("f"), re.I) else None} for m in RTA_PROCESSED.finditer(text)]
+
+
 def coin_v3(text, received):
     """Coin 3.0 (2026+) order mails. Purchases: 'Purchase confirmation Fund Amount EXAMPLE FLEXI CAP FUND - DIRECT PLAN GROWTH
     Folio no.: 12345678, NAV: 50.00 ₹10000.0 200.000'. Failed orders: 'Order failed Fund Remarks EXAMPLE FUND - DIRECT PLAN -
@@ -387,6 +402,8 @@ def parse_invest(sender, subject, body, received):
         r = f()
         if r is not None:
             return r
+    if RTA_PROCESSED.search(text):
+        return rta_processed(text, received)
     if "cdslindia" in s and re.search(r"transactions in your demat", subject, re.I):
         return cdsl_demat(subject, text, received)
     if "coinmailer.zerodha" in s and re.search(r"allotment", subject, re.I):

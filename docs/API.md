@@ -98,7 +98,7 @@ The maximum number of children per node (default 8; 1-100). Keys after the top N
 | `/api/health` | | `{ok: true}` | liveness |
 | `/api/version` | | `Version` | `ledger_version` (bumped by every resolve); `feeds.{mail,sms,prices}` = `Feed {at, age_seconds, expected_seconds, lag, late}` judged against each feed's own cadence (mail 1 h, SMS 15 min, prices one trading day; prices timed by the price job's finish); `oldest_feed` = the worst `lag`, and a feed that never reported is the oldest |
 | `/api/meta` | | `Meta` | taxonomy (groups → categories, essential flags), rails, kinds, accounts (key, label, type, first/last row), months with status and gaps, asset classes, platforms, period keywords, settings (targets, budgets, thresholds) |
-| `/api/system` | | `System` | data health: jobs, unparsed queue (`unparsed` latest 200 messages and `unparsed_formats` grouped by wording, both masked by `core/redact.py`), sender coverage, documents, link coverage, kind violations, reconciliation, `verify` results (checks labelled `independent` or `consistency`, `cutover_ready`, thresholds, statement coverage), month coverage (24 months), feeds, `latest_price_date`, `sms_cursor_reset` (text when the SMS cursor was reset, else null), ledger span and version |
+| `/api/system` | | `System` | data health: jobs, unparsed queue (`unparsed` latest 200 messages and `unparsed_formats` grouped by wording, both masked by `core/redact.py`; `unparsed_recent` counts the last 90 days, which is what the Overview flags), sender coverage, documents, link coverage, kind violations, reconciliation, `verify` results (checks labelled `independent` or `consistency`, `cutover_ready`, thresholds, statement coverage), month coverage (24 months), feeds, `latest_price_date`, `sms_cursor_reset` (text when the SMS cursor was reset, else null), ledger span and version |
 
 ### Overview (default landing)
 `/api/overview?period=` → `Overview`. The period applies to `categorised_share` only; the other metrics use fixed windows (below).
@@ -213,9 +213,10 @@ alternatives.
 | `/api/investments` | `group_by=class\|platform\|instrument` | `Returns` (rows with `key, label, invested, value, gain, gain_pct, xirr, xirr_basis, xirr_reliable, share, ...`; instrument rows add `class, platform, units, price, avg_cost, held_days, stale`) |
 | `/api/investments/holding` | `instrument=<key>` (required) | `Holding`: `holding` row, open FIFO `lots` (date, units, cost, value, gain, held_days, `term` long/short, `days_to_long_term`), `realized` lots, `trades`, `prices` (3 years) |
 | `/api/investments/contributions` | `period` | `Contributions`: per month `contributed, withdrawn, net_contribution, cumulative_contribution, value, cost_basis, market_gain, unrealised_gain` |
-| `/api/investments/sips` | | `Sips`: per SIP instrument `status` (active/paused/stopped), `monthly_amount`, `consistency_12m`, `missed_months_12m`, `step_up`, `calendar_12m` |
+| `/api/investments/sips` | | `Sips` (payroll deductions such as EPF are not SIPs): per SIP instrument `status` (active/paused/stopped), `monthly_amount`, `consistency_12m`, `missed_months_12m`, `step_up`, `calendar_12m` |
 | `/api/investments/allocation` | | `Allocation`: rows `class, value, pct, target, drift, off_target, rebalance_amount`, `band`, `untargeted` |
-| `/api/investments/tax` | | `Tax`: realised by FY, unrealised st/lt, LTCG exemption left, `harvestable_ltcg`, harvest and loss candidates, `turning_long_term` |
+| `/api/investments/tax` | | `Tax`: realised by FY, unrealised st/lt, LTCG exemption left, `harvestable_ltcg`, harvest and loss candidates, `turning_long_term`; `by_investor`: the same per person, because the exemption and loss set-off belong to one PAN (crypto losses offset nothing; 4% cess included) |
+| `/api/investments/benchmark` | | `Benchmark`: per market-priced class and in total, `value`/`xirr` beside `benchmark_value`/`benchmark_xirr`, the same flows on the same dates in one index fund (config `benchmark`); `available: false` until the price job has fetched its NAVs |
 
 ### Recurring, accounts, liabilities, review
 | endpoint | params | → model |

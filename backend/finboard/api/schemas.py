@@ -632,10 +632,37 @@ class Allocation(M):
     max_drift: OptNum
 
 
+class BenchmarkRow(M):
+    class_: str
+    value: Num
+    xirr: OptNum
+    benchmark_value: OptNum                        # what the same flows would be worth in the index fund
+    benchmark_xirr: OptNum
+    since: str
+
+
+class Benchmark(M):
+    available: bool                                # false until the price job has fetched the index fund's history
+    name: Optional[str] = None
+    as_of: Optional[str] = None
+    rows: List[BenchmarkRow] = []
+    total: Optional[BenchmarkRow] = None
+
+
+class TaxInvestor(M):
+    investor: Optional[str]                        # null = the user; else the family member whose holdings these are
+    tax: Num
+    exemption_left: Num
+    harvestable: Num
+    lt: Num
+    st: Num
+
+
 class Tax(M):
     fy: str
     realized: List[Dict[str, Any]]
     tax_if_sold_today: Num
+    by_investor: List[TaxInvestor]
     ltcg_exemption_left: Num
     unrealised: Dict[str, Num]
     harvestable_ltcg: Num
@@ -777,17 +804,59 @@ class UnparsedFormat(M):
     last: Optional[str]
 
 
+class VerifyCheck(M):
+    """One check against an independent source; `failed` counts its exceptions, `pass` says whether it holds overall."""
+    model_config = ConfigDict(extra="allow")
+    name: str
+    description: str
+    kind: str
+    pass_: bool                                    # JSON "pass" (a Python keyword)
+    passed: int
+    failed: int
+    skipped: int
+    failures: List[Dict[str, Any]]
+
+
+class Verify(M):
+    model_config = ConfigDict(extra="allow")
+    checks: List[VerifyCheck]
+    passed: int
+    failed: int
+
+
+class Reconciled(M):
+    """Units on the latest depository/registrar statement against the ledger's."""
+    model_config = ConfigDict(extra="allow")
+    instrument_key: str
+    instrument: str
+    platform: Optional[str]
+    scope: str
+    as_of: str
+    source_units: Num
+    ledger_units: Num
+    ok: bool
+
+
+class DocumentRow(M):
+    kind: str
+    date_from: Optional[str]
+    date_to: Optional[str]
+    docs: int
+    rows: int
+
+
 class System(M):
     jobs: List[Dict[str, Any]]
     unparsed: List[Dict[str, Any]]
     unparsed_formats: List[UnparsedFormat]
     unparsed_count: int
+    unparsed_recent: int                           # of those, received in the last 90 days
     coverage: List[Dict[str, Any]]
-    documents: List[Dict[str, Any]]
+    documents: List[DocumentRow]
     link_coverage: List[Dict[str, Any]]
     kind_violations: List[Dict[str, Any]]
-    reconciliation: List[Dict[str, Any]]
-    verify: Optional[Dict[str, Any]]
+    reconciliation: List[Reconciled]
+    verify: Optional[Verify]
     months: List[MonthStatus]
     feeds: Dict[str, Feed]
     latest_price_date: Optional[str]
@@ -961,14 +1030,14 @@ class Error(M):
 
 
 MODELS = {m.__name__: m for m in (Version, Meta, Overview, NetworthTree, NetworthHistory, Moves, Yearly, Cashflow, Tree, TxnList,
-                                  TxnDetail, Returns, Holding, Contributions, Sips, Allocation, Tax, Recurring,
+                                  TxnDetail, Returns, Holding, Contributions, Sips, Allocation, Tax, Benchmark, Recurring,
                                   Accounts, Liabilities, Review, System, FireGoal, FireGoalSetup, RuleResult, SetupState,
                                   SmsState, SetupGmailResult, SetupIdentityResult, SetupOk, Error)}
 for _m in list(MODELS.values()) + [TreeNode, NetworthNode]:
     _m.model_rebuild()
 
 # Python keywords / reserved names used as JSON keys
-ALIASES = {"class": "class_"}
+ALIASES = {"class": "class_", "pass": "pass_"}
 
 
 def _alias(data):
@@ -1016,7 +1085,7 @@ def _ts_type(s, defs):
 
 
 def _ts_key(k):
-    k = {"class_": "class", "from_": "from"}.get(k, k)
+    k = {"class_": "class", "from_": "from", "pass_": "pass"}.get(k, k)
     return k
 
 

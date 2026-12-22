@@ -6,11 +6,11 @@ export function healthStatus(s: System) {
   const jobs = s.jobs || [];
   const failingJobs = jobs.filter(j => field(j, "last_ok") === 0 || field(j, "last_ok") === false).length;
   const recentFail = jobs.some(j => (num(j, "failures_24h") || 0) > 0);
-  const mismatches = (s.reconciliation || []).filter(r => field(r, "ok") === false).length;
-  const verifyFailed = num(s.verify, "failed") || 0;
+  const mismatches = (s.reconciliation || []).filter(r => !r.ok).length;
+  const verifyFailed = (s.verify?.checks || []).filter(c => field(c, "pass") === false).length;
   const violations = (s.kind_violations || []).length;
-  const level: "ok" | "warn" | "bad" = failingJobs && recentFail ? "warn" : failingJobs || mismatches || s.unparsed_count || verifyFailed || violations ? "warn" : "ok";
-  return { level, failingJobs, mismatches, unparsed: s.unparsed_count, recentFail, verifyFailed, violations };
+  const level: "ok" | "warn" | "bad" = failingJobs && recentFail ? "warn" : failingJobs || mismatches || s.unparsed_recent || verifyFailed || violations ? "warn" : "ok";
+  return { level, failingJobs, mismatches, unparsed: s.unparsed_recent, recentFail, verifyFailed, violations };
 }
 
 // Freshness (RULINGS C4): how old each critical feed may get before it counts as late.

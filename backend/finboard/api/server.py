@@ -3,11 +3,13 @@
 The contract is documented in docs/API.md. Every endpoint is a GET returning JSON; errors are
 {"error": "..."} with HTTP 400 (bad parameter) or 404 (unknown resource). Money is INR (rupees, float).
 """
+import copy
 import datetime as dt
+import os
 import threading
 import time
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, g, jsonify, request, send_from_directory
 
 from ..analytics import cashflow, frame, goals, hierarchy, investments, moves, portfolio, recurring, store, summary, yearly
 from ..analytics.accounts import accounts, liabilities
@@ -22,7 +24,12 @@ DIST = ROOT / "frontend" / "dist"
 
 _cache = {}
 _lock = threading.Lock()
-PORTFOLIO_TTL, HISTORY_TTL = 30, 1800
+PORTFOLIO_TTL, RESPONSE_TTL, HISTORY_TTL = 30, 60, 1800
+# One request computes at a time. SQLite hands Python's interpreter lock back on every row, so a dozen requests computing
+# together (a page load asks for that many) wait on each other for each row and took 30 s for 4 s of work.
+_work = threading.Lock()
+_responses = {}
+UNQUEUED = {"/api/health", "/api/version"}         # polled, and cheap: never wait behind a page load
 
 
 class BadRequest(ValueError):
@@ -30,7 +37,6 @@ class BadRequest(ValueError):
 
 
 def port():
-    import os
     return int(os.environ.get("FIN_PORT", 8765))
 
 
@@ -44,6 +50,72 @@ def _plain_connect():
 
 
 connect = _plain_connect
+
+
+def db():
+    """The request's one connection, closed when the request ends."""
+    if "con" not in g:
+        g.con, g.close_con = connect(), connect is _plain_connect
+    return g.con
+
+
+def _stamp():
+    """Changes whenever anything a response depends on may have changed: the database files, config.json or the day."""
+    from ..core import config as core_config
+    from ..store.pipeline import db_path
+    out = [today().isoformat()]
+    for f in (str(db_path()), f"{db_path()}-wal", str(core_config.CONFIG)):
+        try:
+            st = os.stat(f)
+            out.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def _cached_response():
+    hit = _responses.get(request.full_path)
+    if hit and hit[0] == g.stamp and time.time() - hit[1] < RESPONSE_TTL:
+        return app.response_class(hit[2], mimetype="application/json")
+    return None
+
+
+def queue_request():
+    """Before a data request computes: answer it from the last identical response, else wait for its turn."""
+    if request.method != "GET" or not request.path.startswith("/api/") or request.path in UNQUEUED | SCHEMA_FREE:
+        return None
+    cache = connect is _plain_connect
+    if cache:
+        g.stamp = _stamp()
+        hit = _cached_response()
+        if hit:
+            return hit
+    _work.acquire()
+    g.working = True
+    if cache:
+        g.stamp = _stamp()
+        hit = _cached_response()                  # the request ahead may have been the same one
+        if hit:
+            return hit
+        g.store_response = True
+    return None
+
+
+@app.after_request
+def keep_response(resp):
+    if g.pop("store_response", False) and resp.status_code == 200 and resp.is_json:
+        if len(_responses) > 200:
+            _responses.clear()
+        _responses[request.full_path] = (g.stamp, time.time(), resp.get_data())
+    return resp
+
+
+@app.teardown_request
+def finish(_exc):
+    if g.pop("close_con", False):
+        g.pop("con").close()
+    if g.pop("working", False):
+        _work.release()
 
 
 def schema_version(con):
@@ -69,8 +141,11 @@ def guard():
             return jsonify({"error": "Content-Type must be application/json"}), 415
         if request.headers.get("Origin") not in (f"http://127.0.0.1:{p}", f"http://localhost:{p}"):
             return jsonify({"error": "forbidden origin"}), 403
+    answered = queue_request()
+    if answered is not None:
+        return answered
     if request.path.startswith("/api/") and request.path not in SCHEMA_FREE:
-        missing = store.missing(connect())
+        missing = store.missing(db())
         if missing:
             return jsonify({"error": "schema unavailable", "missing": missing,
                             "hint": "run python -m finboard resolve (docs/SCHEMA.md)"}), 503
@@ -109,6 +184,8 @@ def cached(key, ttl, fn):
             return hit[1]
     val = fn()
     with _lock:
+        for k in [k for k, v in _cache.items() if time.time() - v[0] > HISTORY_TTL]:       # keys carry versions: drop old ones
+            del _cache[k]
         _cache[key] = (time.time(), val)
     return val
 
@@ -122,7 +199,7 @@ class Ctx:
     """Per-request context: connection, settings, taxonomy and the household switch (include_family=1, RULINGS C18)."""
 
     def __init__(self):
-        self.con = connect()
+        self.con = db()
         self.s = load_settings()
         self.tax = Taxonomy(self.s)
         self.t = today()
@@ -133,7 +210,9 @@ class Ctx:
         return frame.load(self.con, self.tax, start, end, self.fam)
 
     def accounts(self):
-        return accounts(self.con, self.t, self.s, self.fam)
+        if connect is not _plain_connect:
+            return accounts(self.con, self.t, self.s, self.fam)
+        return copy.deepcopy(cached(("accounts", _stamp(), self.fam), PORTFOLIO_TTL, lambda: accounts(self.con, self.t, self.s, self.fam)))
 
     def streams(self):
         """Recurring streams from the materialised table (C24); computed on the fly only before the first run."""
@@ -465,6 +544,13 @@ def api_tax():
     return respond("Tax", investments.tax(get_portfolio(c.con), c.t))
 
 
+@app.get("/api/investments/benchmark")
+def api_benchmark():
+    """Each market-priced class against the same money, on the same dates, in one index fund (analytics/benchmark.py)."""
+    b = get_portfolio(Ctx().con)["benchmark"]
+    return respond("Benchmark", {"available": True, **b} if b else {"available": False})
+
+
 # ---------------------------------------------------------------- recurring, accounts, liabilities, review
 def first_run(c):
     """No ledger rows and no trades yet: a fresh install."""
@@ -493,10 +579,11 @@ def api_rule_category():
     """Add a category rule to config.json (see api/rules.py); the resolve that applies it runs asynchronously."""
     body = request.get_json(silent=True)
     try:
-        out = rules.add_category_rule(connect(), body)
+        out = rules.add_category_rule(db(), body)
     except rules.RuleError as e:
         return jsonify({"error": str(e)}), 400
     _cache.clear()
+    _responses.clear()
     return respond("RuleResult", out)
 
 
@@ -504,7 +591,7 @@ def api_rule_category():
 def setup_connect():
     """The setup wizard runs before any job has created the database: open it through the store, which creates the
     schema when missing."""
-    con = connect()
+    con = db()
     if store.missing(con):
         from ..store.pipeline import connect as store_connect, db_path
         con = store_connect(db_path())
@@ -519,6 +606,7 @@ def _setup_call(fn, model):
     except setup.SetupError as e:
         return jsonify({"error": str(e)}), 400
     _cache.clear()
+    _responses.clear()
     return respond(model, out)
 
 
@@ -615,7 +703,7 @@ def api_system():
     span = store.txn_span(c.con)
     keys = month_keys(add_months(c.t.replace(day=1), -23), c.t)
     status = cashflow.completeness(c.con, keys, c.t, c.fam)
-    return respond("System", {**store.health(c.con, private_words()), "reconciliation": store.reconciliation(c.con),
+    return respond("System", {**store.health(c.con, private_words()), "reconciliation": [{**r, "ok": bool(r["ok"])} for r in store.reconciliation(c.con)],
                               "verify": store.read_state_json(c.con, "verify"),
                               "months": [{"month": k, **status[k]} for k in keys],
                               "feeds": store.feed_state(c.con), "latest_price_date": store.latest_price_date(c.con),
@@ -668,7 +756,18 @@ def static_files(p):
     return index()                       # client-side route
 
 
+def warm():
+    """Compute what every page needs once at start, so the first visit after a restart doesn't wait for it."""
+    c = app.test_client()
+    for path in ("overview", "accounts", "liabilities", "meta", "system"):
+        try:
+            c.get(f"/api/{path}", base_url=f"http://127.0.0.1:{port()}")
+        except Exception as e:                      # a broken page reports itself when it is opened
+            print(f"warm-up {path}: {type(e).__name__}: {e}", flush=True)
+
+
 def main():
+    threading.Thread(target=warm, daemon=True).start()
     app.run(host="127.0.0.1", port=port(), debug=False, threaded=True)
 
 

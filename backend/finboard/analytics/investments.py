@@ -262,7 +262,7 @@ def holding(con, p, key, today=None):
                          "days_to_long_term": (max(0, lt_days - held + 1) if held <= lt_days else 0) if lt_days else None})
     real = [{"sell_date": sd.isoformat(), "buy_date": bd.isoformat(), "units": u, "cost": c, "proceeds": pr,
              "gain": pr - c, "term": "long" if lt_days is not None and (sd - bd).days > lt_days else "short"}
-            for sd, _, _, bd, u, c, pr in realized]
+            for sd, _, _, bd, u, c, pr, _ in realized]
     from .frame import price_series, trades as trade_rows
     return {"key": key, "label": name, "class": cls, "holding": h, "lots": out_lots, "realized": real,
             "long_term_after_days": lt_days, "trades": trade_rows(con, instrument=key), "prices": price_series(con, key)}
@@ -274,7 +274,8 @@ def sips(con, today=None):
     by = defaultdict(list)
     buys = defaultdict(list)
     for t in portfolio.load_trades(con):
-        if t["type"] in ("SIP", "Buy") and (t["amount_p"] or 0) > 0:     # nil-cost credits (interest, rewards) are no instalment
+        # payroll deductions (EPF) recur too, but nobody can pause or step them up: not a SIP
+        if t["type"] in ("SIP", "Buy") and t["asset_class"] != "EPF" and (t["amount_p"] or 0) > 0:     # nil-cost credits (interest, rewards) are no instalment
             buys[t["asset"]].append(t)
     for a, ts in buys.items():
         # statements and order mails say "Buy", not "SIP": an instalment is a SIP-typed trade, or a buy whose amount
@@ -364,25 +365,23 @@ def contributions(con, p, start, end, today=None, series=None):
 
 
 def tax(p, today=None):
-    """Realised gains by FY, unrealised long/short-term split, exemption headroom and harvesting candidates."""
+    """Realised gains by FY, unrealised long/short-term split, and per person: tax if sold today, exemption headroom and
+    what can be harvested; then the holdings to harvest, to offset gains with, and about to turn long-term."""
     today = today or dt.date.today()
-    left = p["ltcg_exemption_left"]
     harvest, losses, soon = [], [], []
-    for h in p["holdings"]:
-        lt_days, _, _, pool = portfolio.tax_rule(h["asset"], h["class"])
-        ref = {"key": h["key"], "label": h["asset"], "class": h["class"]}
-        if pool and h["lt_gain"] > 0:
-            harvest.append({**ref, "lt_gain": h["lt_gain"], "platform": h["platform"]})
-        if h["gain"] < 0 and h["class"] not in ("PPF", "EPF", "NPS"):
-            losses.append({**ref, "loss": h["gain"], "st_gain": h["st_gain"], "lt_gain": h["lt_gain"]})
-        if lt_days and h["st_gain"] > 0 and 0 < lt_days - h["held_days"] <= 60:
-            soon.append({**ref, "days": lt_days - h["held_days"], "st_gain": h["st_gain"]})
+    for h, x in portfolio.by_position(p["holdings"]):
+        ref = {"key": h["key"], "label": h["asset"], "class": h["class"], "investor": x.get("investor")}
+        if portfolio.tax_rule(h["asset"], h["class"])[3] and x["lt_gain"] > 0:
+            harvest.append({**ref, "lt_gain": x["lt_gain"], "platform": x["platform"]})
+        if x["gain"] < 0 and portfolio.can_offset(h["class"]):
+            losses.append({**ref, "loss": x["gain"], "st_gain": x["st_gain"], "lt_gain": x["lt_gain"]})
+        if x.get("lt_soon_days") is not None:
+            soon.append({**ref, "days": x["lt_soon_days"], "st_gain": x["lt_soon_gain"]})
     harvest.sort(key=lambda x: -x["lt_gain"])
     losses.sort(key=lambda x: x["loss"])
-    eq_lt = sum(x["lt_gain"] for x in harvest)
     s = today.year if today.month >= 4 else today.year - 1
     return {"fy": f"FY{s % 100:02d}-{(s + 1) % 100:02d}", "realized": p["realized"], "tax_if_sold_today": p["tax_if_sold_today"],
-            "ltcg_exemption_left": left, "unrealised": {"st": sum(h["st_gain"] for h in p["holdings"]),
+            "by_investor": p["tax_by_investor"], "ltcg_exemption_left": p["ltcg_exemption_left"], "unrealised": {"st": sum(h["st_gain"] for h in p["holdings"]),
                                                         "lt": sum(h["lt_gain"] for h in p["holdings"])},
-            "harvestable_ltcg": min(left, eq_lt), "harvest_candidates": harvest[:10], "loss_candidates": losses[:10],
+            "harvestable_ltcg": sum(x["harvestable"] for x in p["tax_by_investor"]), "harvest_candidates": harvest[:10], "loss_candidates": losses[:10],
             "turning_long_term": sorted(soon, key=lambda x: x["days"])}

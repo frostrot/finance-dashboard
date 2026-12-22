@@ -7,6 +7,7 @@ import { fromTree, num } from "../api/types";
 import { GroupedBars } from "../charts/GroupedBars";
 import { LineChart } from "../charts/LineChart";
 import { accountHref } from "../components/AccountsTable";
+import { ClosedToggle } from "../components/Closed";
 import { BarList } from "../components/BarList";
 import { Icon } from "../components/icons";
 import { Ledger } from "../components/Ledger";
@@ -197,7 +198,9 @@ function Recurring({ d }: { d: Snapshot }) {
   const unusual = d.overview.attention.filter(a => a.kind === "unusual");
   const summary = rec.data?.summary || {};
   const changes = (summary.price_changes as { merchant?: string; from?: number; to?: number }[] | undefined) || [];
-  const streams = (rec.data?.streams || []).filter(s => s.direction === "debit");
+  const [ended, setEnded] = useState(false);
+  const debits = (rec.data?.streams || []).filter(s => s.direction === "debit");
+  const streams = debits.filter(s => ended || s.status !== "stopped");
   return (
     <Section title="Recurring and unusual" id="recurring" note={<>Commitments that repeat, and spends that stand out.{num(summary, "committed_monthly_out") != null && <> Committed each month: <b>{full(num(summary, "committed_monthly_out"))}</b>.</>}</>}>
       <div className="grid g-21">
@@ -209,10 +212,11 @@ function Recurring({ d }: { d: Snapshot }) {
               { key: "next", label: "Next", render: r => <span className="muted">{r.next ? when(r.next) : "—"}{r.status !== "active" && <Pill kind="warn">{r.status}</Pill>}</span> },
               { key: "annual", label: "Per year", num: true, render: r => inr(r.annual) },
             ]} /></div>
+            <ClosedToggle hidden={debits.filter(x => x.status === "stopped").length} show={ended} toggle={() => setEnded(v => !v)} noun="ended" />
             {changes.length > 0 && <div className="stat-note" style={{ marginTop: 10 }}>Price changes: {changes.map(c => `${c.merchant} ${inr(c.from)} → ${inr(c.to)}`).join(" · ")}</div>}
           </Card>
           <Card title="Unusual" note="Spends far above the usual for their category">
-            {unusual.length ? <div className="attn">{unusual.map((a, i) => <Link key={i} href={linkHref(a.link) || "/activity"} className="attn-item" style={{ gridTemplateColumns: "minmax(0,1fr) auto" }}><span className="attn-text">{a.text}</span><Icon name="chevronRight" className="attn-go" /></Link>)}</div> : <div className="empty">Nothing unusual.</div>}
+            {unusual.length ? <div className="attn">{unusual.map((a, i) => <Link key={i} href={linkHref(a.link) || "/activity"} className="attn-item" style={{ gridTemplateColumns: "minmax(0,1fr) auto" }}><span className="attn-text">{a.text}{a.amount != null && <small>{full(a.amount)}</small>}</span><Icon name="chevronRight" className="attn-go" /></Link>)}</div> : <div className="empty">Nothing unusual.</div>}
           </Card>
       </div>
     </Section>

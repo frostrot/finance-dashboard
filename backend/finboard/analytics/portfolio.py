@@ -13,7 +13,8 @@ import json
 from collections import defaultdict
 
 from ..core.config import load_config
-from . import store
+from . import benchmark, store
+from .sense import rupees
 
 D = dt.date.fromisoformat
 VALUED = {"EPF", "NPS", "PPF"}
@@ -61,6 +62,11 @@ def xirr(flows):
 
 
 # ---------------------------------------------------------------- tax rules (India, post 23-Jul-2024)
+LTCG_EXEMPTION = 125000            # s.112A, per person and financial year
+CESS = 1.04                        # health and education cess on top of every rate
+SLAB = 0.312                       # the 30% slab with cess; config analytics.tax_slab_rate overrides
+
+
 def tax_rule(asset, cls):
     """(long-term threshold in days, LTCG rate, STCG rate or 'slab', exempt-pool eligible)."""
     n = asset.lower()
@@ -121,7 +127,7 @@ def replay(trades, multi=None):
     account's lots, and each lot carries its account in `acct`."""
     multi = multi_account(trades) if multi is None else multi
     lots = defaultdict(list)
-    realized = []                       # (sell_date, asset, cls, buy_date, units, cost, proceeds)
+    realized = []                       # (sell_date, asset, cls, buy_date, units, cost, proceeds, account of the position)
     splits = defaultdict(list)          # asset -> [(date, factor)]
     flows = defaultdict(list)           # asset -> [(date, amount)]
     ppf_interest = []                   # (date, amount)
@@ -142,7 +148,7 @@ def replay(trades, multi=None):
                 # closes an earlier sell that had no recorded buy (gap in the source log)
                 take = min(deficit[pk], u)
                 sd, spx = deficit_px[pk]
-                realized.append((sd, a, cls, d, take, amt * take / u, take * spx))
+                realized.append((sd, a, cls, d, take, amt * take / u, take * spx, acct))
                 deficit[pk] -= take
                 amt -= amt * take / u
                 u -= take
@@ -172,7 +178,7 @@ def replay(trades, multi=None):
                 l = mine[0]
                 take = min(l.units, rem)
                 cost = l.cost * (take / l.units) if l.units else 0
-                realized.append((d, a, cls, l.date, take, cost, take * px))
+                realized.append((d, a, cls, l.date, take, cost, take * px, acct))
                 l.units -= take
                 l.cost -= cost
                 rem -= take
@@ -358,6 +364,9 @@ def compute(con=None, today=None):
     plat_trade = platforms_for(con, trades, c)
     names = {t["asset"]: t["name"] for t in trades}
     acct_label = {t["platform_key"]: t["platform"] for t in trades if t.get("platform_key")}
+    acct_investor = {t["platform_key"]: t.get("investor") for t in trades if t.get("platform_key")}
+    asset_investor = {t["asset"]: t.get("investor") for t in trades}
+    investor_of = lambda a, acct: acct_investor.get(acct) if acct else asset_investor.get(a)      # None = the user
     pflows = position_flows(trades, multi)
     vals = defaultdict(list)
     epf_moves = store.epf_transfers(con)
@@ -377,7 +386,8 @@ def compute(con=None, today=None):
         cost = sum(l.cost for l in ls)
         value = units * px if px is not None else cost
         lt_days = tax_rule(names.get(a, a), cls)[0]
-        lt_gain = st_gain = 0.0
+        lt_gain = st_gain = soon_gain = 0.0
+        soon_days = None
         if px is not None:
             for l in ls:
                 g = l.units * px - l.cost
@@ -385,6 +395,10 @@ def compute(con=None, today=None):
                     lt_gain += g
                 else:
                     st_gain += g
+                    wait = lt_days + 1 - (today - l.date).days if lt_days is not None else None
+                    if g > 0 and wait is not None and wait <= 60:         # this lot turns long-term soon
+                        soon_gain += g
+                        soon_days = wait if soon_days is None else min(soon_days, wait)
         first_buy = min((l.date for l in ls), default=today)
         return {
             "key": a, "asset": names.get(a, a), "class": cls,
@@ -394,6 +408,7 @@ def compute(con=None, today=None):
             "invested": cost, "value": value, "gain": value - cost,
             "gain_pct": (value - cost) / cost if cost else None,
             "xirr": xirr(fl + [(today, value)]), "st_gain": st_gain, "lt_gain": lt_gain,
+            "lt_soon_days": soon_days, "lt_soon_gain": soon_gain, "investor": investor_of(a, plat[1] if a in multi else None),
             "held_days": (today - first_buy).days,
             "stale": pdate is not None and (today - D(pdate)).days > 5 and cls not in ("PPF", "Unlisted", "NPS", "EPF", "P2P Lending"),
             "day_change": day_change(a, px, pdate, units),
@@ -474,28 +489,16 @@ def compute(con=None, today=None):
     def fy(d):
         return f"FY{(d.year if d.month >= 4 else d.year - 1) % 100:02d}-{((d.year + 1 if d.month >= 4 else d.year)) % 100:02d}"
     realized_fy = defaultdict(lambda: {"st": 0.0, "lt": 0.0, "proceeds": 0.0})
-    for sd, a, cls, bd, u, cost, proc in realized:
-        lt_days = tax_rule(names.get(a, a), cls)[0]
+    pool_lt = defaultdict(float)                     # investor -> this FY's realised long-term gains that use the exemption
+    for sd, a, cls, bd, u, cost, proc, acct in realized:
+        lt_days, _, _, pool = tax_rule(names.get(a, a), cls)
         k = "lt" if lt_days is not None and (sd - bd).days > lt_days else "st"
+        if k == "lt" and pool and fy(sd) == fy(today):
+            pool_lt[investor_of(a, acct)] += proc - cost
         realized_fy[fy(sd)][k] += proc - cost
         realized_fy[fy(sd)]["proceeds"] += proc
-    cur_fy = fy(today)
 
-    # tax estimate if everything were sold today (equity LTCG exemption 1.25L applied once)
-    slab = 0.312
-    tax_now = 0.0
-    eq_lt = 0.0
-    for h in holdings:
-        _, ltr, str_, pool = tax_rule(h["asset"], h["class"])
-        ltr = slab if ltr == "slab" else ltr
-        str_ = slab if str_ == "slab" else str_
-        if pool:
-            eq_lt += max(0, h["lt_gain"])
-        else:
-            tax_now += max(0, h["lt_gain"]) * ltr
-        tax_now += max(0, h["st_gain"]) * str_
-    used = max(0, realized_fy[cur_fy]["lt"])
-    tax_now += max(0, eq_lt - max(0, 125000 - used)) * 0.125
+    taxes = tax_estimate(holdings, pool_lt, float((c.get("analytics") or {}).get("tax_slab_rate") or SLAB))
 
     # concentration & allocation
     nw = inv_value + cash_total - card_due
@@ -516,7 +519,8 @@ def compute(con=None, today=None):
         for x in h.get("positions") or [h]:
             platforms[x["platform"]] += x["value"]
 
-    insights = build_insights(holdings, classes, top, inv_value, realized_fy[cur_fy], eq_lt, used, today)
+    bench = benchmark.compute(con, trades, classes, today, xirr)
+    insights = build_insights(holdings, classes, top, inv_value, taxes, bench)
 
     return {
         "asof": dt.datetime.now().isoformat(timespec="seconds"),
@@ -527,13 +531,65 @@ def compute(con=None, today=None):
         "classes": classes, "holdings": sorted(holdings, key=lambda h: -h["value"]),
         "allocation": allocation, "platforms": [{"platform": k, "value": v} for k, v in sorted(platforms.items(), key=lambda x: -x[1])],
         "realized": [{"fy": k, **v} for k, v in sorted(realized_fy.items())],
-        "tax_if_sold_today": tax_now, "ltcg_exemption_left": max(0, 125000 - used),
-        "insights": insights,
+        "tax_if_sold_today": sum(x["tax"] for x in taxes), "tax_by_investor": taxes,
+        "ltcg_exemption_left": next((x["exemption_left"] for x in taxes if x["investor"] is None), LTCG_EXEMPTION),
+        "insights": insights, "benchmark": bench,
     }
 
 
 
-def build_insights(holdings, classes, top, total, realized_cur, eq_lt, used, today):
+def by_position(holdings):
+    """(holding, position) pairs: an instrument held through several accounts counts once per account."""
+    return [(h, x) for h in holdings for x in h.get("positions") or [h]]
+
+
+def tax_estimate(holdings, pool_lt, slab=SLAB):
+    """Tax if everything were sold today, per person: the equity long-term exemption and loss set-off belong to one PAN,
+    never to a household. `pool_lt` is each person's realised equity long-term gain this FY (it has used the exemption).
+    Set-off follows the Income-tax Act: a short-term loss reduces any capital gain (the highest-taxed first), a
+    long-term loss only long-term gains; crypto losses offset nothing (s.115BBH); P2P interest is income, not a gain."""
+    people = {}
+    for h, x in by_position(holdings):
+        g = people.setdefault(x.get("investor"), {"lt": 0.0, "st": 0.0, "flat": 0.0, "st_slab": 0.0, "st_eq": 0.0, "lt_other": 0.0, "lt_eq": 0.0})
+        lt_days, ltr, str_, pool = tax_rule(h["asset"], h["class"])
+        g["lt"] += x["lt_gain"]
+        g["st"] += x["st_gain"]
+        if h["class"] == "Crypto":
+            g["flat"] += max(0.0, x["st_gain"]) * str_
+        elif h["class"] == "P2P Lending":
+            g["flat"] += max(0.0, x["st_gain"]) * slab / CESS
+        elif ltr == 0.0:
+            continue                                                     # exempt (PPF, EPF, gold bonds held to maturity)
+        else:
+            g["st_slab" if str_ == "slab" else "st_eq"] += x["st_gain"]
+            g["lt_eq" if pool else "lt_other"] += x["lt_gain"]
+    out = []
+    for who in sorted(people.keys() | pool_lt.keys(), key=lambda w: (w is not None, w or "")):
+        g = people.get(who) or {}
+        b = {k: g.get(k, 0.0) for k in ("st_slab", "st_eq", "lt_other", "lt_eq")}
+        for losers, winners in ((("lt_other", "lt_eq"), ("lt_other", "lt_eq")), (("st_slab", "st_eq"), ("st_slab", "st_eq", "lt_other", "lt_eq"))):
+            for a in losers:
+                for w in winners:
+                    if b[a] < 0 < b[w]:
+                        use = min(-b[a], b[w])
+                        b[a] += use
+                        b[w] -= use
+        left = max(0.0, LTCG_EXEMPTION - max(0.0, pool_lt.get(who, 0.0)))
+        due = (g.get("flat", 0.0) + max(0.0, b["st_slab"]) * slab / CESS + max(0.0, b["st_eq"]) * 0.20
+               + max(0.0, b["lt_other"]) * 0.125 + max(0.0, b["lt_eq"] - left) * 0.125)
+        gains = sum(max(0.0, x["lt_gain"]) for h, x in by_position(holdings)
+                    if x.get("investor") == who and tax_rule(h["asset"], h["class"])[3])
+        out.append({"investor": who, "tax": due * CESS, "exemption_left": left, "harvestable": min(left, gains),
+                    "lt": g.get("lt", 0.0), "st": g.get("st", 0.0)})
+    return out
+
+
+def can_offset(cls):
+    """Whether a loss on this asset class can be set off against other gains (crypto losses cannot, in India)."""
+    return cls not in ("PPF", "EPF", "NPS", "Crypto", "P2P Lending")
+
+
+def build_insights(holdings, classes, top, total, taxes, bench=None):
     out = []
     if top and total:
         t = top[0]
@@ -541,25 +597,26 @@ def build_insights(holdings, classes, top, total, realized_cur, eq_lt, used, tod
             out.append({"level": "warn", "text": f"Concentration: {t['asset']} is {t['value']/total:.0%} of investments."})
         top5 = sum(h["value"] for h in top[:5]) / total
         out.append({"level": "info", "text": f"Top 5 holdings are {top5:.0%} of the portfolio."})
-    left = max(0, 125000 - used)
-    harvest = [h for h in holdings if tax_rule(h["asset"], h["class"])[3] and h["lt_gain"] > 0]
-    if left > 0 and harvest:
-        out.append({"level": "tip", "text": f"Tax harvesting: ₹{left:,.0f} of this FY's LTCG exemption is unused. "
-                    f"You have ₹{eq_lt:,.0f} of long-term equity gains. Selling and rebuying before 31 Mar books gains tax-free."})
-    losers = [h for h in holdings if h["gain"] < -5000 and h["class"] not in ("PPF",)]
+    for x in taxes:
+        if x["harvestable"] >= 5000:
+            whose = "your" if x["investor"] is None else f"{x['investor']}’s"
+            out.append({"level": "tip", "text": f"Tax harvesting: {rupees(x['harvestable'])} of {whose} long-term equity gains can be booked "
+                        "tax-free by selling and rebuying before 31 Mar (within this year’s ₹1.25L exemption)."})
+    losers = [h for h in holdings if h["gain"] < -5000 and can_offset(h["class"])]
     if losers:
-        s = ", ".join(f"{h['asset']} (₹{h['gain']:,.0f})" for h in sorted(losers, key=lambda h: h["gain"])[:4])
-        out.append({"level": "tip", "text": f"Unrealized losses available to offset gains: {s}."})
-    soon = [h for h in holdings if tax_rule(h["asset"], h["class"])[0] and h["st_gain"] > 10000
-            and 0 < tax_rule(h["asset"], h["class"])[0] - h["held_days"] < 60]
-    for h in soon[:3]:
-        out.append({"level": "info", "text": f"{h['asset']} turns long-term in ~{tax_rule(h['asset'], h['class'])[0]-h['held_days']} days. Wait before selling to cut tax."})
+        s = ", ".join(f"{h['asset']} ({rupees(h['gain'])})" for h in sorted(losers, key=lambda h: h["gain"])[:4])
+        out.append({"level": "tip", "text": f"Unrealised losses that could offset gains: {s}."})
+    soon = [h for h in holdings if (h.get("lt_soon_gain") or 0) > 10000]
+    for h in sorted(soon, key=lambda h: h["lt_soon_days"])[:3]:
+        out.append({"level": "info", "text": f"{rupees(h['lt_soon_gain'])} of gains on {h['asset']} turn long-term within 60 days "
+                    f"(the first in {h['lt_soon_days']}). Waiting cuts the tax on them."})
     stale = [h["asset"] for h in holdings if h["stale"]]
     if stale:
         out.append({"level": "warn", "text": f"Stale prices (>5 days old): {', '.join(stale)}. Check the price feed mapping in config.json."})
-    for c_ in classes:
-        if c_["xirr"] is not None and c_["class"] == "Mutual Funds" and c_["xirr"] < 0.08:
-            out.append({"level": "warn", "text": f"Mutual fund XIRR is {c_['xirr']:.1%}, below a Nifty-50 index baseline (~11-12% long run). Review the laggard funds."})
+    for r in (bench or {}).get("rows", []):
+        if r["class"] == "Mutual Funds" and None not in (r["xirr"], r["benchmark_xirr"]) and r["benchmark_xirr"] - r["xirr"] > 0.01:
+            out.append({"level": "warn", "text": f"Your mutual funds returned {r['xirr']:.1%} a year; the same money on the same dates in a "
+                        f"{bench['name']} would have returned {r['benchmark_xirr']:.1%} ({rupees(r['benchmark_value'] - r['value'])} more today)."})
     return out
 
 

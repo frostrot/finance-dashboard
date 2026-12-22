@@ -243,14 +243,14 @@ function Attention({ d }: { d: Snapshot }) {
     if (list.length > 2 && GROUP_LABEL[kind]) {
       const level = list.some(a => LEVEL[a.level] === "warn") ? "warn" : "info";
       items.push({ level, text: GROUP_LABEL[kind](list.length), sub: list.slice(0, 3).map(a => a.text).join(" · "), to: GROUP_LINK[kind], impact: list.reduce((x, a) => x + Math.abs(a.amount || 0), 0) });
-    } else for (const a of list) items.push({ level: LEVEL[a.level] || "info", text: <>{a.text}{a.amount != null && kind === "card_due" ? <> · <b>{full(a.amount)}</b></> : null}</>, to: to(a), impact: Math.abs(a.amount || 0) + (kind === "card_due" ? 1e12 : 0) });
+    } else for (const a of list) items.push({ level: LEVEL[a.level] || "info", text: <>{a.text}{a.amount != null && (kind === "card_due" || kind === "unusual") ? <> · <b>{full(a.amount)}</b></> : null}</>, to: to(a), impact: Math.abs(a.amount || 0) + (kind === "card_due" ? 1e12 : 0) });
   }
   for (const l of d.liabilities.loans.filter(l => l.next && daysUntil(l.next) <= 10))
     items.push({ level: "warn", text: <>{l.name} <b>{full(l.emi)}</b> due {when(l.next!)}</>, sub: l.account.label, to: "/accounts#cards", impact: 1e12 + l.emi });
   if (hs.failingJobs) items.push({ level: "warn", text: <>{hs.failingJobs} sync job{hs.failingJobs > 1 ? "s are" : " is"} failing</>, to: "/health", impact: 0 });
   if (hs.mismatches) items.push({ level: "warn", text: <>{hs.mismatches} holding{hs.mismatches > 1 ? "s don’t" : " doesn’t"} match the depository statement</>, to: "/health#recon", impact: 0 });
-  if (hs.verifyFailed) items.push({ level: "warn", text: <>{hs.verifyFailed} data check{hs.verifyFailed > 1 ? "s" : ""} failed</>, to: "/health#verify", impact: 0 });
-  if (hs.unparsed) items.push({ level: "info", text: <>{hs.unparsed} message{hs.unparsed > 1 ? "s" : ""} from banks or apps weren’t understood</>, sub: "They are kept, never dropped. A parser can be added for them.", to: "/health#unparsed", impact: 0 });
+  if (hs.verifyFailed) items.push({ level: "warn", text: <>{hs.verifyFailed} check{hs.verifyFailed > 1 ? "s" : ""} against your statements {hs.verifyFailed > 1 ? "don’t" : "doesn’t"} hold</>, to: "/health#verify", impact: 0 });
+  if (hs.unparsed) items.push({ level: "info", text: <>{hs.unparsed} message{hs.unparsed > 1 ? "s" : ""} from banks or apps in the last 90 days weren’t understood</>, sub: "They are kept, never dropped. A parser can be added for them.", to: "/health#unparsed", impact: 0 });
   for (const i of ov.insights) items.push({ level: LEVEL[i.level] || "info", text: i.text, to: "/investments", impact: 0 });
   items.sort((a, b) => WEIGHT[b.level] - WEIGHT[a.level] || b.impact - a.impact);
   if (!items.length) items.push({ level: "good", text: "Nothing needs your attention.", impact: 0 });

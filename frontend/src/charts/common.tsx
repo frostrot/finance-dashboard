@@ -1,17 +1,17 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useState, type ReactNode } from "react";
 
 /** Measure an element's width so charts draw at real pixels (crisp text, no viewBox scaling). */
 export function useWidth<T extends HTMLElement>(fallback = 640) {
-  const ref = useRef<T>(null);
+  // state, not a ref object: a chart that first shows "loading" mounts its box later, and must still be measured
+  const [el, ref] = useState<T | null>(null);
   const [w, setW] = useState(fallback);
   useLayoutEffect(() => {
-    const el = ref.current;
     if (!el) return;
     setW(el.clientWidth || fallback);
     const ro = new ResizeObserver(([e]) => { const cw = Math.round(e.contentRect.width); if (cw > 0) setW(cw); });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [fallback]);
+  }, [el, fallback]);
   return [ref, w] as const;
 }
 
