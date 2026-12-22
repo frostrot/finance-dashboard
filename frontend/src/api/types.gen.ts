@@ -276,6 +276,7 @@ export interface Lot {
   date: string;
   units: number;
   cost: number;
+  platform?: string | null;
   cost_per_unit: number | null;
   value: number | null;
   gain: number | null;

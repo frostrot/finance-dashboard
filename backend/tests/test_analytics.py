@@ -266,18 +266,47 @@ def test_levels_reconcile_and_xirr_is_union_of_children(con, s):
     assert sum(c["value"] for c in tree["children"]) == pytest.approx(p["net_worth"])
     b = investments.Book(con, p)
     for cls in (c for c in tree["children"] if c["level"] == "class" and c["key"] != "Cash"):
-        assets = {a for a in b.flows.keys() | b.held.keys() if b.cls.get(a) == cls["key"]}
+        assets = {k for k in b.keys() if b.class_of(k) == cls["key"]}
         assert cls["xirr"] == pytest.approx(b.node(assets, TODAY)["xirr"])
         union = set()
         for plat in cls["children"]:
             for leaf in plat["children"]:
-                union |= ({leaf["key"]} if leaf["key"] != "closed" else
-                          {a for a in assets if a not in b.held and b.platform[a][1] == plat["key"]})
+                union |= {k for k in assets if b.platform[k][1] == plat["key"]
+                          and (k not in b.held if leaf["key"] == "closed" else k[0] == leaf["key"])}
         assert union == assets                                                          # children partition the flows
     stocks = next(c for c in tree["children"] if c["key"] == "Stocks")
     assert stocks["xirr_reliable"] is True
     mf = next(c for c in tree["children"] if c["key"] == "Mutual Funds")
     assert mf["children"][0]["label"] == "Example App" and mf["children"][0]["children"][0]["key"] == "INF000000001"
+
+
+def test_instrument_in_two_accounts_is_one_position_per_account(con):
+    """The same share held in the user's demat and a family member's: each account keeps its own FIFO lots, cost and
+    platform; the instrument row is their sum and is never labelled with just one account."""
+    from finboard.analytics import investments, portfolio
+    b = synthetic.TODAY - dt.timedelta(days=430)        # bought in the other account before the first account's buy
+    con.execute("INSERT INTO account(id, key, institution_id, type, name) VALUES (7,'platform:other broker',3,'broker','Other Broker')")
+    con.execute("INSERT INTO trade(uid, account_id, instrument_id, date, type, units, price, amount_p, origin) "
+                "VALUES ('x1',7,2,?,'Buy',20,400,?,'document')", (b.isoformat(), synthetic.P(8000)))
+    con.commit()
+    p = portfolio.compute(con)
+    h = next(x for x in p["holdings"] if x["key"] == "INE000000001")
+    assert h["units"] == pytest.approx(25) and h["invested"] == pytest.approx(2500 + 8000)
+    assert h["platform_key"] is None and "Example Broker" in h["platform"] and "Other Broker" in h["platform"]
+    pos = {x["platform_key"]: x for x in h["positions"]}
+    # the sale in Example Broker consumed Example Broker's lot, not the older lot in the other account
+    assert pos["platform:example broker"]["units"] == pytest.approx(5)
+    assert pos["platform:example broker"]["invested"] == pytest.approx(2500)
+    assert pos["platform:other broker"]["units"] == pytest.approx(20)
+    assert pos["platform:other broker"]["invested"] == pytest.approx(8000)
+    by_plat = {r["key"]: r for r in investments.returns(con, p, "platform")["rows"]}
+    assert by_plat["platform:example broker"]["value"] == pytest.approx(5 * 800)
+    assert by_plat["platform:other broker"]["value"] == pytest.approx(20 * 800)
+    inst = next(r for r in investments.returns(con, p, "instrument")["rows"] if r["key"] == "INE000000001")
+    assert inst["value"] == pytest.approx(25 * 800) and inst["count"] == 1
+    detail = investments.holding(con, p, "INE000000001")
+    assert sorted((l["platform"], l["units"]) for l in detail["lots"]) == [("Example Broker", 5), ("Other Broker", 20)]
+    assert [(r["buy_date"], r["cost"]) for r in detail["realized"]] == [((synthetic.TODAY - dt.timedelta(days=400)).isoformat(), 2500)]
 
 
 def test_allocation_drift(con, s):
@@ -659,7 +688,8 @@ def test_sip_instalments_recorded_as_buys(monkeypatch):
              [t(months_ago(i, 5).isoformat(), "Buy", 1_000_000 - 37) for i in (3, 2, 1)] + \
              [t(months_ago(1, 9).isoformat(), "Buy", 5_000_000)]
     monkeypatch.setattr(portfolio, "load_trades", lambda con: trades)
-    row = investments.sips(None, today=TODAY)["rows"][0]
+    # judged 20 days after the last instalment (always inside the active window, whatever day the suite runs)
+    row = investments.sips(None, today=months_ago(1, 5) + dt.timedelta(days=20))["rows"][0]
     assert row["status"] == "active" and row["last"] == months_ago(1, 5).isoformat() and row["count"] == 6
 
 

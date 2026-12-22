@@ -25,8 +25,13 @@ def broker_name(*texts):
 
 
 def detect_bank(*texts):
-    hay = " ".join(t for t in texts if t).lower()
-    return next((v for k, v in BANKS.items() if re.search(k, hay)), None)
+    """The bank named by the first text that names one: pass the most telling first (sender, then subject, then body),
+    so a statement that mentions a transfer from another bank is still its own bank's."""
+    for t in texts:
+        hit = next((v for k, v in BANKS.items() if t and re.search(k, t.lower())), None)
+        if hit:
+            return hit
+    return None
 
 
 def _cfg_get(key, default=None):

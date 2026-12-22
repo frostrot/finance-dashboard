@@ -224,7 +224,8 @@ def api_meta():
         "accounts": sorted(accts.values(), key=lambda a: (a["account_type"], a["label"])),
         "months": [{"month": m, "rows": counts.get(m, 0), **status[m]} for m in months],
         "asset_classes": [x["class"] for x in p["classes"]],
-        "platforms": sorted({(h["platform_key"] or h["platform"], h["platform"]) for h in p["holdings"]}),
+        "platforms": sorted({(x["platform_key"] or x["platform"], x["platform"])
+                             for h in p["holdings"] for x in h.get("positions") or [h]}),
         "periods": ["this_month", "last_month", "3m", "6m", "12m", "24m", "ytd", "fy", "last_fy", "all", "YYYY-MM", "YYYY", "FYyy-yy"],
         "settings": {k: c.s[k] for k in ("essential_groups", "emergency_fund_months", "burn_months", "rebalance_band",
                                          "card_due_days", "target_allocation", "monthly_budget")}})

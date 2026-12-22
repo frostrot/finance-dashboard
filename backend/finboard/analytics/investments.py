@@ -24,34 +24,56 @@ def is_closed(value, held=False):
 
 
 class Book:
-    """Per-instrument flows and attribution (class, platform) for every instrument ever traded."""
+    """Per-position flows and attribution (class, platform) for every position ever held. A position is an instrument,
+    or, for an instrument held through several accounts (portfolio.multi_account), one account's share of it:
+    keys are (instrument key, account key or None)."""
 
     def __init__(self, con, p, c=None):
         self.trades = portfolio.load_trades(con)
-        _, _, _, self.flows, _, self.cls = portfolio.replay(self.trades)
+        multi = portfolio.multi_account(self.trades)
+        self.flows = portfolio.position_flows(self.trades, multi)
+        self.cls = {t["asset"]: t["asset_class"] for t in self.trades}
         self.names = {t["asset"]: t["name"] for t in self.trades}
+        acct_label = {t["platform_key"]: t["platform"] for t in self.trades if t.get("platform_key")}
         plat = portfolio.platforms_for(con, self.trades, c or portfolio.cfg())
-        held = {h["key"]: h for h in p["holdings"]}
+        self.inst = {h["key"]: h for h in p["holdings"]}           # instrument rows (all accounts summed)
+        held = {}
+        for h in p["holdings"]:
+            if h.get("positions"):
+                for x in h["positions"]:
+                    held[(h["key"], x["platform_key"])] = x
+            else:
+                held[(h["key"], None)] = h
         self.held = held
         self.platform = {}
-        for a in self.flows.keys() | held.keys():
-            if a in held:
-                self.platform[a] = (held[a]["platform"], held[a].get("platform_key"))
+        for k in self.flows.keys() | held.keys():
+            a, acct = k
+            if k in held:
+                self.platform[k] = (held[k]["platform"], held[k].get("platform_key"))
+            elif acct:
+                self.platform[k] = (acct_label.get(acct, acct), acct)
             else:
-                self.platform[a] = portfolio.platform_of(plat, a)
+                self.platform[k] = portfolio.platform_of(plat, a)
 
-    def node(self, assets, today):
-        """Aggregate a set of instrument keys: invested, value, gain, XIRR on the uniform basis."""
-        hs = [self.held[a] for a in assets if a in self.held]
+    def keys(self):
+        return self.flows.keys() | self.held.keys()
+
+    def class_of(self, k):
+        return self.cls.get(k[0]) or self.held[k]["class"]
+
+    def node(self, keys, today):
+        """Aggregate a set of positions: invested, value, gain, XIRR on the uniform basis. `count` is instruments."""
+        hs = [self.held[k] for k in keys if k in self.held]
         inv = sum(h["invested"] for h in hs)
         val = sum(h["value"] for h in hs)
-        fl = [f for a in assets for f in self.flows.get(a, [])]
+        fl = [f for k in keys for f in self.flows.get(k, [])]
         first = min((d for d, _ in fl), default=None)
         return {"invested": inv, "value": val, "gain": val - inv, "gain_pct": (val - inv) / inv if inv else None,
                 "xirr": portfolio.xirr(fl + [(today, val)]), "xirr_basis": XIRR_BASIS, "annualised": True,
                 "xirr_reliable": bool(first and (today - first).days >= 365),
                 "day_change": sum(h["day_change"] for h in hs), "st_gain": sum(h["st_gain"] for h in hs),
-                "lt_gain": sum(h["lt_gain"] for h in hs), "count": len(hs), "first_flow": first.isoformat() if first else None}
+                "lt_gain": sum(h["lt_gain"] for h in hs), "count": len({k[0] for k in keys if k in self.held}),
+                "first_flow": first.isoformat() if first else None}
 
 
 def returns(con, p, group_by="class", today=None, include_closed=False):
@@ -63,21 +85,22 @@ def returns(con, p, group_by="class", today=None, include_closed=False):
     b = Book(con, p)
     total = p["investments"]
     groups = defaultdict(set)
-    for a in b.flows.keys() | b.held.keys():
+    for k in b.keys():
         if group_by == "class":
-            groups[(b.cls.get(a) or b.held[a]["class"], b.cls.get(a) or b.held[a]["class"])].add(a)
+            groups[(b.class_of(k), b.class_of(k))].add(k)
         elif group_by == "platform":
-            pl, pk = b.platform[a]
-            groups[(pk or pl, pl)].add(a)
+            pl, pk = b.platform[k]
+            groups[(pk or pl, pl)].add(k)
         else:
-            groups[(a, b.names.get(a, a))].add(a)
+            groups[(k[0], b.names.get(k[0], k[0]))].add(k)
     rows = []
-    for (key, label), assets in groups.items():
-        r = {"key": key, "label": label, **b.node(assets, today)}
+    for (key, label), keys in groups.items():
+        r = {"key": key, "label": label, **b.node(keys, today)}
         r["share"] = r["value"] / total if total else None
         if group_by == "instrument":
-            h = b.held.get(key)
-            r.update({"class": b.cls.get(key), "platform": {"key": b.platform[key][1], "label": b.platform[key][0]},
+            h = b.inst.get(key)
+            pl = (h["platform"], h["platform_key"]) if h else b.platform[min(keys, key=lambda k: k[1] or "")]
+            r.update({"class": b.cls.get(key), "platform": {"key": pl[1], "label": pl[0]},
                       "held": h is not None, "units": h["units"] if h else 0, "price": h["price"] if h else None,
                       "price_date": h["price_date"] if h else None, "avg_cost": h["avg_cost"] if h else None,
                       "held_days": h["held_days"] if h else None, "stale": h["stale"] if h else False})
@@ -89,7 +112,7 @@ def returns(con, p, group_by="class", today=None, include_closed=False):
     if not include_closed:
         rows = [r for r in rows if open_(r)]
     rows.sort(key=lambda r: (-r["value"], r["key"]))
-    allx = b.node(b.flows.keys() | b.held.keys(), today)
+    allx = b.node(b.keys(), today)
     return {"group_by": group_by, "rows": rows, "hidden_closed": hidden,
             "total": {"invested": p["invested"], "value": total, "gain": p["gain"], "gain_pct": p["gain_pct"],
                       "xirr": allx["xirr"], "xirr_basis": XIRR_BASIS, "xirr_reliable": allx["xirr_reliable"],
@@ -115,39 +138,39 @@ def networth_tree(con, p, accts, settings, hist=None, today=None, include_closed
     alloc_total = sum(a["value"] for a in p["allocation"]) or 1
     m30, y1 = _class_values(hist, 30, today), _class_values(hist, 365, today)
 
-    def leaf(a):
-        h = b.held[a]
-        return {"id": f"{h['class']}/{b.platform[a][1] or b.platform[a][0]}/{a}", "level": "instrument", "key": a,
-                "label": h["asset"], **b.node({a}, today), "units": h["units"], "price": h["price"],
+    def leaf(k):
+        h, a = b.held[k], k[0]
+        return {"id": f"{h['class']}/{b.platform[k][1] or b.platform[k][0]}/{a}", "level": "instrument", "key": a,
+                "label": h["asset"], **b.node({k}, today), "units": h["units"], "price": h["price"],
                 "price_date": h["price_date"], "stale": h["stale"], "share_total": h["value"] / nw if nw else None,
                 "drill": {"instrument": a}}
 
     by_cls = defaultdict(set)
-    for a in b.flows.keys() | b.held.keys():
-        by_cls[b.cls.get(a) or b.held[a]["class"]].add(a)
+    for k in b.keys():
+        by_cls[b.class_of(k)].add(k)
     kids = []
-    for cls, assets in by_cls.items():
-        r = b.node(assets, today)
-        if r["value"] == 0 and not any(a in b.held for a in assets):
+    for cls, keys in by_cls.items():
+        r = b.node(keys, today)
+        if r["value"] == 0 and not any(k in b.held for k in keys):
             continue                                    # a class with nothing left; its flows show in the total
         plats = defaultdict(set)
-        for a in assets:
-            plats[b.platform[a]].add(a)
+        for k in keys:
+            plats[b.platform[k]].add(k)
         pk = []
-        for (pl, pkey), passets in plats.items():
-            pr = b.node(passets, today)
+        for (pl, pkey), pkeys in plats.items():
+            pr = b.node(pkeys, today)
             if not include_closed and is_closed(pr["value"], held=pr["count"] > 0):
                 hidden += 1
                 continue
-            held = sorted((a for a in passets if a in b.held), key=lambda a: -b.held[a]["value"])
-            closed = passets - set(held)
-            ch = [leaf(a) for a in held]
+            held = sorted((k for k in pkeys if k in b.held), key=lambda k: -b.held[k]["value"])
+            closed = pkeys - set(held)
+            ch = [leaf(k) for k in held]
             if closed and not include_closed:
                 hidden += 1
             elif closed:
                 cr = b.node(closed, today)
                 ch.append({"id": f"{cls}/{pkey or pl}/closed", "level": "instrument", "key": "closed",
-                           "label": f"Closed positions ({len(closed)})", **cr, "closed": True,
+                           "label": f"Closed positions ({len({k[0] for k in closed})})", **cr, "closed": True,
                            "drill": {"class": cls, "platform": pkey or pl, "closed": True}})
             pk.append({"id": f"{cls}/{pkey or pl}", "level": "platform", "key": pkey or pl, "label": pl, **pr,
                        "share": pr["value"] / r["value"] if r["value"] else None, "share_total": pr["value"] / nw if nw else None,
@@ -184,7 +207,7 @@ def networth_tree(con, p, accts, settings, hist=None, today=None, include_closed
                                    "label": a["account"], "value": -a["balance"], "billed": a["billed"],
                                    "unbilled": a["unbilled"], "as_of": a["as_of"], "stale": a["stale"], "liability": True,
                                    "drill": {"account": a["account_key"]}} for a in shown_cards]})
-    allx = b.node(b.flows.keys() | b.held.keys(), today)
+    allx = b.node(b.keys(), today)
     return {"id": "total", "level": "total", "key": "total", "label": "Net worth", "value": nw,
             "assets": p["investments"] + cash, "liabilities": owed, "investments": p["investments"], "cash": cash,
             "invested": p["invested"], "gain": p["gain"], "xirr": allx["xirr"], "xirr_basis": XIRR_BASIS,
@@ -220,6 +243,7 @@ def holding(con, p, key, today=None):
     if not trades and not h:
         return None
     lots, realized, _, _, _, cls_of = portfolio.replay(trades)
+    acct_label = {t["platform_key"]: t["platform"] for t in trades if t.get("platform_key")}
     cls = cls_of.get(key) or (h or {}).get("class")
     name = trades[0]["name"] if trades else h["asset"]
     lt_days = portfolio.tax_rule(name, cls)[0]
@@ -231,6 +255,7 @@ def holding(con, p, key, today=None):
         held = (today - l.date).days
         val = l.units * px if px is not None else None
         out_lots.append({"date": l.date.isoformat(), "units": l.units, "cost": l.cost,
+                         "platform": acct_label.get(l.acct, l.acct) if l.acct else None,
                          "cost_per_unit": l.cost / l.units if l.units else None, "value": val,
                          "gain": (val - l.cost) if val is not None else None, "held_days": held,
                          "term": ("long" if held > lt_days else "short") if lt_days else None,
